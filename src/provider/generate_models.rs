@@ -271,8 +271,13 @@ pub async fn run_generate_models() -> anyhow::Result<()> {
 
             let models: Vec<Value> = models_map
                 .iter()
-                .filter(|(_, v)| {
-                    v.get("tool_call").and_then(|x| x.as_bool()) == Some(true)
+                .filter(|(model_id, v)| {
+                    // Personal fork: only the direct `deepseek` provider may
+                    // carry DeepSeek models. Third-party DeepSeek serving
+                    // (opencode/openrouter/fireworks/huggingface/...) is
+                    // intentionally not supported.
+                    !(info.key != "deepseek" && model_id.to_lowercase().contains("deepseek"))
+                        && v.get("tool_call").and_then(|x| x.as_bool()) == Some(true)
                         && v.get("status").and_then(|x| x.as_str()) != Some("deprecated")
                 })
                 .map(|(model_id, model_val)| build_model_entry(info, model_id, model_val))
@@ -747,14 +752,9 @@ fn apply_corrections(
     // (legacy deepseek-chat / deepseek-reasoner / deepseek-v4-flash retired).
     if model_id == "deepseek-flash" || model_id.contains("deepseek-v4") {
         compat["requiresReasoningContentOnAssistantMessages"] = Value::Bool(true);
-        if info.key == "opencode" {
-            compat["thinkingFormat"] = Value::String("openai".into());
-            compat["supportsLongCacheRetention"] = Value::Bool(false);
-        } else {
-            compat["thinkingFormat"] = Value::String("deepseek".into());
-        }
+        compat["thinkingFormat"] = Value::String("deepseek".into());
         entry["thinkingLevelMap"] = serde_json::json!({
-            "minimal": null, "low": null, "medium": null, "high": "high", "max": "max"
+            "minimal": null, "low": "low", "medium": null, "high": "high", "max": "max"
         });
     }
 
@@ -815,7 +815,7 @@ fn apply_corrections(
     if info.key == "deepseek" && (model_id == "deepseek-flash" || model_id.contains("deepseek-v4"))
     {
         entry["thinkingLevelMap"] = serde_json::json!({
-            "minimal": null, "low": null, "medium": null, "high": "high", "max": "max"
+            "minimal": null, "low": "low", "medium": null, "high": "high", "max": "max"
         });
     }
 

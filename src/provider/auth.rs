@@ -5,7 +5,7 @@
 //!
 //! Format (pi-compatible):
 //! ```json
-//! { "opencode-go": { "type": "api_key", "key": "sk-..." } }
+//! { "deepseek": { "type": "api_key", "key": "sk-..." } }
 //! ```
 
 use anyhow::Context;
