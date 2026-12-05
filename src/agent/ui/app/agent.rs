@@ -147,6 +147,20 @@ pub fn build_fresh_agent(
         .map(|r| r.rab_compat.clone())
         .unwrap_or_default();
     let thinking_map = resolved.as_ref().and_then(|r| r.thinking_map.clone());
+    let memory_recall = {
+        let limit = app.settings.memory_recall_limit();
+        if limit == 0 {
+            None
+        } else {
+            Some(crate::provider::openai_compat::MemoryRecall {
+                store: crate::memory::MemoryStore::new(&app.cwd, &app.agent_dir),
+                config: crate::memory::RecallConfig {
+                    limit,
+                    max_chars: app.settings.memory_recall_max_chars(),
+                },
+            })
+        }
+    };
 
     let tools: Vec<Box<dyn yoagent::types::AgentTool>> = app
         .extensions
@@ -160,7 +174,8 @@ pub fn build_fresh_agent(
         ApiProtocol::OpenAiCompletions => yoagent::agent::Agent::from_provider(
             crate::provider::openai_compat::RabOpenAiCompatProvider::new(rab_compat)
                 .with_thinking_map(thinking_map)
-                .with_effort_override(app.thinking_effort.clone()),
+                .with_effort_override(app.thinking_effort.clone())
+                .with_memory_recall(memory_recall),
             mc.clone(),
         ),
         ApiProtocol::OpenAiResponses => yoagent::agent::Agent::from_config(mc.clone()),

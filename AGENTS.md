@@ -39,7 +39,9 @@
 ## Memory
 - Scopes: global `~/.rab/agent/memory/`, project `<repo>/.rab/memory/`. Entries are Markdown with frontmatter (`name`, `description`, `subject_key`, `pinned`, `updated_at`).
 - Conflict rule: same `subject_key` — project overrides global; same scope keeps the newest; ordering is deterministic.
-- Only `pinned` entries are injected. `remember` (proactive=ask) records without injecting; `/memory pin` promotes. Changes take effect in the next session, not the current one.
+- `pinned` entries are injected into the system prompt prefix. `remember` (proactive=ask) records without injecting; `/memory pin` promotes. Changes take effect in the next session, not the current one.
+- Non-pinned entries are recalled per turn by keyword scoring (ASCII words ≥2 chars plus CJK bigrams): at most `memoryRecallLimit` entries (default 4) within `memoryRecallMaxChars` (default 2400), 0 disables. Pinned entries never participate in recall.
+- Recall is injected in `openai_compat` into the last user message of the request body only — never persisted into session history, never the compaction request. Do not move it into the session/prompt layer: that would pollute history and shift the cached prefix.
 - Project memory is meant to be committed with the repo; never store secrets or transient test fixtures there.
 
 ## Print mode contract

@@ -109,10 +109,19 @@ pub struct RabOpenAiCompatProvider {
     /// `reasoning_effort`. Computed by
     /// `crate::agent::types::effort_override_for`.
     pub effort_override: Option<std::sync::Arc<Mutex<Option<String>>>>,
+    /// 每轮尾部自动召回；仅修改请求体，不影响会话历史。
+    pub memory_recall: Option<MemoryRecall>,
     /// Tracks the canonical request prefix across calls on this provider
     /// instance so non-append rewrites (which bust prefix caches) can be
     /// diagnosed. See [`PrefixGuard`].
     prefix_guard: Mutex<PrefixGuard>,
+}
+
+/// 自动召回配置：记忆存储 + 预算。
+#[derive(Debug, Clone)]
+pub struct MemoryRecall {
+    pub store: crate::memory::MemoryStore,
+    pub config: crate::memory::RecallConfig,
 }
 
 impl RabOpenAiCompatProvider {
@@ -121,8 +130,15 @@ impl RabOpenAiCompatProvider {
             compat,
             thinking_map: None,
             effort_override: None,
+            memory_recall: None,
             prefix_guard: Mutex::new(PrefixGuard::default()),
         }
+    }
+
+    /// 附加每轮记忆召回配置（None 表示关闭）。
+    pub fn with_memory_recall(mut self, memory_recall: Option<MemoryRecall>) -> Self {
+        self.memory_recall = memory_recall;
+        self
     }
 
     pub fn with_thinking_map(
@@ -148,10 +164,17 @@ impl RabOpenAiCompatProvider {
 impl StreamProvider for RabOpenAiCompatProvider {
     async fn stream(
         &self,
-        config: StreamConfig,
+        mut config: StreamConfig,
         tx: mpsc::UnboundedSender<StreamEvent>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<Message, ProviderError> {
+        // 每轮尾部召回：只改请求体最后一条用户消息，不写入会话历史。
+        if let Some(ref recall) = self.memory_recall
+            && let Some(count) = inject_memory_recall(&mut config.messages, recall)
+        {
+            debug!("memory recall: injected {count} entries");
+        }
+
         let model_config = config.model_config.as_ref().ok_or_else(|| {
             ProviderError::Other("ModelConfig required for OpenAI provider".into())
         })?;
@@ -490,6 +513,35 @@ fn reasoning_effort_for(
         }
         .to_string(),
     )
+}
+
+/// 把召回块合并到请求体最后一条用户消息的文本中。
+///
+/// 只修改本次请求的副本：会话历史、磁盘会话文件都保持原样，
+/// 已经缓存的前缀不变（变化只发生在最后一条用户消息）。
+fn inject_memory_recall(messages: &mut [Message], recall: &MemoryRecall) -> Option<usize> {
+    let index = messages
+        .iter()
+        .rposition(|message| matches!(message, Message::User { .. }))?;
+    let Message::User { content, .. } = &mut messages[index] else {
+        return None;
+    };
+    let query = crate::agent::types::content_text(content);
+    if query.trim().is_empty() {
+        return None;
+    }
+    let (block, count) =
+        crate::memory::recall_block(&recall.store.active(), &query, &recall.config)?;
+    // 合并到第一条文本部分，保持单文本 content（DeepSeek 对字符串 content 最稳定）。
+    if let Some(Content::Text { text }) = content
+        .iter_mut()
+        .find(|part| matches!(part, Content::Text { .. }))
+    {
+        *text = format!("{block}\n\n{text}");
+    } else {
+        content.insert(0, Content::Text { text: block });
+    }
+    Some(count)
 }
 
 fn build_request_body(
@@ -1036,5 +1088,67 @@ mod tests {
         let body = build_request_body(&config, &mc, &deepseek_compat(), None, None);
         assert_eq!(body["tools"][0]["function"]["name"], "read");
         assert_eq!(body["tools"][1]["function"]["name"], "bash");
+    }
+
+    fn recall_fixture() -> (tempfile::TempDir, tempfile::TempDir, MemoryRecall) {
+        use crate::memory::{MemoryScope, MemoryStore, RecallConfig};
+        let project = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(project.path(), agent.path());
+        store
+            .upsert(
+                MemoryScope::Project,
+                "project.deploy_region",
+                "部署到 eu-central-1",
+                false,
+            )
+            .unwrap();
+        (
+            project,
+            agent,
+            MemoryRecall {
+                store,
+                config: RecallConfig::default(),
+            },
+        )
+    }
+
+    #[test]
+    fn memory_recall_injects_into_last_user_message() {
+        let (_project, _agent, recall) = recall_fixture();
+        let mut messages = vec![Message::User {
+            content: vec![Content::Text {
+                text: "部署到哪个区域？".into(),
+            }],
+            timestamp: 0,
+        }];
+        let count = inject_memory_recall(&mut messages, &recall).expect("recall hit");
+        assert_eq!(count, 1);
+        let Message::User { content, .. } = &messages[0] else {
+            panic!("expected user message");
+        };
+        let text = match &content[0] {
+            Content::Text { text } => text.clone(),
+            _ => panic!("expected text part"),
+        };
+        assert!(text.starts_with("<memory-recall"));
+        assert!(text.contains("部署到 eu-central-1"));
+        assert!(text.contains("部署到哪个区域？"), "原用户文本必须保留");
+    }
+
+    #[test]
+    fn memory_recall_without_match_keeps_messages_unchanged() {
+        let (_project, _agent, recall) = recall_fixture();
+        let mut messages = vec![Message::User {
+            content: vec![Content::Text {
+                text: "今天天气怎么样".into(),
+            }],
+            timestamp: 0,
+        }];
+        assert!(inject_memory_recall(&mut messages, &recall).is_none());
+        let Message::User { content, .. } = &messages[0] else {
+            panic!("expected user message");
+        };
+        assert!(matches!(&content[0], Content::Text { text } if text == "今天天气怎么样"));
     }
 }

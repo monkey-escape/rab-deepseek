@@ -232,6 +232,154 @@ pub fn active_entries(entries: &[MemoryEntry]) -> Vec<MemoryEntry> {
     out
 }
 
+/// 每轮召回的配置。
+#[derive(Debug, Clone)]
+pub struct RecallConfig {
+    /// 最多注入的条目数；0 表示关闭召回。
+    pub limit: usize,
+    /// 注入内容的最大字符数；0 表示不限制。
+    pub max_chars: usize,
+}
+
+impl Default for RecallConfig {
+    fn default() -> Self {
+        Self {
+            limit: 4,
+            max_chars: 2400,
+        }
+    }
+}
+
+/// 从有效记忆中召回与查询相关的非 pinned 条目。
+///
+/// DeepSeek 不提供 embeddings 接口，这里使用轻量关键词评分：
+/// ASCII 词（长度 ≥ 2）与中文二字组；同分时较新条目优先。
+pub fn recall(entries: &[MemoryEntry], query: &str, config: &RecallConfig) -> Vec<MemoryEntry> {
+    if config.limit == 0 {
+        return Vec::new();
+    }
+    let query_tokens = dedup_tokens(tokenize(query));
+    if query_tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let mut scored: Vec<(usize, &MemoryEntry)> = entries
+        .iter()
+        .filter(|entry| !entry.pinned && !entry.description.is_empty())
+        .map(|entry| (score_entry(entry, &query_tokens), entry))
+        .filter(|(score, _)| *score > 0)
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+            .then_with(|| a.1.subject_key.cmp(&b.1.subject_key))
+    });
+
+    let mut picked = Vec::new();
+    let mut used = 0usize;
+    for (_, entry) in scored {
+        if picked.len() >= config.limit {
+            break;
+        }
+        let cost = entry.description.chars().count() + 16;
+        if config.max_chars > 0 && used + cost > config.max_chars {
+            continue;
+        }
+        used += cost;
+        picked.push(entry.clone());
+    }
+    picked
+}
+
+/// 渲染每轮召回的注入块；返回（文本, 条目数），无命中返回 None。
+pub fn recall_block(
+    entries: &[MemoryEntry],
+    query: &str,
+    config: &RecallConfig,
+) -> Option<(String, usize)> {
+    let picked = recall(entries, query, config);
+    if picked.is_empty() {
+        return None;
+    }
+    let mut block = String::from(
+        "<memory-recall note=\"自动召回，可能不完整；与仓库现状冲突时以仓库现状为准\">\n",
+    );
+    for entry in &picked {
+        block.push_str(&format!(
+            "- [{}] {}\n",
+            entry.scope.label(),
+            entry.description
+        ));
+    }
+    block.push_str("</memory-recall>");
+    Some((block, picked.len()))
+}
+
+fn score_entry(entry: &MemoryEntry, query_tokens: &[String]) -> usize {
+    let haystack = format!(
+        "{} {} {} {}",
+        entry.description, entry.subject_key, entry.name, entry.body
+    )
+    .to_lowercase();
+    let hay_tokens = dedup_tokens(tokenize(&haystack));
+    query_tokens
+        .iter()
+        .filter(|token| hay_tokens.contains(*token))
+        .count()
+}
+
+/// 分词：ASCII 词（字母/数字/下划线/连字符，长度 ≥ 2）+ 中文二字组。
+fn tokenize(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut ascii = String::new();
+    let mut cjk: Vec<char> = Vec::new();
+
+    fn flush_ascii(buffer: &mut String, tokens: &mut Vec<String>) {
+        if buffer.len() >= 2 {
+            tokens.push(buffer.to_lowercase());
+        }
+        buffer.clear();
+    }
+    fn flush_cjk(chars: &mut Vec<char>, tokens: &mut Vec<String>) {
+        if chars.len() == 1 {
+            tokens.push(chars[0].to_string());
+        } else {
+            for window in chars.windows(2) {
+                tokens.push(format!("{}{}", window[0], window[1]));
+            }
+        }
+        chars.clear();
+    }
+
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            flush_cjk(&mut cjk, &mut tokens);
+            ascii.push(ch);
+        } else if is_cjk(ch) {
+            flush_ascii(&mut ascii, &mut tokens);
+            cjk.push(ch);
+        } else {
+            flush_ascii(&mut ascii, &mut tokens);
+            flush_cjk(&mut cjk, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii, &mut tokens);
+    flush_cjk(&mut cjk, &mut tokens);
+    tokens
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+}
+
+fn dedup_tokens(tokens: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    tokens
+        .into_iter()
+        .filter(|token| seen.insert(token.clone()))
+        .collect()
+}
+
 /// 渲染 pinned 记忆块；无条目返回 None。`budget_chars` 为 0 表示不限制。
 ///
 /// 输出只依赖条目内容与顺序（不含时间戳），保证同一记忆集合的字节稳定，
@@ -610,5 +758,116 @@ mod tests {
         assert!(entries.is_empty());
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("broken.md"));
+    }
+
+    #[test]
+    fn recall_matches_cjk_terms_and_skips_unrelated() {
+        let (_root, _agent, store) = store();
+        store
+            .upsert(
+                MemoryScope::Project,
+                "project.deploy_region",
+                "部署到 eu-central-1",
+                false,
+            )
+            .unwrap();
+        store
+            .upsert(MemoryScope::Project, "ui.color", "主色是绿色", false)
+            .unwrap();
+
+        let entries = store.active();
+        let config = RecallConfig::default();
+        let hits = recall(&entries, "本项目部署到哪个区域？", &config);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].subject_key, "project.deploy_region");
+
+        let none = recall(&entries, "今天天气怎么样", &config);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn recall_matches_ascii_terms() {
+        let (_root, _agent, store) = store();
+        store
+            .upsert(
+                MemoryScope::Project,
+                "build.tool",
+                "统一使用 pnpm 安装依赖",
+                false,
+            )
+            .unwrap();
+        let entries = store.active();
+        let hits = recall(&entries, "pnpm install fails", &RecallConfig::default());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].description, "统一使用 pnpm 安装依赖");
+    }
+
+    #[test]
+    fn recall_excludes_pinned_entries() {
+        let (_root, _agent, store) = store();
+        store
+            .upsert(
+                MemoryScope::Project,
+                "project.deploy_region",
+                "部署到 eu-central-1",
+                true,
+            )
+            .unwrap();
+        let hits = recall(&store.active(), "部署区域", &RecallConfig::default());
+        assert!(hits.is_empty(), "pinned 条目已在系统提示中，不应重复召回");
+    }
+
+    #[test]
+    fn recall_respects_limit_and_budget() {
+        let (_root, _agent, store) = store();
+        for index in 0..5 {
+            store
+                .upsert(
+                    MemoryScope::Project,
+                    &format!("deploy.region.{index}"),
+                    "部署区域说明",
+                    false,
+                )
+                .unwrap();
+        }
+        let entries = store.active();
+        let hits = recall(
+            &entries,
+            "部署区域",
+            &RecallConfig {
+                limit: 2,
+                max_chars: 0,
+            },
+        );
+        assert_eq!(hits.len(), 2);
+
+        let tiny = recall(
+            &entries,
+            "部署区域",
+            &RecallConfig {
+                limit: 4,
+                max_chars: 20,
+            },
+        );
+        assert!(tiny.len() <= 1, "预算过小时应只保留少量条目");
+    }
+
+    #[test]
+    fn recall_block_wraps_hits() {
+        let (_root, _agent, store) = store();
+        store
+            .upsert(
+                MemoryScope::Project,
+                "project.deploy_region",
+                "部署到 eu-central-1",
+                false,
+            )
+            .unwrap();
+        let (block, count) =
+            recall_block(&store.active(), "部署到哪个区域", &RecallConfig::default()).unwrap();
+        assert_eq!(count, 1);
+        assert!(block.starts_with("<memory-recall"));
+        assert!(block.contains("[项目] 部署到 eu-central-1"));
+        assert!(block.ends_with("</memory-recall>"));
     }
 }

@@ -113,6 +113,7 @@ pub async fn run_print_mode(
     agent_session: &mut crate::agent::AgentSession,
     thinking_level: Option<&str>,
     json_output: bool,
+    memory_recall: Option<crate::provider::openai_compat::MemoryRecall>,
 ) -> anyhow::Result<()> {
     use yoagent::provider::model::ApiProtocol;
 
@@ -125,7 +126,8 @@ pub async fn run_print_mode(
         ApiProtocol::OpenAiCompletions => yoagent::agent::Agent::from_provider(
             crate::provider::openai_compat::RabOpenAiCompatProvider::new(rab_compat)
                 .with_thinking_map(thinking_map)
-                .with_effort_override(std::sync::Arc::new(std::sync::Mutex::new(effort_override))),
+                .with_effort_override(std::sync::Arc::new(std::sync::Mutex::new(effort_override)))
+                .with_memory_recall(memory_recall),
             mc.clone(),
         ),
         ApiProtocol::OpenAiResponses => yoagent::agent::Agent::from_config(mc.clone()),

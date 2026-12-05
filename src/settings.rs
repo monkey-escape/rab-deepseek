@@ -235,6 +235,22 @@ pub struct Settings {
     )]
     pub memory_pinned_budget_chars: Option<usize>,
 
+    /// 每轮自动召回的记忆条数上限（默认 4）。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "memoryRecallLimit"
+    )]
+    pub memory_recall_limit: Option<usize>,
+
+    /// 每轮召回注入的最大字符数（默认 2400）。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "memoryRecallMaxChars"
+    )]
+    pub memory_recall_max_chars: Option<usize>,
+
     // ── Model cycling ──────────────────────────────────────────────
     /// Model patterns for cycling (same format as --models CLI flag).
     #[serde(
@@ -525,6 +541,8 @@ impl Settings {
             compaction: n!(compaction),
             memory_proactive: m!(memory_proactive),
             memory_pinned_budget_chars: m!(memory_pinned_budget_chars),
+            memory_recall_limit: m!(memory_recall_limit),
+            memory_recall_max_chars: m!(memory_recall_max_chars),
             enabled_models: m!(enabled_models),
             quiet_startup: m!(quiet_startup),
             collapse_changelog: m!(collapse_changelog),
@@ -636,6 +654,16 @@ impl Settings {
     /// pinned 记忆注入预算（字符数），0 表示不限制。
     pub fn memory_pinned_budget(&self) -> usize {
         self.memory_pinned_budget_chars.unwrap_or(4000)
+    }
+
+    /// 每轮召回条数上限（0 表示关闭召回）。
+    pub fn memory_recall_limit(&self) -> usize {
+        self.memory_recall_limit.unwrap_or(4)
+    }
+
+    /// 每轮召回注入的最大字符数（0 表示不限制）。
+    pub fn memory_recall_max_chars(&self) -> usize {
+        self.memory_recall_max_chars.unwrap_or(2400)
     }
 }
 

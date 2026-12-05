@@ -417,6 +417,25 @@ pub async fn run_print(
     thinking_level: Option<&str>,
     json_output: bool,
 ) -> anyhow::Result<()> {
+    // 每轮尾部召回：存储指向会话 cwd，预算来自 settings。
+    let memory_recall = {
+        let limit = settings.memory_recall_limit();
+        if limit == 0 {
+            None
+        } else {
+            Some(crate::provider::openai_compat::MemoryRecall {
+                store: crate::memory::MemoryStore::new(
+                    agent_session.cwd(),
+                    &crate::cli::args::get_agent_dir(),
+                ),
+                config: crate::memory::RecallConfig {
+                    limit,
+                    max_chars: settings.memory_recall_max_chars(),
+                },
+            })
+        }
+    };
+
     let mut api_key = resolved
         .as_ref()
         .map(|r| r.api_key.clone())
@@ -519,6 +538,7 @@ pub async fn run_print(
         &mut agent_session,
         thinking_level,
         json_output,
+        memory_recall,
     )
     .await
 }
