@@ -28,10 +28,10 @@ pub fn handle_login(app: &mut App, provider: &str, api_key: Option<&str>) {
                     crate::agent::ui::components::oauth_selector::AuthType::ApiKey,
                 );
             }
-            Err(e) => show_status(app, format!("Login failed: {}", e)),
+            Err(e) => show_status(app, format!("登录失败：{}", e)),
         }
     } else {
-        show_status(app, format!("Usage: /login {} <api-key>", provider));
+        show_status(app, format!("用法：/login {} <api-key>", provider));
     }
 }
 
@@ -51,7 +51,7 @@ pub fn handle_logout(app: &mut App, provider: Option<&str>) {
             show_status(app, msg);
         }
         Err(e) => {
-            show_status(app, format!("Logout failed: {}", e));
+            show_status(app, format!("退出登录失败：{}", e));
         }
     }
 }
@@ -196,7 +196,7 @@ pub fn show_oauth_login_dialog(app: &mut App, tui: &mut TUI, provider_id: &str) 
                 .unwrap_or_else(|| provider_id.to_string())
         });
 
-    app.status_text = Some(format!("Starting OAuth login for {}…", provider_name));
+    app.status_text = Some(format!("正在为 {} 发起 OAuth 登录…", provider_name));
     tui.pop_overlay(); // close the provider selector overlay
 
     // Send progress updates through the agent event channel.
@@ -436,7 +436,7 @@ pub fn show_auth_type_selector(app: &mut App, tui: &mut TUI) {
 pub fn show_auth_type_or_provider_selector(app: &mut App, tui: &mut TUI) {
     let providers = app.registry.list_providers();
     if providers.is_empty() {
-        app.status_text = Some("No providers available for login.".into());
+        app.status_text = Some("没有可用于登录的供应商。".into());
         return;
     }
     // Check if any OAuth providers are registered (from OAuth registry)
@@ -463,8 +463,8 @@ pub fn show_logout_provider_selector(app: &mut App, tui: &mut TUI) {
 
     if logged_in.is_empty() {
         app.status_text = Some(
-            "No stored credentials to remove. /logout only removes credentials saved by /login; \
-             environment variables and models.json config are unchanged."
+            "没有可移除的已存凭证。/logout 仅移除由 /login 保存的凭证； \
+             环境变量与 models.json 配置不受影响。"
                 .into(),
         );
         return;
@@ -490,7 +490,7 @@ pub fn show_logout_provider_selector(app: &mut App, tui: &mut TUI) {
 
     if providers.is_empty() {
         // Providers with stored credentials may not be in registry anymore
-        app.status_text = Some("No registered providers with stored credentials.".into());
+        app.status_text = Some("没有已保存凭证的注册供应商。".into());
         return;
     }
 
@@ -522,7 +522,7 @@ pub(crate) fn complete_login(app: &mut App, provider_id: &str, _auth_type: AuthT
 
     if provider_models.is_empty() {
         app.status_text = Some(format!(
-            "Saved API key for {provider_id}. No models available for this provider. Use /model to select a model."
+            "已保存 {provider_id} 的 API 密钥。该供应商暂无可用模型，请用 /model 选择模型。"
         ));
         return;
     }
@@ -540,9 +540,9 @@ pub(crate) fn complete_login(app: &mut App, provider_id: &str, _auth_type: AuthT
         let model = app.model.clone();
         app.record_model_change(&model);
         app.status_text = Some(format!(
-            "Saved API key for {provider_id}. Selected {first_model}."
+            "已保存 {provider_id} 的 API 密钥。已选择 {first_model}。"
         ));
     } else {
-        app.status_text = Some(format!("Saved API key for {provider_id}."));
+        app.status_text = Some(format!("已保存 {provider_id} 的 API 密钥。"));
     }
 }

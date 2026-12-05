@@ -170,9 +170,9 @@ pub fn open_extensions_selector(app: &mut App, tui: &mut TUI) {
             move || {
                 let app = unsafe { &mut *app_ptr };
                 if let Err(e) = app.settings.save() {
-                    app.status_text = Some(format!("Failed to save extensions globally: {}", e));
+                    app.status_text = Some(format!("保存扩展（全局）失败：{}", e));
                 } else {
-                    app.status_text = Some("Extensions saved globally".into());
+                    app.status_text = Some("扩展已保存（全局）".into());
                 }
             }
         }),
@@ -181,9 +181,9 @@ pub fn open_extensions_selector(app: &mut App, tui: &mut TUI) {
             move || {
                 let app = unsafe { &mut *app_ptr };
                 if let Err(e) = app.settings.save_to_project(&app.cwd) {
-                    app.status_text = Some(format!("Failed to save extensions in project: {}", e));
+                    app.status_text = Some(format!("保存扩展（项目）失败：{}", e));
                 } else {
-                    app.status_text = Some("Extensions saved in project".into());
+                    app.status_text = Some("扩展已保存（项目）".into());
                 }
             }
         }),
@@ -668,7 +668,7 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
             }
             app.settings.set_auto_compact(Some(app.auto_compact));
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save auto-compact: {}", e));
+                app.status_text = Some(format!("保存自动压缩设置失败：{}", e));
             }
         }
         "hide-thinking" => {
@@ -676,7 +676,7 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
             app.propagate_hide_thinking();
             app.settings.set_hide_thinking(Some(app.hide_thinking));
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save hide thinking: {}", e));
+                app.status_text = Some(format!("保存隐藏思考内容设置失败：{}", e));
             }
         }
         "collapse-tool-output" => {
@@ -692,7 +692,7 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
             app.settings
                 .set_collapse_tool_output(Some(app.collapse_tool_output));
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save tool output setting: {}", e));
+                app.status_text = Some(format!("保存工具输出设置失败：{}", e));
             }
         }
         "thinking-level" => {
@@ -705,7 +705,7 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
             app.footer.borrow_mut().set_thinking_level(level.clone());
             app.settings.set_default_thinking_level(level);
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save thinking level: {}", e));
+                app.status_text = Some(format!("保存思考档位失败：{}", e));
             }
         }
         "theme" => {
@@ -715,72 +715,72 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
                 app.settings.theme = Some(new_value.to_string());
                 app.settings.mark_modified("theme");
                 if let Err(e) = app.settings.save() {
-                    app.status_text = Some(format!("Failed to save theme: {}", e));
+                    app.status_text = Some(format!("保存主题失败：{}", e));
                 }
-                app.status_text = Some(format!("Theme: {}", new_value));
+                app.status_text = Some(format!("主题：{}", new_value));
             }
         }
         "transport" => {
             app.settings.transport = Some(new_value.to_string());
             app.settings.mark_modified("transport");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save transport: {}", e));
+                app.status_text = Some(format!("保存传输方式失败：{}", e));
             }
         }
         "steering-mode" => {
             app.settings.steering_mode = Some(new_value.to_string());
             app.settings.mark_modified("steeringMode");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save steering mode: {}", e));
+                app.status_text = Some(format!("保存引导模式失败：{}", e));
             }
         }
         "follow-up-mode" => {
             app.settings.follow_up_mode = Some(new_value.to_string());
             app.settings.mark_modified("followUpMode");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save follow-up mode: {}", e));
+                app.status_text = Some(format!("保存跟进模式失败：{}", e));
             }
         }
         "quiet-startup" => {
             app.settings.quiet_startup = Some(new_value == "true");
             app.settings.mark_modified("quietStartup");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save quiet startup: {}", e));
+                app.status_text = Some(format!("保存静默启动设置失败：{}", e));
             }
         }
         "collapse-changelog" => {
             app.settings.collapse_changelog = Some(new_value == "true");
             app.settings.mark_modified("collapseChangelog");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save collapse changelog: {}", e));
+                app.status_text = Some(format!("保存折叠更新日志设置失败：{}", e));
             }
         }
         "verbose" => {
             app.settings.verbose = new_value == "true";
             app.settings.mark_modified("verbose");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save verbose: {}", e));
+                app.status_text = Some(format!("保存详细输出设置失败：{}", e));
             }
         }
         "double-escape-action" => {
             app.settings.double_escape_action = Some(new_value.to_string());
             app.settings.mark_modified("doubleEscapeAction");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save double-escape action: {}", e));
+                app.status_text = Some(format!("保存双击 Esc 动作失败：{}", e));
             }
         }
         "tree-filter-mode" => {
             app.settings.tree_filter_mode = Some(new_value.to_string());
             app.settings.mark_modified("treeFilterMode");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save tree filter mode: {}", e));
+                app.status_text = Some(format!("保存树过滤模式失败：{}", e));
             }
         }
         "show-hardware-cursor" => {
             app.settings.show_hardware_cursor = Some(new_value == "true");
             app.settings.mark_modified("showHardwareCursor");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save hardware cursor: {}", e));
+                app.status_text = Some(format!("保存硬件光标设置失败：{}", e));
             }
         }
         "editor-padding" => {
@@ -788,7 +788,7 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
                 app.settings.editor_padding_x = Some(v);
                 app.settings.mark_modified("editorPaddingX");
                 if let Err(e) = app.settings.save() {
-                    app.status_text = Some(format!("Failed to save editor padding: {}", e));
+                    app.status_text = Some(format!("保存编辑器内边距失败：{}", e));
                 }
             }
         }
@@ -797,7 +797,7 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
                 app.settings.output_pad = Some(v);
                 app.settings.mark_modified("outputPad");
                 if let Err(e) = app.settings.save() {
-                    app.status_text = Some(format!("Failed to save output padding: {}", e));
+                    app.status_text = Some(format!("保存输出内边距失败：{}", e));
                 }
             }
         }
@@ -806,7 +806,7 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
                 app.settings.autocomplete_max_visible = Some(v);
                 app.settings.mark_modified("autocompleteMaxVisible");
                 if let Err(e) = app.settings.save() {
-                    app.status_text = Some(format!("Failed to save autocomplete max: {}", e));
+                    app.status_text = Some(format!("保存自动补全上限失败：{}", e));
                 }
             }
         }
@@ -814,21 +814,21 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
             app.settings.enable_skill_commands = Some(new_value == "true");
             app.settings.mark_modified("enableSkillCommands");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save skill commands: {}", e));
+                app.status_text = Some(format!("保存技能命令设置失败：{}", e));
             }
         }
         "install-telemetry" => {
             app.settings.enable_install_telemetry = Some(new_value == "true");
             app.settings.mark_modified("enableInstallTelemetry");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save install telemetry: {}", e));
+                app.status_text = Some(format!("保存安装遥测设置失败：{}", e));
             }
         }
         "default-project-trust" => {
             app.settings.default_project_trust = Some(new_value.to_string());
             app.settings.mark_modified("defaultProjectTrust");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save project trust: {}", e));
+                app.status_text = Some(format!("保存项目信任设置失败：{}", e));
             }
         }
         "http-idle-timeout" => {
@@ -843,7 +843,7 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
             app.settings.http_idle_timeout_ms = Some(ms);
             app.settings.mark_modified("httpIdleTimeoutMs");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save HTTP idle timeout: {}", e));
+                app.status_text = Some(format!("保存 HTTP 空闲超时失败：{}", e));
             }
         }
         "clear-on-shrink" => {
@@ -853,7 +853,7 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
             app.settings
                 .mark_nested_modified("terminal", "clearOnShrink");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save clear on shrink: {}", e));
+                app.status_text = Some(format!("保存缩小清除设置失败：{}", e));
             }
         }
         "terminal-progress" => {
@@ -863,7 +863,7 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
             app.settings
                 .mark_nested_modified("terminal", "showTerminalProgress");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save terminal progress: {}", e));
+                app.status_text = Some(format!("保存终端进度设置失败：{}", e));
             }
         }
         "warnings-anthropic-extra-usage" => {
@@ -873,7 +873,7 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
             app.settings
                 .mark_nested_modified("warnings", "anthropicExtraUsage");
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save warning setting: {}", e));
+                app.status_text = Some(format!("保存警告设置失败：{}", e));
             }
         }
         _ => {}
@@ -884,10 +884,10 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
 pub fn open_tree_selector(app: &mut App, tui: &mut TUI) {
     use crate::agent::ui::components::tree_selector::TreeSelector;
 
-    app.status_text = Some("Building tree...".into());
+    app.status_text = Some("正在构建会话树...".into());
 
     let Some(ref session) = app.session else {
-        app.status_text = Some("No session".into());
+        app.status_text = Some("暂无会话".into());
         return;
     };
     let entries = session.session().get_entries().to_vec();

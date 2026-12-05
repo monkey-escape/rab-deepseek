@@ -607,7 +607,7 @@ impl App {
         match provider::ProviderRegistry::load(&provider::get_agent_dir()) {
             Ok(new_reg) => self.registry = Arc::new(new_reg),
             Err(e) => {
-                self.status_text = Some(format!("Failed to refresh registry: {}", e));
+                self.status_text = Some(format!("刷新模型注册表失败：{}", e));
             }
         }
     }
@@ -818,7 +818,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                                 app.status_text =
                                     Some(format!("Failed to save default model: {}", e));
                             } else {
-                                app.status_text = Some(format!("Model: {}", full_id));
+                                app.status_text = Some(format!("模型：{}", full_id));
                             }
                         }
                     }
@@ -834,7 +834,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                                 app.status_text =
                                     Some(format!("Failed to save model scope: {}", e));
                             } else {
-                                app.status_text = Some("Model scope saved to settings".into());
+                                app.status_text = Some("模型范围已保存到设置".into());
                             }
                         }
                         _ => {
@@ -844,7 +844,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                                 app.status_text =
                                     Some(format!("Failed to save model scope: {}", e));
                             } else if ids.is_some() {
-                                app.status_text = Some("Model scope saved to settings".into());
+                                app.status_text = Some("模型范围已保存到设置".into());
                             }
                         }
                     },
@@ -861,16 +861,16 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                     }
                     OverlayResult::LoginApiKeyProvided { provider, key } => {
                         if let Some(err_msg) = key.strip_prefix("OAUTH_LOGIN_FAILED:") {
-                            app.status_text = Some(format!("OAuth login failed: {}", err_msg));
+                            app.status_text = Some(format!("OAuth 登录失败：{}", err_msg));
                         } else {
                             match crate::provider::auth::login(&provider, &key) {
                                 Ok(_) => {
-                                    app.status_text = Some(format!("Logged in to {}", provider));
+                                    app.status_text = Some(format!("已登录 {}", provider));
                                     app.refresh_registry();
                                     handle_login(&mut app, &provider, Some(&key));
                                 }
                                 Err(e) => {
-                                    app.status_text = Some(format!("Login failed: {}", e));
+                                    app.status_text = Some(format!("登录失败：{}", e));
                                 }
                             }
                         }
@@ -878,7 +878,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                     OverlayResult::LogoutProviderSelected(provider_id) => {
                         match crate::provider::auth::logout(Some(&provider_id)) {
                             Ok(true) => {
-                                app.status_text = Some(format!("Logged out from {}", provider_id));
+                                app.status_text = Some(format!("已退出登录：{}", provider_id));
                                 app.refresh_registry();
                             }
                             Ok(false) => {
@@ -886,7 +886,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                                     Some(format!("No credentials for {}", provider_id));
                             }
                             Err(e) => {
-                                app.status_text = Some(format!("Logout failed: {}", e));
+                                app.status_text = Some(format!("退出登录失败：{}", e));
                             }
                         }
                     }
@@ -941,7 +941,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                         }
                     }
                     OverlayResult::ImportCancelled => {
-                        show_status(&mut app, "Import cancelled.");
+                        show_status(&mut app, "已取消导入。");
                     }
                     OverlayResult::ForkMessageSelected(entry_id) => {
                         let source_path = app
@@ -1022,7 +1022,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                         let current_leaf =
                             app.session.as_ref().and_then(|s| s.session().get_leaf_id());
                         if current_leaf.as_deref() == Some(&entry_id) {
-                            app.status_text = Some("Already at this point".to_string());
+                            app.status_text = Some("已在该位置".to_string());
                         } else {
                             show_summarization_prompt(&mut app, &mut tui, &entry_id);
                         }
@@ -1045,7 +1045,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                                         app.rebuild_from_session_context();
                                     }
                                     Err(e) => {
-                                        app.status_text = Some(format!("Navigation error: {}", e));
+                                        app.status_text = Some(format!("导航错误：{}", e));
                                     }
                                 }
                             }
@@ -1053,13 +1053,12 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                             if let Some(ref mut session) = app.session {
                                 match session.session_mut().set_leaf_id(&entry_id) {
                                     Ok(_) => {
-                                        app.status_text = Some(
-                                            "Navigated to selected point (no summary)".to_string(),
-                                        );
+                                        app.status_text =
+                                            Some("已导航到所选位置（无摘要）".to_string());
                                         app.rebuild_from_session_context();
                                     }
                                     Err(e) => {
-                                        app.status_text = Some(format!("Navigation error: {}", e));
+                                        app.status_text = Some(format!("导航错误：{}", e));
                                     }
                                 }
                             }
@@ -1268,7 +1267,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                         .collect();
 
                     if user_messages.is_empty() {
-                        show_status(&mut app, "No messages to fork from".to_string());
+                        show_status(&mut app, "没有可供 fork 的消息".to_string());
                     } else {
                         let signal_select = app.overlay_result_signal.clone();
                         let signal_cancel = app.overlay_result_signal.clone();
@@ -1299,7 +1298,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                         Some(&app.cwd),
                     );
                     app.switch_to_session(new_session);
-                    show_status(&mut app, format!("Switched to session: {}", path.display()));
+                    show_status(&mut app, format!("已切换到会话：{}", path.display()));
                 }
                 _ => {}
             }

@@ -233,7 +233,7 @@ pub fn handle_input(app: &mut App, tui: &mut TUI, term: &mut ProcessTerminal, ke
             app.propagate_hide_thinking();
             app.settings.set_hide_thinking(Some(app.hide_thinking));
             if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("Failed to save thinking visibility: {}", e));
+                app.status_text = Some(format!("保存思考可见性设置失败：{}", e));
             }
             show_status(
                 app,
@@ -285,14 +285,14 @@ pub(crate) fn handle_clear(app: &mut App) {
         app.should_quit = true;
     } else {
         app.editor.borrow_mut().editor.set_text("");
-        app.status_text = Some("Cleared".into());
+        app.status_text = Some("已清空".into());
     }
 }
 
 /// Cycle thinking level through the levels available for the current model.
 pub fn handle_thinking_cycle(app: &mut App) {
     if app.available_models.is_empty() && app.model.is_empty() {
-        app.status_text = Some("No model selected".into());
+        app.status_text = Some("未选择模型".into());
         return;
     }
 
@@ -314,7 +314,7 @@ pub fn handle_thinking_cycle(app: &mut App) {
     app.settings
         .set_default_thinking_level(Some(next.to_string()));
     if let Err(e) = app.settings.save() {
-        app.status_text = Some(format!("Failed to save thinking level: {}", e));
+        app.status_text = Some(format!("保存思考档位失败：{}", e));
     }
     if let Some(ref mut agent_session) = app.session {
         agent_session.on_thinking_level_change(next);
@@ -322,7 +322,7 @@ pub fn handle_thinking_cycle(app: &mut App) {
     if let Some(ref s) = app.session {
         app.footer.borrow_mut().refresh_from_session(s.session());
     }
-    show_status(app, format!("Thinking level: {}", next));
+    show_status(app, format!("思考档位：{}", next));
 }
 
 /// Cycle model forward (dir=1) or backward (dir=-1).
@@ -348,7 +348,7 @@ pub fn handle_model_cycle(app: &mut App, dir: isize) {
 
     let n = model_pool.len();
     if n == 0 {
-        app.status_text = Some("No models available".into());
+        app.status_text = Some("没有可用模型".into());
         return;
     }
 
@@ -375,7 +375,7 @@ pub fn handle_model_cycle(app: &mut App, dir: isize) {
     if let Err(e) = app.settings.save() {
         eprintln!("Warning: failed to save default model: {}", e);
     }
-    show_status(app, format!("Model: {}", app.model));
+    show_status(app, format!("模型：{}", app.model));
 }
 
 /// Toggle all tool output expansion (Ctrl+O).
@@ -394,7 +394,7 @@ pub fn handle_tools_expand(app: &mut App) {
     app.settings
         .set_collapse_tool_output(Some(app.collapse_tool_output));
     if let Err(e) = app.settings.save() {
-        app.status_text = Some(format!("Failed to save tool output setting: {}", e));
+        app.status_text = Some(format!("保存工具输出设置失败：{}", e));
     }
     show_status(
         app,
@@ -413,7 +413,7 @@ pub fn handle_editor_external(app: &mut App, tui: &mut TUI, term: &mut ProcessTe
         .unwrap_or_default();
 
     if editor_cmd.is_empty() {
-        app.status_text = Some("No editor configured. Set $VISUAL or $EDITOR.".into());
+        app.status_text = Some("未配置编辑器，请设置 $VISUAL 或 $EDITOR。".into());
         return;
     }
 
@@ -428,7 +428,7 @@ pub fn handle_editor_external(app: &mut App, tui: &mut TUI, term: &mut ProcessTe
 
     let current_text = app.editor.borrow().editor.get_text();
     if let Err(e) = std::fs::write(&tmp_file, &current_text) {
-        app.status_text = Some(format!("Failed to write temp file: {}", e));
+        app.status_text = Some(format!("写入临时文件失败：{}", e));
         return;
     }
 
@@ -436,7 +436,7 @@ pub fn handle_editor_external(app: &mut App, tui: &mut TUI, term: &mut ProcessTe
     let (editor, args) = parts.split_first().unwrap_or((&"", &[]));
 
     // ── Suspend TUI ──
-    app.status_text = Some(format!("Opening {} ...", editor_cmd));
+    app.status_text = Some(format!("正在打开 {} ...", editor_cmd));
     let mut suspend_buf = Vec::new();
     let _ = term.stop(&mut suspend_buf);
     let _ = term.show_cursor(&mut suspend_buf);
@@ -477,15 +477,15 @@ pub fn handle_editor_external(app: &mut App, tui: &mut TUI, term: &mut ProcessTe
                 app.editor.borrow_mut().check_autocomplete();
             }
             let _ = std::fs::remove_file(&tmp_file);
-            app.status_text = Some("Editor closed".into());
+            app.status_text = Some("编辑器已关闭".into());
         }
         Ok(_) => {
             let _ = std::fs::remove_file(&tmp_file);
-            app.status_text = Some("Editor exited with non-zero status".into());
+            app.status_text = Some("编辑器以非零状态退出".into());
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_file);
-            app.status_text = Some(format!("Failed to launch editor: {}", e));
+            app.status_text = Some(format!("启动编辑器失败：{}", e));
         }
     }
 }
@@ -525,7 +525,7 @@ pub fn handle_follow_up(app: &mut App, text: String) {
         let follow_msg = user_agent_message(&trimmed);
         if let Some(ref agent) = app.agent {
             agent.follow_up(follow_msg);
-            app.status_text = Some("Follow-up queued — will send when agent finishes".into());
+            app.status_text = Some("跟进消息已入队——将在回合结束后发送".into());
         }
         return;
     }
@@ -538,7 +538,7 @@ pub fn handle_follow_up(app: &mut App, text: String) {
         msgs.push(user_agent_message(&trimmed));
         app.pending_preloaded_msgs = Some(msgs);
         app.pending_submit = Some(trimmed);
-        app.status_text = Some("Queued messages + follow-up will be sent next".into());
+        app.status_text = Some("已入队消息与跟进消息将在下一步发送".into());
         return;
     }
 
@@ -553,7 +553,7 @@ pub fn handle_dequeue(app: &mut App) -> bool {
     if let Some(msg) = app.pending_submit.take() {
         app.pending_preloaded_msgs.take(); // discard preloaded queue, user wants to edit
         app.editor.borrow_mut().editor.set_text(&msg);
-        app.status_text = Some("Queued message restored to editor".into());
+        app.status_text = Some("已入队消息已恢复到编辑器".into());
         return true;
     }
 
@@ -585,11 +585,11 @@ pub fn handle_dequeue(app: &mut App) -> bool {
     if !parts.is_empty() {
         let combined = parts.join("\n");
         app.editor.borrow_mut().editor.set_text(&combined);
-        app.status_text = Some("Queued messages restored to editor".into());
+        app.status_text = Some("已入队消息已恢复到编辑器".into());
         return true;
     }
 
-    app.status_text = Some("No queued message".into());
+    app.status_text = Some("没有已入队的消息".into());
     false
 }
 
@@ -640,5 +640,5 @@ pub fn interrupt_streaming(app: &mut App) {
         );
     }
 
-    app.status_text = Some("Interrupted".into());
+    app.status_text = Some("已中断".into());
 }

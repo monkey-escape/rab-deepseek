@@ -238,7 +238,7 @@ pub fn handle_bang_command(app: &mut App, command: String) {
                     tool_name: "bash".into(),
                     result: YoResult {
                         content: vec![YoContent::Text {
-                            text: format!("Failed to execute: {:#}", e),
+                            text: format!("执行失败：{:#}", e),
                         }],
                         details: serde_json::Value::Null,
                     },

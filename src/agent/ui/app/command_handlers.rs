@@ -50,7 +50,7 @@ pub fn handle_slash_command(app: &mut App, input: &str) {
                     }
                     Err(e) => {
                         drop((ext, cmd));
-                        show_status(app, format!("Error executing /{}: {}", cmd_name, e));
+                        show_status(app, format!("执行 /{} 失败：{}", cmd_name, e));
                         return;
                     }
                 }
@@ -94,7 +94,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             }
             let model_ref = app.model.clone();
             app.record_model_change(&model_ref);
-            app.status_text = Some(format!("Model: {}/{}", app.current_provider, app.model));
+            app.status_text = Some(format!("模型：{}/{}", app.current_provider, app.model));
         }
         CommandResult::ShowHelp => {
             // Needs TUI overlay - defer
@@ -138,10 +138,10 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             let mut reload_parts: Vec<&str> = Vec::new();
             match app.settings.reload(&app.cwd) {
                 Err(e) => {
-                    app.status_text = Some(format!("Failed to reload settings: {}", e));
+                    app.status_text = Some(format!("重新加载设置失败：{}", e));
                 }
                 Ok(()) => {
-                    reload_parts.push("settings");
+                    reload_parts.push("设置");
                     // Apply reloaded settings to runtime state
                     if let Some(level) = app.settings.default_thinking_level.clone() {
                         app.thinking_level = Some(level.clone());
@@ -175,7 +175,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                         && crate::agent::ui::theme::set_theme(theme_name).is_ok()
                     {
                         app.theme = crate::agent::ui::theme::current_theme().clone();
-                        reload_parts.push("theme");
+                        reload_parts.push("主题");
                     }
                 }
             }
@@ -189,12 +189,12 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                 match crate::tui::keybindings::Keybindings::load(&home) {
                     Ok(custom) => kb.merge(custom),
                     Err(e) => {
-                        app.status_text = Some(format!("Failed to load keybindings: {}", e));
+                        app.status_text = Some(format!("加载快捷键失败：{}", e));
                     }
                 }
             }
             crate::tui::keybindings::init_keybindings(kb);
-            reload_parts.push("keybindings");
+            reload_parts.push("快捷键");
 
             // 3.5 Reload all extensions from disk
             {
@@ -212,7 +212,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                     &models,
                     &provider_models,
                 );
-                reload_parts.push("extensions");
+                reload_parts.push("扩展");
             }
 
             // 4. Skills are reloaded inside rebuild_ext_state below
@@ -221,12 +221,12 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                 crate::agent::prompt_templates::load_prompt_templates(&app.prompt_template_dirs);
             // Only report if there are any template dirs configured
             if !app.prompt_template_dirs.is_empty() {
-                reload_parts.push("prompts");
+                reload_parts.push("提示模板");
             }
 
             // 5. Reload context files and rebuild system prompt
             super::overlays::refresh_agent_config(app);
-            reload_parts.push("skills");
+            reload_parts.push("技能");
             {
                 let skill_names: Vec<String> = app.skills.iter().map(|s| s.name.clone()).collect();
                 let template_names: Vec<String> = app
@@ -255,15 +255,15 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                     theme_names,
                 );
             }
-            reload_parts.push("system prompt");
-            reload_parts.push("context files");
+            reload_parts.push("系统提示词");
+            reload_parts.push("上下文文件");
 
             // 7. Notify extensions that reload is complete (pi-compatible: session_start)
             for ext in app.extensions.iter() {
                 ext.on_session_start("reload");
             }
 
-            show_status(app, format!("{} reloaded.", reload_parts.join(", ")));
+            show_status(app, format!("{} 已重新加载。", reload_parts.join(", ")));
         }
         CommandResult::NewSession => {
             // Matching pi's handleClearCommand:
@@ -314,7 +314,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
         CommandResult::SessionSwitched { path } => {
             let new_session = crate::agent::AgentSession::open(&path, None, Some(&app.cwd));
             app.switch_to_session(new_session);
-            app.status_text = Some(format!("Switched to session: {}", path.display()));
+            app.status_text = Some(format!("已切换到会话：{}", path.display()));
         }
         CommandResult::SessionInfo { .. } => {
             // Compute from the live session on demand.
@@ -416,7 +416,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             match result {
                 Ok(path) => {
                     let display = crate::builtin::shorten_path(path.to_string_lossy().as_ref());
-                    show_status(app, format!("✓ Session exported to: {}", display));
+                    show_status(app, format!("✓ 会话已导出到：{}", display));
                 }
                 Err(msg) => {
                     show_status(app, format!("✗ {}", msg));
@@ -463,14 +463,14 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             let text = match text {
                 Some(t) => t,
                 None => {
-                    show_status(app, "No agent messages to copy yet.");
+                    show_status(app, "还没有可复制的助手消息。");
                     return;
                 }
             };
 
             // Pi-compatible clipboard copy (includes OSC 52 fallback)
             copy_to_clipboard(&text);
-            show_status(app, "Copied last agent message to clipboard");
+            show_status(app, "已复制最后一条助手消息到剪贴板");
         }
         CommandResult::ShowChangelog => {
             let msg = "Changelog - not yet implemented.".to_string();
@@ -655,11 +655,11 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
         CommandResult::Stop => {
             app.stop_requested
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            app.status_text = Some("Stop requested — finishing current turn…".into());
+            app.status_text = Some("已请求停止——正在完成当前回合…".into());
         }
         CommandResult::FollowUp { text } => {
             if text.is_empty() {
-                app.status_text = Some("Usage: /follow-up <message>".into());
+                app.status_text = Some("用法：/follow-up <消息>".into());
                 return;
             }
 
@@ -667,7 +667,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                 if let Some(ref agent) = app.agent {
                     agent.follow_up(super::user_agent_message(&text));
                 }
-                app.status_text = Some("Message queued — will be sent after agent responds".into());
+                app.status_text = Some("消息已入队——将在助手回复后再发送".into());
                 return;
             }
 

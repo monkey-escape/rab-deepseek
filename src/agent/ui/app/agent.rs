@@ -40,7 +40,7 @@ pub fn submit_message(app: &mut App, message: String) {
             let steer_msg = super::user_agent_message(&expanded);
             if let Some(ref agent) = app.agent {
                 agent.steer(steer_msg);
-                app.status_text = Some("Skill/template steering message sent".into());
+                app.status_text = Some("技能/模板引导消息已发送".into());
             }
             return;
         }
@@ -64,7 +64,7 @@ pub fn submit_message(app: &mut App, message: String) {
         let steer_msg = super::user_agent_message(&trimmed);
         if let Some(ref agent) = app.agent {
             agent.steer(steer_msg);
-            app.status_text = Some("Steering message sent — will be processed next".into());
+            app.status_text = Some("引导消息已发送——将在下一步处理".into());
         }
         // Reset overflow recovery for the steer'd message
         if let Some(ref mut s) = app.session {
@@ -355,7 +355,7 @@ pub fn handle_session_picker_input(app: &mut App, key: &crossterm::event::KeyEve
                 if let Some((path, name)) = picker.take_pending_rename() {
                     let mut session = crate::agent::session::Session::open(&path, Some(&app.cwd));
                     session.append_session_info(&name);
-                    app.status_text = Some(format!("Session renamed to: {}", name));
+                    app.status_text = Some(format!("会话已重命名为：{}", name));
                 }
             }
             KeyCode::Char(c) => {
@@ -415,7 +415,7 @@ pub fn handle_session_picker_input(app: &mut App, key: &crossterm::event::KeyEve
 /// Called from the main loop when pending_compact is set.
 pub async fn handle_compact_command(app: &mut App, custom_instructions: Option<String>) {
     if app.session.is_none() {
-        show_status(app, "No active session to compact".to_string());
+        show_status(app, "当前没有可压缩的活动会话".to_string());
         return;
     }
 
@@ -439,17 +439,17 @@ pub async fn handle_compact_command(app: &mut App, custom_instructions: Option<S
             app.status_text = None;
             if summary.is_empty() {
                 // Nothing was compacted — check why (matching pi)
-                let reason = "Nothing to compact (session too small)";
+                let reason = "没有可压缩的内容（会话太小）";
                 show_status(app, reason.to_string());
             } else {
                 app.rebuild_from_session_context();
-                show_status(app, "Compaction completed".to_string());
+                show_status(app, "压缩已完成".to_string());
             }
         }
         Err(e) => {
             app.working.stop();
             app.status_text = None;
-            show_status(app, format!("Compaction failed: {}", e));
+            show_status(app, format!("压缩失败：{}", e));
         }
     }
 }
@@ -471,14 +471,14 @@ pub async fn handle_auto_compact(app: &mut App) {
             if let Some(ref s) = app.session {
                 app.footer.borrow_mut().refresh_from_session(s.session());
             }
-            app.status_text = Some("Auto-compaction completed".to_string());
+            app.status_text = Some("自动压缩已完成".to_string());
         }
         Ok(false) => {
             // No compaction needed — nothing to do
         }
         Err(e) => {
             eprintln!("Warning: Auto-compaction failed: {}", e);
-            app.status_text = Some(format!("Auto-compaction skipped: {}", e));
+            app.status_text = Some(format!("自动压缩已跳过：{}", e));
         }
     }
 }

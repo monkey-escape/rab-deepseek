@@ -199,7 +199,7 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
             }
             // Surface provider errors carried by the turn's final message.
             if let Some(err) = crate::agent::types::message_error(&message) {
-                super::show_status(app, format!("Provider error: {}", err));
+                super::show_status(app, format!("供应商错误：{}", err));
             }
             // Pi-compatible shouldStopAfterTurn: if stop was requested, save
             // the steer/follow-up queues so they're preserved for the next run
@@ -241,7 +241,7 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
                     && stop_reason != &yoagent::types::StopReason::ToolUse
                 {
                     if let Some(err) = error_message {
-                        super::show_status(app, format!("Provider error: {}", err));
+                        super::show_status(app, format!("供应商错误：{}", err));
                         break;
                     }
                     // Check for any visible content: non-empty text or tool calls.
