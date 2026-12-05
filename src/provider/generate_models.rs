@@ -31,186 +31,15 @@ struct ProviderInfo {
     headers: &'static [(&'static str, &'static str)],
 }
 
-const TARGET_PROVIDERS: &[ProviderInfo] = &[
-    // ── Existing providers ───────────────────────────────────────────
-    ProviderInfo {
-        key: "github-copilot",
-        models_dev_key: "github-copilot",
-        name: "GitHub Copilot",
-        base_url: "https://api.individual.githubcopilot.com",
-        default_api: "",
-        env_var: "COPILOT_GITHUB_TOKEN",
-        headers: &[
-            ("User-Agent", "GitHubCopilotChat/0.35.0"),
-            ("Editor-Version", "vscode/1.107.0"),
-            ("Editor-Plugin-Version", "copilot-chat/0.35.0"),
-            ("Copilot-Integration-Id", "vscode-chat"),
-        ],
-    },
-    ProviderInfo {
-        key: "opencode",
-        models_dev_key: "opencode",
-        name: "OpenCode Zen",
-        base_url: "https://opencode.ai/zen",
-        default_api: "",
-        env_var: "OPENCODE_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "opencode-go",
-        models_dev_key: "opencode-go",
-        name: "OpenCode Zen Go",
-        base_url: "https://opencode.ai/zen/go",
-        default_api: "",
-        env_var: "OPENCODE_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "deepseek",
-        models_dev_key: "deepseek",
-        name: "DeepSeek",
-        base_url: "https://api.deepseek.com",
-        default_api: "openai-completions",
-        env_var: "DEEPSEEK_API_KEY",
-        headers: &[],
-    },
-    // ── New providers (pi-compatible) ────────────────────────────────
-    ProviderInfo {
-        key: "anthropic",
-        models_dev_key: "anthropic",
-        name: "Anthropic",
-        base_url: "https://api.anthropic.com",
-        default_api: "anthropic-messages",
-        env_var: "ANTHROPIC_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "google",
-        models_dev_key: "google",
-        name: "Google Gemini",
-        base_url: "https://generativelanguage.googleapis.com",
-        default_api: "google-generative-ai",
-        env_var: "GEMINI_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "openai",
-        models_dev_key: "openai",
-        name: "OpenAI",
-        base_url: "https://api.openai.com/v1",
-        default_api: "openai-responses",
-        env_var: "OPENAI_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "xai",
-        models_dev_key: "xai",
-        name: "xAI",
-        base_url: "https://api.x.ai/v1",
-        default_api: "openai-completions",
-        env_var: "XAI_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "groq",
-        models_dev_key: "groq",
-        name: "Groq",
-        base_url: "https://api.groq.com/openai/v1",
-        default_api: "openai-completions",
-        env_var: "GROQ_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "cerebras",
-        models_dev_key: "cerebras",
-        name: "Cerebras",
-        base_url: "https://api.cerebras.ai/v1",
-        default_api: "openai-completions",
-        env_var: "CEREBRAS_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "mistral",
-        models_dev_key: "mistral",
-        name: "Mistral",
-        base_url: "https://api.mistral.ai",
-        default_api: "mistral-conversations",
-        env_var: "MISTRAL_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "openrouter",
-        models_dev_key: "openrouter",
-        name: "OpenRouter",
-        base_url: "https://openrouter.ai/api/v1",
-        default_api: "openai-completions",
-        env_var: "OPENROUTER_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "minimax",
-        models_dev_key: "minimax",
-        name: "MiniMax",
-        base_url: "https://api.minimaxi.com/anthropic",
-        default_api: "anthropic-messages",
-        env_var: "MINIMAX_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "moonshotai",
-        models_dev_key: "moonshotai",
-        name: "Moonshot AI",
-        base_url: "https://api.moonshot.ai/v1",
-        default_api: "openai-completions",
-        env_var: "MOONSHOT_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "together",
-        models_dev_key: "togetherai",
-        name: "Together AI",
-        base_url: "https://api.together.ai/v1",
-        default_api: "openai-completions",
-        env_var: "TOGETHER_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "fireworks",
-        models_dev_key: "fireworks-ai",
-        name: "Fireworks AI",
-        base_url: "https://api.fireworks.ai/inference",
-        default_api: "anthropic-messages",
-        env_var: "FIREWORKS_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "huggingface",
-        models_dev_key: "huggingface",
-        name: "Hugging Face",
-        base_url: "https://router.huggingface.co/v1",
-        default_api: "openai-completions",
-        env_var: "HF_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "zai",
-        models_dev_key: "zai-coding-plan",
-        name: "Z.ai (Zhipu AI)",
-        base_url: "https://api.z.ai/api/paas/v4",
-        default_api: "openai-completions",
-        env_var: "ZAI_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "nvidia",
-        models_dev_key: "nvidia",
-        name: "NVIDIA NIM",
-        base_url: "https://integrate.api.nvidia.com/v1",
-        default_api: "openai-completions",
-        env_var: "NVIDIA_API_KEY",
-        headers: &[],
-    },
-];
+const TARGET_PROVIDERS: &[ProviderInfo] = &[ProviderInfo {
+    key: "deepseek",
+    models_dev_key: "deepseek",
+    name: "DeepSeek",
+    base_url: "https://api.deepseek.com",
+    default_api: "openai-completions",
+    env_var: "DEEPSEEK_API_KEY",
+    headers: &[],
+}];
 
 /// Run the generate. Called from main.rs when args contain "generate-models".
 pub async fn run_generate_models() -> anyhow::Result<()> {
@@ -301,6 +130,10 @@ pub async fn run_generate_models() -> anyhow::Result<()> {
 
             providers_obj.insert(info.key.to_string(), provider_entry);
         }
+
+        // DeepSeek-only fork: drop every provider that is not a target so
+        // stale entries from earlier catalogs cannot linger.
+        providers_obj.retain(|k, _| TARGET_PROVIDERS.iter().any(|t| t.key == k));
 
         // Count total models
         providers_obj

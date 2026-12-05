@@ -405,65 +405,6 @@ fn inject_github_copilot_headers(model_config: &mut ModelConfig, api_key: &str) 
         .or_insert_with(|| "cli".into());
 }
 
-/// Inject provider-specific attribution and session headers into a ModelConfig.
-///
-/// Pi-compatible: mirrors pi's `mergeProviderAttributionHeaders` in
-/// `provider-attribution.ts`. Adds:
-/// - OpenCode: `x-opencode-session` + `x-opencode-client` (always, when session ID
-///   is available and provider is opencode or base URL matches opencode.ai)
-/// - OpenRouter: `HTTP-Referer`, `X-OpenRouter-Title`, `X-OpenRouter-Categories`
-/// - NVIDIA NIM: `X-BILLING-INVOKE-ORIGIN`
-///
-/// Attribution headers (OpenRouter, NVIDIA) are only added when telemetry is enabled.
-pub fn inject_provider_attribution_headers(
-    model_config: &mut ModelConfig,
-    session_id: Option<&str>,
-    enable_telemetry: bool,
-) {
-    // Session headers for OpenCode (always sent when session ID is available).
-    if let Some(sid) = session_id {
-        let is_opencode = model_config.provider == "opencode"
-            || model_config.provider == "opencode-go"
-            || model_config.base_url.contains("opencode.ai");
-        if is_opencode {
-            model_config
-                .headers
-                .entry("x-opencode-session".into())
-                .or_insert_with(|| sid.to_string());
-            model_config
-                .headers
-                .entry("x-opencode-client".into())
-                .or_insert_with(|| "rab".into());
-        }
-    }
-
-    // Attribution headers (only when install telemetry is enabled).
-    if enable_telemetry {
-        if model_config.provider == "openrouter" || model_config.base_url.contains("openrouter.ai")
-        {
-            model_config
-                .headers
-                .entry("HTTP-Referer".into())
-                .or_insert_with(|| "https://rab.dev".into());
-            model_config
-                .headers
-                .entry("X-OpenRouter-Title".into())
-                .or_insert_with(|| "rab".into());
-            model_config
-                .headers
-                .entry("X-OpenRouter-Categories".into())
-                .or_insert_with(|| "cli-agent".into());
-        } else if model_config.provider == "nvidia"
-            || model_config.base_url.contains("integrate.api.nvidia.com")
-        {
-            model_config
-                .headers
-                .entry("X-BILLING-INVOKE-ORIGIN".into())
-                .or_insert_with(|| "Rab".into());
-        }
-    }
-}
-
 pub fn get_agent_dir() -> std::path::PathBuf {
     directories::BaseDirs::new()
         .map(|d| d.home_dir().join(".rab").join("agent"))
@@ -499,17 +440,28 @@ mod tests {
 
     #[test]
     fn resolve_keeps_slash_bearing_bare_ids() {
-        // A real model id containing '/' must match verbatim, not be split
-        // into "provider/rest". Pick one from the live catalog so the test
-        // survives catalog regeneration.
-        let r = registry();
-        let slash_id = r
-            .list_models()
-            .into_iter()
-            .find(|id| id.contains('/'))
-            .expect("catalog should contain a slash-bearing model id");
-        let resolved = r.resolve(&slash_id, None).unwrap();
-        assert_eq!(resolved.model_config.id, slash_id);
+        // A model id containing '/' must match verbatim, not be split into
+        // "provider/rest". The DeepSeek-only catalog has no slash-bearing
+        // ids, so use a synthetic entry instead of the live catalog.
+        let mut r = registry();
+        let mc = ModelConfig::custom(
+            yoagent::provider::model::ApiProtocol::OpenAiCompletions,
+            "test-provider".to_string(),
+            "https://test.invalid/v1".to_string(),
+            "vendor/model-x".to_string(),
+            "Vendor Model X".to_string(),
+        );
+        r.entries = vec![crate::provider::models::ProviderEntry {
+            id: "test-provider".into(),
+            name: "Test".into(),
+            models: vec![mc],
+            compats: Default::default(),
+            thinking_maps: Default::default(),
+            env_var_hint: None,
+        }];
+        let resolved = r.resolve("vendor/model-x", None).unwrap();
+        assert_eq!(resolved.model_config.id, "vendor/model-x");
+        assert_eq!(resolved.model_config.provider, "test-provider");
     }
 
     #[test]

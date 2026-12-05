@@ -1392,7 +1392,7 @@ mod tests {
         let mut s = Session::in_memory(Path::new("/tmp/test"));
         s.append_message(user_msg("hello"));
         s.append_thinking_level_change("high");
-        s.append_model_change("opencode_go", "deepseek-v4-pro");
+        s.append_model_change("deepseek", "deepseek-v4-pro");
         s.append_active_tools_change(&["read".to_string(), "write".to_string()]);
         s.append_message(asst_msg("response"));
 
@@ -1400,7 +1400,7 @@ mod tests {
         assert_eq!(ctx.thinking_level, "high");
         assert_eq!(
             ctx.model,
-            Some(("opencode_go".to_string(), "deepseek-v4-pro".to_string()))
+            Some(("deepseek".to_string(), "deepseek-v4-pro".to_string()))
         );
         assert_eq!(
             ctx.active_tool_names,

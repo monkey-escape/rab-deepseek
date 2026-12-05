@@ -423,7 +423,7 @@ pub async fn run_print(
             .unwrap_or(api_key);
     }
 
-    let mut mc = resolved
+    let mc = resolved
         .as_ref()
         .map(|r| r.model_config.clone())
         .unwrap_or_else(|| crate::agent::base_model_config(&model));
@@ -453,15 +453,6 @@ pub async fn run_print(
         }
         return Ok(());
     }
-
-    // Inject provider attribution/session headers
-    let session_id = Some(agent_session.session_id());
-    let enable_telemetry = settings.enable_install_telemetry.unwrap_or(false);
-    crate::provider::inject_provider_attribution_headers(
-        &mut mc,
-        session_id.as_deref(),
-        enable_telemetry,
-    );
 
     agent_session.set_registry(registry);
     let tool_texts: Vec<String> = agent_tools

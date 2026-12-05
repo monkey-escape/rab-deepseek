@@ -243,8 +243,8 @@ mod tests {
     #[test]
     fn test_set_test_model_provider() {
         let mut provider = FooterDataProvider::new(PathBuf::from("/tmp"));
-        provider.set_test_model_provider(Some("opencode-go"));
-        assert_eq!(provider.get_model_provider(), Some("opencode-go"));
+        provider.set_test_model_provider(Some("deepseek"));
+        assert_eq!(provider.get_model_provider(), Some("deepseek"));
         provider.set_test_model_provider(None);
         assert!(provider.get_model_provider().is_none());
     }
