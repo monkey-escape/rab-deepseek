@@ -124,8 +124,8 @@ Key settings:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `defaultModel` | string | `"deepseek-v4-flash"` | Default model |
-| `defaultProvider` | string | `"opencode_go"` | Default provider |
+| `defaultModel` | string | `"deepseek-flash"` | Default model |
+| `defaultProvider` | string | `"deepseek"` | Default provider |
 | `defaultThinkingLevel` | string | `"high"` | Thinking level |
 | `theme` | string | `"dark"` | TUI theme |
 | `transport` | string | `"sse"` | MCP transport preference |
@@ -167,7 +167,7 @@ rab is a two-crate workspace:
 - **`rab-tui`** (`tui/`) — Reusable terminal UI framework (components, editor,
   markdown rendering, image display, themes). ~15.3K lines.
 
-Key dependencies: [yoagent](https://crates.io/crates/yoagent) 0.13.1 (agent loop, types,
+Key dependencies: [yoagent](https://crates.io/crates/yoagent) 0.14.0 (agent loop, types,
 providers), crossterm 0.29 (TUI), tokio (async), tree-sitter 0.26 (AST tools),
 rhai 1 (scripting).
 

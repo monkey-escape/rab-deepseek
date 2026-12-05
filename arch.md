@@ -2,7 +2,7 @@
 
 A lightweight, extensible Rust coding agent inspired by [pi-coding-agent](https://pi.dev).
 rab delegates the core agent loop, types, and provider abstraction to the **yoagent** crate
-(MIT, published crate 0.13.1), providing the session layer, TUI, built-in tools, slash commands,
+(MIT, published crate 0.14.0), providing the session layer, TUI, built-in tools, slash commands,
 file search tools (grep/find/ls), file mutation queue, lifecycle management, a **custom provider
 layer** with a model registry and rich OpenAI-compatible streaming support, a **tree-sitter**
 extension for AST-aware code analysis, and a **Rhai scripting** extension for dynamic plugins.
@@ -212,7 +212,7 @@ The project is a **Cargo workspace** with two crates:
 │  └──────────────────────────────────────────────────────────────┘   │
 │                       │                                              │
 │  ┌────────────────────▼─────────────────────────────────────────┐   │
-│  │                   yoagent 0.13.1 (MIT)                        │   │
+│  │                   yoagent 0.14.0 (MIT)                        │   │
 │  │                                                              │   │
 │  │  ┌──────────────────────────────────────────────────────┐   │   │
 │  │  │           yoagent::types                             │   │   │
@@ -282,7 +282,7 @@ The project is a **Cargo workspace** with two crates:
 ## Key architectural decisions
 
 - **yoagent is the core dependency**, not genai. rab delegates the agent loop,
-  provider abstraction, message types, and session tree model to yoagent 0.13.1
+  provider abstraction, message types, and session tree model to yoagent 0.14.0
   (published crate). rab provides the session layer, TUI, built-in tools,
   file search tools, tree-sitter tools, slash commands, lifecycle management,
   and a custom provider layer on top.
@@ -950,7 +950,7 @@ Same file names and format as pi, under `~/.rab/agent/`. Moved from `src/agent/s
 
 ```json
 {
-  "defaultModel": "deepseek-v4-flash",
+  "defaultModel": "deepseek-flash",
   "defaultThinkingLevel": "high",
   "defaultProvider": "opencode_go",
   "transport": "sse",
@@ -1237,7 +1237,7 @@ rab (EPL-2.0)
 │   ├── comrak 0.54       (MIT)             - markdown parsing (GFM)
 │   ├── syntect 5.3       (MIT/MPL 2.0, opt) - syntax highlighting
 │   └── crossterm 0.29    (MIT)             - terminal I/O
-├── yoagent 0.13.1        (MIT)             - agent loop, provider, types, session tree,
+├── yoagent 0.14.0        (MIT)             - agent loop, provider, types, session tree,
 │                                               skills, MCP types
 ├── tokio 1              (MIT)              - async runtime
 ├── tokio-util 0.7       (MIT)              - CancellationToken
@@ -1278,7 +1278,7 @@ Key dependency changes:
 - `comrak` 0.54
 - `base64` 0.23
 - `edition = "2024"` (Rust 1.96.0+)
-- `yoagent` is a published crate at version 0.13.1
+- `yoagent` is a published crate at version 0.14.0
 - `fs2` 0.4 added for cross-platform file locking
 - `tree-sitter` 0.26 with native grammars (replaced WASM grammars via wasmtime)
 - `rhai` 1 added for dynamic scripting extension support
