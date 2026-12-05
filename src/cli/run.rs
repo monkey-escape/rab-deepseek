@@ -401,6 +401,7 @@ pub async fn run_print(
     agent_tools: Vec<Box<dyn yoagent::types::AgentTool>>,
     resolved: Option<crate::provider::ResolvedModel>,
     auth: crate::provider::auth::AuthStorage,
+    thinking_level: Option<String>,
     registry: Arc<crate::provider::ProviderRegistry>,
     mut agent_session: crate::agent::AgentSession,
 ) -> anyhow::Result<()> {
@@ -431,6 +432,22 @@ pub async fn run_print(
         .unwrap_or_default();
     let thinking_map = resolved.as_ref().and_then(|r| r.thinking_map.clone());
 
+    // Print-mode equivalents of the TUI info commands (no LLM call).
+    if message.trim() == "/cache-stats" {
+        println!(
+            "{}",
+            crate::agent::session::format_cache_stats(agent_session.session(), Some(&registry))
+        );
+        return Ok(());
+    }
+    if message.trim() == "/session" {
+        println!(
+            "{}",
+            crate::agent::session::format_session_info(agent_session.session())
+        );
+        return Ok(());
+    }
+
     // Inject provider attribution/session headers
     let session_id = Some(agent_session.session_id());
     let enable_telemetry = settings.enable_install_telemetry.unwrap_or(false);
@@ -441,6 +458,14 @@ pub async fn run_print(
     );
 
     agent_session.set_registry(registry);
+    let tool_texts: Vec<String> = agent_tools
+        .iter()
+        .map(|t| format!("{} {} {}", t.name(), t.description(), t.parameters_schema()))
+        .collect();
+    agent_session.set_prompt_overhead_tokens(crate::agent::AgentSession::estimate_prompt_overhead(
+        &system_prompt,
+        &tool_texts,
+    ));
     agent_session.set_compaction_config(
         api_key.clone(),
         &model,
@@ -463,6 +488,7 @@ pub async fn run_print(
         mc,
         rab_compat,
         thinking_map,
+        thinking_level,
         system_prompt,
         agent_tools,
         messages,

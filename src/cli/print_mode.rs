@@ -21,6 +21,7 @@ pub async fn run_print_mode(
     mc: yoagent::provider::model::ModelConfig,
     rab_compat: RabOpenAiCompat,
     thinking_map: Option<std::collections::HashMap<String, serde_json::Value>>,
+    thinking_level: Option<String>,
     system_prompt: String,
     agent_tools: Vec<Box<dyn AgentTool>>,
     messages: Vec<yoagent::types::AgentMessage>,
@@ -41,7 +42,9 @@ pub async fn run_print_mode(
     let mut agent = agent
         .with_api_key(&api_key)
         .with_system_prompt(&system_prompt)
-        .with_thinking(yoagent::types::ThinkingLevel::High)
+        .with_thinking(crate::agent::ui::app::agent::map_thinking_level(
+            thinking_level.as_deref(),
+        ))
         .with_messages(messages)
         .with_tools(agent_tools)
         .with_context_config(yoagent::context::ContextConfig::from_context_window(

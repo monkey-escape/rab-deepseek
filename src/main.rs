@@ -191,6 +191,7 @@ async fn main() -> anyhow::Result<()> {
             agent_tools,
             resolved,
             auth,
+            thinking_level_str.map(str::to_string),
             registry.clone(),
             session,
         )
