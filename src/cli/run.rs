@@ -154,6 +154,7 @@ pub fn build_builtin_extension(
     available_models: &[String],
     provider_models: &[(String, String)],
     settings: &Settings,
+    supports_images: bool,
 ) -> BuiltinExtension {
     let builtin_ext = BuiltinExtension::new(cwd.to_path_buf());
     builtin_ext.set_available_models(available_models.to_vec());
@@ -164,7 +165,10 @@ pub fn build_builtin_extension(
         shell_path: settings.shell_path.clone(),
         operations: None,
     };
-    builtin_ext.with_bash_options(bash_options)
+    builtin_ext
+        .with_bash_options(bash_options)
+        .with_memory_proactive(settings.memory_proactive().to_string())
+        .with_image_support(supports_images)
 }
 
 /// Build all non-builtin extensions (async, used at initial startup).
@@ -208,11 +212,18 @@ pub fn rebuild_extensions(
     settings: &Settings,
     available_models: &[String],
     provider_models: &[(String, String)],
+    supports_images: bool,
 ) -> Vec<Box<dyn Extension>> {
     let mut extensions: Vec<Box<dyn Extension>> = Vec::new();
 
     // Builtin extension (always at front)
-    let builtin_ext = build_builtin_extension(cwd, available_models, provider_models, settings);
+    let builtin_ext = build_builtin_extension(
+        cwd,
+        available_models,
+        provider_models,
+        settings,
+        supports_images,
+    );
     extensions.push(Box::new(builtin_ext));
 
     // Delegate to the async builder for all other extensions.
@@ -434,15 +445,23 @@ pub async fn run_print(
     let thinking_map = resolved.as_ref().and_then(|r| r.thinking_map.clone());
 
     // Print-mode equivalents of the TUI info commands (no LLM call).
-    let local_command = match message.trim() {
-        "/cache-stats" => Some(crate::agent::session::format_cache_stats(
+    let trimmed_message = message.trim();
+    let local_command = if trimmed_message == "/cache-stats" {
+        Some(crate::agent::session::format_cache_stats(
             agent_session.session(),
             Some(&registry),
-        )),
-        "/session" => Some(crate::agent::session::format_session_info(
+        ))
+    } else if trimmed_message == "/session" {
+        Some(crate::agent::session::format_session_info(
             agent_session.session(),
-        )),
-        _ => None,
+        ))
+    } else if trimmed_message == "/memory" || trimmed_message.starts_with("/memory ") {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let store = crate::memory::MemoryStore::new(&cwd, &crate::cli::args::get_agent_dir());
+        let args = trimmed_message.strip_prefix("/memory").unwrap_or("").trim();
+        Some(crate::builtin::memory_cmd::execute(&store, args)?)
+    } else {
+        None
     };
     if let Some(output) = local_command {
         if json_output {

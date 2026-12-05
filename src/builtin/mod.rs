@@ -4,7 +4,9 @@ pub mod edit;
 pub mod export;
 pub mod extension;
 pub mod file_mutation_queue;
+pub mod memory_cmd;
 pub mod read;
+pub mod remember;
 pub mod write;
 
 // Re-export centralized path utilities for backward compatibility.

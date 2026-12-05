@@ -6,7 +6,9 @@
 use crate::builtin::bash::{BashToolOptions, make_bash_tool};
 use crate::builtin::commands::make_commands;
 use crate::builtin::edit::{EditOperations, make_edit_tool};
+use crate::builtin::memory_cmd::MemoryCommand;
 use crate::builtin::read::{ReadOperations, make_read_tool};
+use crate::builtin::remember::make_remember_tool;
 use crate::builtin::write::{WriteOperations, make_write_tool};
 use crate::extension::{Extension, SlashCommand, ToolDefinition};
 
@@ -21,6 +23,8 @@ pub struct BuiltinOptions {
     pub write_operations: Arc<dyn WriteOperations>,
     pub edit_operations: Arc<dyn EditOperations>,
     pub bash_options: BashToolOptions,
+    /// 当前模型是否支持图片输入（read 工具据此决定是否发送图片内容）。
+    pub supports_images: bool,
 }
 
 impl Default for BuiltinOptions {
@@ -31,6 +35,7 @@ impl Default for BuiltinOptions {
             write_operations: Arc::new(crate::builtin::write::DefaultWriteOperations),
             edit_operations: Arc::new(crate::builtin::edit::DefaultEditOperations),
             bash_options: BashToolOptions::default(),
+            supports_images: true,
         }
     }
 }
@@ -38,6 +43,12 @@ impl Default for BuiltinOptions {
 /// Single extension that provides all built-in tools and slash commands.
 pub struct BuiltinExtension {
     cwd: PathBuf,
+    /// Agent 配置目录（~/.rab/agent），记忆工具与命令使用。
+    agent_dir: PathBuf,
+    /// 模型自主记忆策略：ask / auto / off。
+    memory_proactive: String,
+    /// 当前模型是否支持图片输入。
+    supports_images: bool,
     read_operations: Arc<dyn ReadOperations>,
     write_operations: Arc<dyn WriteOperations>,
     edit_operations: Arc<dyn EditOperations>,
@@ -57,6 +68,9 @@ impl BuiltinExtension {
     pub fn with_options(options: BuiltinOptions) -> Self {
         Self {
             cwd: options.cwd,
+            agent_dir: crate::cli::args::get_agent_dir(),
+            memory_proactive: "ask".to_string(),
+            supports_images: options.supports_images,
             read_operations: options.read_operations,
             write_operations: options.write_operations,
             edit_operations: options.edit_operations,
@@ -64,6 +78,18 @@ impl BuiltinExtension {
             available_models: Mutex::new(Vec::new()),
             provider_models: Mutex::new(Vec::new()),
         }
+    }
+
+    /// 设置模型自主记忆策略（ask / auto / off）。
+    pub fn with_memory_proactive(mut self, proactive: impl Into<String>) -> Self {
+        self.memory_proactive = proactive.into();
+        self
+    }
+
+    /// 设置当前模型是否支持图片输入。
+    pub fn with_image_support(mut self, supports_images: bool) -> Self {
+        self.supports_images = supports_images;
+        self
     }
 
     /// Set custom read operations (e.g. for SSH targets).
@@ -135,8 +161,12 @@ impl Extension for BuiltinExtension {
     }
 
     fn tools(&self) -> Vec<ToolDefinition> {
-        vec![
-            make_read_tool(self.cwd.clone(), self.read_operations.clone()),
+        let mut tools = vec![
+            make_read_tool(
+                self.cwd.clone(),
+                self.read_operations.clone(),
+                self.supports_images,
+            ),
             make_write_tool(self.cwd.clone(), self.write_operations.clone()),
             make_edit_tool(self.cwd.clone(), self.edit_operations.clone()),
             make_bash_tool(
@@ -145,10 +175,24 @@ impl Extension for BuiltinExtension {
                 self.bash_options.command_prefix.clone(),
                 self.bash_options.operations.clone(),
             ),
-        ]
+        ];
+        if let Some(remember) = make_remember_tool(
+            self.cwd.clone(),
+            self.agent_dir.clone(),
+            self.memory_proactive.clone(),
+        ) {
+            tools.push(remember);
+        }
+        tools
     }
 
     fn commands(&self) -> Vec<SlashCommand> {
-        make_commands(&self.available_models, &self.provider_models)
+        let mut commands = make_commands(&self.available_models, &self.provider_models);
+        commands.push(SlashCommand {
+            name: "memory".to_string(),
+            description: "管理长期记忆（列出/添加/固定/删除）".to_string(),
+            handler: Box::new(MemoryCommand::new(self.cwd.clone(), self.agent_dir.clone())),
+        });
+        commands
     }
 }

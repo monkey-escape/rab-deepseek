@@ -205,12 +205,23 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                     .into_iter()
                     .map(|(p, m, _)| (p, m))
                     .collect();
+                let supports_images = app
+                    .registry
+                    .resolve(&app.model, Some(&app.current_provider))
+                    .ok()
+                    .map(|r| {
+                        r.input_modalities
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case("image"))
+                    })
+                    .unwrap_or(true);
                 app.extensions = crate::cli::run::rebuild_extensions(
                     &app.cwd,
                     &app.agent_dir,
                     &app.settings,
                     &models,
                     &provider_models,
+                    supports_images,
                 );
                 reload_parts.push("扩展");
             }

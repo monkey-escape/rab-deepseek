@@ -3,6 +3,7 @@ pub mod builtin;
 pub mod cli;
 pub mod extension;
 pub mod extensions;
+pub mod memory;
 pub mod provider;
 pub mod settings;
 pub mod util;

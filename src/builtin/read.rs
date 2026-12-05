@@ -5,7 +5,6 @@ use crate::tui::Style;
 use crate::tui::components::StyledSegment;
 use crate::tui::{Component, Theme};
 
-use base64::Engine as _;
 use std::path::Path;
 use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
@@ -44,14 +43,19 @@ impl ReadOperations for DefaultReadOperations {
 }
 
 /// Create a ToolDefinition for the read tool.
+///
+/// `supports_images` 来自当前模型的输入模态；为 false 时图片只报告元信息，
+/// 不发送图片内容（避免向纯文本模型发送无效图片）。
 pub(crate) fn make_read_tool(
     cwd: std::path::PathBuf,
     operations: Arc<dyn ReadOperations>,
+    supports_images: bool,
 ) -> ToolDefinition {
     ToolDefinition {
         tool: Box::new(ReadTool {
             cwd: cwd.clone(),
             operations,
+            supports_images,
         }),
         snippet: "读取文件内容",
         guidelines: &["查看文件内容时使用 read，不要用 cat 或 sed。"],
@@ -65,6 +69,7 @@ pub(crate) fn make_read_tool(
 struct ReadTool {
     cwd: std::path::PathBuf,
     operations: Arc<dyn ReadOperations>,
+    supports_images: bool,
 }
 
 // ── Constants ────────────────────────────────────────────────────
@@ -361,28 +366,64 @@ impl AgentTool for ReadTool {
                 .unwrap_or_default()
                 .to_string();
             let file_len = self.operations.file_size(&abs_path).unwrap_or(0) as usize;
+            let size_text = crate::builtin::format_size(file_len);
+
+            // 纯文本模型：只报告元信息，不发送图片内容。
+            if !self.supports_images {
+                let msg = format!(
+                    "已读取图片文件 [{mime}] - {file_name}（{size_text}）\n当前模型不支持图片输入，已省略图片内容。"
+                );
+                return Ok(ToolResult {
+                    content: vec![Content::Text { text: msg }],
+                    details: serde_json::json!({
+                        "mimeType": mime,
+                        "fileName": file_name,
+                        "fileSize": file_len,
+                    }),
+                });
+            }
+
             let binary = self.operations.read_file(&abs_path).map_err(|e| {
                 ToolError::Failed(format!("读取图片 {} 失败：{}", abs_path.display(), e))
             })?;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&binary);
-            let msg = format!(
-                "已读取图片文件 [{}] - {} ({})\n{}:{};base64,{}",
-                mime,
-                file_name,
-                crate::builtin::format_size(file_len),
-                mime,
-                file_name,
-                b64,
-            );
-            return Ok(ToolResult {
-                content: vec![Content::Text { text: msg }],
-                details: serde_json::json!({
-                    "mimeType": mime,
-                    "fileName": file_name,
-                    "fileSize": file_len,
-                    "imageData": b64,
-                }),
-            });
+
+            // 缩放到内联限制内（最长边 2000px / base64 ≤ 4.5MB），失败则省略。
+            match crate::util::image::process_image(&binary, mime) {
+                Ok(processed) => {
+                    let hint = if processed.hints.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n{}", processed.hints.join(" "))
+                    };
+                    let msg = format!(
+                        "已读取图片文件 [{mime}] - {file_name}（{size_text}）{hint}\n{}:{};base64,{}",
+                        processed.mime_type, file_name, processed.data_base64,
+                    );
+                    return Ok(ToolResult {
+                        content: vec![Content::Text { text: msg }],
+                        details: serde_json::json!({
+                            "mimeType": processed.mime_type,
+                            "fileName": file_name,
+                            "fileSize": file_len,
+                            "imageData": processed.data_base64,
+                            "hints": processed.hints,
+                        }),
+                    });
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "已读取图片文件 [{mime}] - {file_name}（{size_text}）\n无法处理图片：{err}"
+                    );
+                    return Ok(ToolResult {
+                        content: vec![Content::Text { text: msg }],
+                        details: serde_json::json!({
+                            "mimeType": mime,
+                            "fileName": file_name,
+                            "fileSize": file_len,
+                        }),
+                    });
+                }
+            }
         }
 
         let content = self
@@ -879,6 +920,7 @@ mod tests {
             ReadTool {
                 cwd: tmp.clone(),
                 operations: Arc::new(DefaultReadOperations),
+                supports_images: true,
             },
             tmp,
         )

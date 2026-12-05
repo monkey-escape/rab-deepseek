@@ -49,6 +49,9 @@ struct ModelDef {
     reasoning: bool,
     #[serde(default)]
     thinking_level_map: Option<HashMap<String, serde_json::Value>>,
+    /// 输入模态（如 ["text", "image"]），用于 read 工具判断能否发送图片。
+    #[serde(default)]
+    input: Option<Vec<String>>,
     #[serde(default)]
     cost: Option<CostDef>,
     #[serde(default)]
@@ -82,6 +85,8 @@ pub struct ProviderEntry {
     pub compats: HashMap<String, RabOpenAiCompat>,
     /// Thinking-level maps per model (keyed by model id).
     pub thinking_maps: HashMap<String, HashMap<String, serde_json::Value>>,
+    /// Input modalities per model (keyed by model id), e.g. ["text", "image"].
+    pub input_modalities: HashMap<String, Vec<String>>,
     pub env_var_hint: Option<String>,
 }
 
@@ -165,12 +170,16 @@ fn parse_provider(id: &str, def: ProviderDef) -> anyhow::Result<ProviderEntry> {
     // Collect compat and thinking_map per model id
     let mut compats = HashMap::new();
     let mut thinking_maps = HashMap::new();
+    let mut input_modalities = HashMap::new();
     for m in &def.models {
         if let Some(ref compat) = m.compat {
             compats.insert(m.id.clone(), compat.clone());
         }
         if let Some(ref tlm) = m.thinking_level_map {
             thinking_maps.insert(m.id.clone(), tlm.clone());
+        }
+        if let Some(ref input) = m.input {
+            input_modalities.insert(m.id.clone(), input.clone());
         }
     }
 
@@ -182,6 +191,7 @@ fn parse_provider(id: &str, def: ProviderDef) -> anyhow::Result<ProviderEntry> {
         models,
         compats,
         thinking_maps,
+        input_modalities,
         env_var_hint: env_var,
     })
 }

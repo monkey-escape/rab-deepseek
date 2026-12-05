@@ -217,6 +217,24 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionConfig>,
 
+    // ── Memory ─────────────────────────────────────────────────────
+    /// 模型自主记忆策略："ask"（记录但不注入，需手动固定）、"auto"（记录并固定）
+    /// 或 "off"（不提供 remember 工具）。默认 ask。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "memoryProactive"
+    )]
+    pub memory_proactive: Option<String>,
+
+    /// pinned 记忆注入的系统提示预算（字符数），0 表示不限制。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "memoryPinnedBudgetChars"
+    )]
+    pub memory_pinned_budget_chars: Option<usize>,
+
     // ── Model cycling ──────────────────────────────────────────────
     /// Model patterns for cycling (same format as --models CLI flag).
     #[serde(
@@ -505,6 +523,8 @@ impl Settings {
             hide_thinking: m!(hide_thinking),
             collapse_tool_output: m!(collapse_tool_output),
             compaction: n!(compaction),
+            memory_proactive: m!(memory_proactive),
+            memory_pinned_budget_chars: m!(memory_pinned_budget_chars),
             enabled_models: m!(enabled_models),
             quiet_startup: m!(quiet_startup),
             collapse_changelog: m!(collapse_changelog),
@@ -602,6 +622,20 @@ impl Settings {
     /// Resolved provider name (defaults to direct DeepSeek).
     pub fn provider(&self) -> &str {
         self.default_provider.as_deref().unwrap_or("deepseek")
+    }
+
+    /// 模型自主记忆策略：ask（默认）/ auto / off。
+    pub fn memory_proactive(&self) -> &str {
+        match self.memory_proactive.as_deref() {
+            Some("auto") => "auto",
+            Some("off") => "off",
+            _ => "ask",
+        }
+    }
+
+    /// pinned 记忆注入预算（字符数），0 表示不限制。
+    pub fn memory_pinned_budget(&self) -> usize {
+        self.memory_pinned_budget_chars.unwrap_or(4000)
     }
 }
 

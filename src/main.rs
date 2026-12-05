@@ -130,8 +130,22 @@ async fn main() -> anyhow::Result<()> {
 
     // Build extensions and tools
     let context = session.session().build_context();
-    let builtin_ext =
-        run::build_builtin_extension(&cwd, &available_models, &provider_models, &settings);
+    // 图片能力由 catalog 的 input 模态决定；未声明时按支持处理（不阻塞）。
+    let supports_images = resolved
+        .as_ref()
+        .map(|r| {
+            r.input_modalities
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("image"))
+        })
+        .unwrap_or(true);
+    let builtin_ext = run::build_builtin_extension(
+        &cwd,
+        &available_models,
+        &provider_models,
+        &settings,
+        supports_images,
+    );
     let mut extensions = run::build_extensions(&cwd, &agent_dir).await;
     extensions.insert(0, Box::new(builtin_ext));
 
@@ -172,6 +186,17 @@ async fn main() -> anyhow::Result<()> {
     // Load prompt templates
     let (prompt_template_dirs, prompt_templates) = run::load_prompt_templates(&agent_dir, &cwd);
 
+    // 分层记忆：pinned 条目进入系统提示的稳定前缀（时间戳之前），保证缓存命中。
+    let memory_store = rab::memory::MemoryStore::new(&cwd, &agent_dir);
+    let (memory_entries, memory_warnings) = memory_store.load_all();
+    for warning in &memory_warnings {
+        eprintln!("warning: memory: {warning}");
+    }
+    let memory_block = rab::memory::render_pinned(
+        &rab::memory::active_entries(&memory_entries),
+        settings.memory_pinned_budget(),
+    );
+
     // Build system prompt. Freeze the session creation timestamp verbatim
     // so resumed sessions keep a byte-stable prefix.
     let prompt_started_at = Some(session.session().created_at().to_string());
@@ -185,6 +210,7 @@ async fn main() -> anyhow::Result<()> {
         .append_prompt(append_system_md)
         .skills(skill_set.clone())
         .has_read_tool(has_read_tool)
+        .memory(memory_block)
         .cwd(&cwd)
         .build();
 

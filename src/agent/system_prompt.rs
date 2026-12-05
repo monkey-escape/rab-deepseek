@@ -40,6 +40,9 @@ pub struct SystemPromptBuilder {
     custom_prompt: Option<String>,
     /// Text to append to the system prompt. From APPEND_SYSTEM.md or `--append-system-prompt`.
     append_prompt: Option<String>,
+    /// Pinned memory block (`<memory>...</memory>`), injected before the
+    /// session timestamp so it stays inside the cached prompt prefix.
+    memory_block: Option<String>,
     /// Working directory.
     cwd: Option<String>,
     /// Frozen session creation timestamp (RFC 3339, verbatim from the
@@ -79,6 +82,12 @@ impl SystemPromptBuilder {
 
     pub fn has_read_tool(mut self, has: bool) -> Self {
         self.has_read_tool = has;
+        self
+    }
+
+    /// Pinned memory block; `None` or empty omits the section.
+    pub fn memory(mut self, block: Option<String>) -> Self {
+        self.memory_block = block;
         self
     }
 
@@ -157,7 +166,15 @@ impl SystemPromptBuilder {
             prompt.push_str(&self.skills.format_for_prompt());
         }
 
-        // ── 5. Date and working directory ─────────────────────────
+        // ── 5. Pinned memory (stable prefix, before the timestamp) ─
+        if let Some(ref block) = self.memory_block
+            && !block.is_empty()
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(block);
+        }
+
+        // ── 6. Date and working directory ─────────────────────────
         prompt.push_str(&format!("\n会话创建时间：{}", started_at));
         prompt.push_str(&format!("\n当前工作目录：{}", prompt_cwd));
 
@@ -308,6 +325,28 @@ mod tests {
             .build();
 
         assert!(prompt.contains("Additional instructions."));
+    }
+
+    #[test]
+    fn test_memory_block_sits_before_timestamp() {
+        let prompt = SystemPromptBuilder::new()
+            .memory(Some(
+                "<memory>\n- [项目] 部署到 eu-central-1\n</memory>".to_string(),
+            ))
+            .build();
+        let memory_pos = prompt.find("<memory>").expect("memory block present");
+        let ts_pos = prompt.find("会话创建时间：").expect("timestamp present");
+        assert!(
+            memory_pos < ts_pos,
+            "memory must stay inside the cached prefix"
+        );
+        assert!(prompt.contains("部署到 eu-central-1"));
+    }
+
+    #[test]
+    fn test_memory_block_absent_when_none() {
+        let prompt = SystemPromptBuilder::new().memory(None).build();
+        assert!(!prompt.contains("<memory>"));
     }
 
     #[test]

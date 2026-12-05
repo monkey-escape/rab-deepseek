@@ -33,6 +33,8 @@ pub struct ResolvedModel {
     pub rab_compat: RabOpenAiCompat,
     /// Thinking-level filter map for this model (model_id → supported levels).
     pub thinking_map: Option<HashMap<String, serde_json::Value>>,
+    /// 输入模态（如 ["text", "image"]）；空表示 catalog 未声明。
+    pub input_modalities: Vec<String>,
 }
 
 /// The provider registry — holds all known providers and their models.
@@ -184,6 +186,11 @@ impl ProviderRegistry {
             api_key,
             rab_compat: entry.compats.get(model_id).cloned().unwrap_or_default(),
             thinking_map: entry.thinking_maps.get(model_id).cloned(),
+            input_modalities: entry
+                .input_modalities
+                .get(model_id)
+                .cloned()
+                .unwrap_or_default(),
         })
     }
 
