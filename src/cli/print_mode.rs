@@ -169,6 +169,7 @@ pub async fn run_print_mode(
         ..JsonReport::default()
     };
     let mut tool_starts: HashMap<String, Instant> = HashMap::new();
+    let mut error_reported = false;
 
     // Process events from yoagent with a timeout.
     loop {
@@ -307,23 +308,42 @@ pub async fn run_print_mode(
                     let _ = std::io::stdout().flush();
                 }
             }
-            yoagent::types::AgentEvent::AgentEnd { .. } => {
+            yoagent::types::AgentEvent::AgentEnd { messages } => {
+                // Provider errors that exhaust retries may only surface on
+                // the final assistant message here (no MessageEnd error was
+                // printed): scan like the TUI does instead of swallowing it.
+                if !error_reported {
+                    for msg in messages.iter().rev() {
+                        if let Some(err) = crate::agent::types::message_error(msg) {
+                            let text = crate::agent::types::humanize_provider_error(err);
+                            eprintln!(
+                                "{}{}",
+                                colored::Colorize::red("✗ "),
+                                colored::Colorize::red(text.as_str())
+                            );
+                            report.error = Some(text);
+                            error_reported = true;
+                            break;
+                        }
+                    }
+                }
                 eprintln!();
             }
             yoagent::types::AgentEvent::MessageEnd { message } => {
                 if let Some(err) = crate::agent::types::message_error(message) {
                     let msg = if err.is_empty() {
-                        "供应商错误：助手遇到问题并已停止。"
+                        "供应商错误：助手遇到问题并已停止。".to_string()
                     } else {
-                        err
+                        crate::agent::types::humanize_provider_error(err)
                     };
                     eprintln!(
                         "{}{}",
                         colored::Colorize::red("✗ "),
-                        colored::Colorize::red(msg)
+                        colored::Colorize::red(msg.as_str())
                     );
+                    error_reported = true;
                     if json_output {
-                        report.error = Some(msg.to_string());
+                        report.error = Some(msg);
                     }
                 } else if crate::agent::types::message_is_system_stop(message) {
                     let text = crate::agent::types::message_text(message);
