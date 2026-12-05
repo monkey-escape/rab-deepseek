@@ -17,7 +17,6 @@
 //! - [`app_impl`]  — `App` struct, `AppConfig`, `impl App`, `run()`
 
 pub mod agent;
-pub mod auth;
 pub mod chat;
 pub mod command_handlers;
 pub mod events;
@@ -29,7 +28,6 @@ pub mod types;
 // Re-export everything at the module level for backward compatibility.
 // External code can continue to use `crate::agent::ui::app::*`.
 pub use agent::*;
-pub use auth::*;
 pub use chat::*;
 pub use command_handlers::*;
 pub use events::*;

@@ -258,13 +258,6 @@ pub enum CommandResult {
     TrustDecision {
         decision: String,
     },
-    Login {
-        provider: Option<String>,
-        api_key: Option<String>,
-    },
-    Logout {
-        provider: Option<String>,
-    },
     CompactSession(Option<String>),
     Stop,
     FollowUp {

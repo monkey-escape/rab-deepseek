@@ -630,25 +630,6 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             let msg = format!("Trust decision '{}' saved.", decision);
             show_status(app, msg.clone());
         }
-        CommandResult::Login {
-            ref provider,
-            ref api_key,
-        } => {
-            if let (Some(provider), Some(key)) = (provider, api_key) {
-                super::auth::handle_login(app, provider, Some(key));
-            } else {
-                // Needs prompt — defer
-                app.pending_command_result = Some(result);
-            }
-        }
-        CommandResult::Logout { ref provider } => {
-            if let Some(p) = provider {
-                super::auth::handle_logout(app, Some(p));
-            } else {
-                // Needs provider selector — defer
-                app.pending_command_result = Some(result);
-            }
-        }
         CommandResult::CompactSession(custom_instructions) => {
             app.pending_compact = Some(custom_instructions);
         }

@@ -5,8 +5,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::agent::ui::components::oauth_selector::AuthType;
-
 /// Pending label changes accumulator (used by tree selector, flushed each frame).
 pub type PendingLabelChanges = Rc<RefCell<Vec<(String, Option<String>)>>>;
 
@@ -19,14 +17,6 @@ pub enum OverlayResult {
     ScopedModelsAccepted(Option<Vec<String>>),
     /// User cancelled — close overlay, no persist.
     ScopedModelsCancelled,
-    /// User selected a provider for login.
-    LoginProviderSelected(String),
-    /// User provided an API key for login.
-    LoginApiKeyProvided { provider: String, key: String },
-    /// User selected an auth type for login.
-    LoginAuthTypeSelected(AuthType),
-    /// User selected a provider for logout.
-    LogoutProviderSelected(String),
     /// User confirmed session import (carries the resolved path).
     ImportConfirmed(String),
     /// User cancelled session import.

@@ -89,16 +89,6 @@ pub(crate) fn make_commands(
             handler: Box::new(TreeCommand),
         },
         SlashCommand {
-            name: "login".to_string(),
-            description: "配置供应商认证".to_string(),
-            handler: Box::new(LoginCommand),
-        },
-        SlashCommand {
-            name: "logout".to_string(),
-            description: "移除供应商认证".to_string(),
-            handler: Box::new(LogoutCommand),
-        },
-        SlashCommand {
             name: "new".to_string(),
             description: "新建会话".to_string(),
             handler: Box::new(NewCommand),
@@ -400,47 +390,6 @@ impl CommandHandler for NameCommand {
                 name: name.to_string(),
             })
         }
-    }
-}
-
-// ── /login ────────────────────────────────────────────────────────
-
-struct LoginCommand;
-
-impl CommandHandler for LoginCommand {
-    fn execute(&self, args: &str) -> anyhow::Result<CommandResult> {
-        let args = args.trim();
-        if args.is_empty() {
-            return Ok(CommandResult::Login {
-                provider: None,
-                api_key: None,
-            });
-        }
-        let (provider, api_key) = match args.split_once(' ') {
-            Some((p, key)) => (p.trim().to_string(), Some(key.trim().to_string())),
-            None => (args.to_string(), None),
-        };
-        Ok(CommandResult::Login {
-            provider: Some(provider),
-            api_key,
-        })
-    }
-}
-
-// ── /logout ───────────────────────────────────────────────────────
-
-struct LogoutCommand;
-
-impl CommandHandler for LogoutCommand {
-    fn execute(&self, args: &str) -> anyhow::Result<CommandResult> {
-        let provider = args.trim();
-        Ok(CommandResult::Logout {
-            provider: if provider.is_empty() {
-                None
-            } else {
-                Some(provider.to_string())
-            },
-        })
     }
 }
 
