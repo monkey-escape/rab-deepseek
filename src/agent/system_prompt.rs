@@ -42,6 +42,11 @@ pub struct SystemPromptBuilder {
     append_prompt: Option<String>,
     /// Working directory.
     cwd: Option<String>,
+    /// Frozen session creation timestamp (RFC 3339, verbatim from the
+    /// session metadata); defaults to local now when unset. Callers pass
+    /// the underlying session timestamp so resumed sessions keep a
+    /// byte-stable prompt prefix for DeepSeek prefix caching.
+    started_at: Option<String>,
 }
 
 impl SystemPromptBuilder {
@@ -92,10 +97,18 @@ impl SystemPromptBuilder {
         self
     }
 
+    pub fn started_at(mut self, started_at: Option<String>) -> Self {
+        self.started_at = started_at;
+        self
+    }
+
     /// Build the final system prompt string.
     pub fn build(&self) -> String {
-        let now = chrono::Utc::now();
-        let date = now.format("%Y-%m-%d").to_string();
+        let started_at = self.started_at.clone().unwrap_or_else(|| {
+            chrono::Local::now()
+                .format("%Y-%m-%dT%H:%M:%S%:z")
+                .to_string()
+        });
         let prompt_cwd = self.cwd.clone().unwrap_or_else(|| String::from("/unknown"));
 
         // ── 1. Default or custom prompt ────────────────────────────
@@ -118,7 +131,7 @@ impl SystemPromptBuilder {
         // ── 3. Project context (AGENTS.md / CLAUDE.md) ────────────
         if !self.context_files.is_empty() {
             prompt.push_str("\n\n<project_context>\n\n");
-            prompt.push_str("Project-specific instructions and guidelines:\n\n");
+            prompt.push_str("项目专属指令与准则：\n\n");
 
             for cf in &self.context_files {
                 let path_str = cf.path.to_string_lossy();
@@ -135,23 +148,18 @@ impl SystemPromptBuilder {
         // Pi-compatible: only show skills section if read tool is available
         // (skills are loaded via read tool by the model).
         if self.has_read_tool && !self.skills.is_empty() {
+            prompt.push_str("\n\n以下技能为特定任务提供专属指令。\n");
+            prompt.push_str("任务与技能描述匹配时，请读取完整的技能文件。\n");
             prompt.push_str(
-                "\n\nThe following skills provide specialized instructions for specific tasks.\n",
-            );
-            prompt.push_str("Read the full skill file when the task matches its description.\n");
-            prompt.push_str(
-                "When a skill file references a relative path, resolve it against the skill directory "
-            );
-            prompt.push_str(
-                "(parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.\n",
+                "技能文件中引用相对路径时，请以技能所在目录（SKILL.md 的父目录，或该路径的 dirname）为基准解析，并在工具命令中使用解析后的绝对路径。\n",
             );
             prompt.push('\n');
             prompt.push_str(&self.skills.format_for_prompt());
         }
 
         // ── 5. Date and working directory ─────────────────────────
-        prompt.push_str(&format!("\nCurrent date: {}", date));
-        prompt.push_str(&format!("\nCurrent working directory: {}", prompt_cwd));
+        prompt.push_str(&format!("\n会话创建时间：{}", started_at));
+        prompt.push_str(&format!("\n当前工作目录：{}", prompt_cwd));
 
         prompt
     }
@@ -162,14 +170,14 @@ impl SystemPromptBuilder {
 
         // Identity
         prompt.push_str(
-            "You are an expert coding assistant operating inside rab, a coding agent harness. \
-             You help users by reading files, executing commands, editing code, and writing new files.\n\n",
+            "你是运行在 rab（一个代码代理工具）中的专家级编程助手。\
+             你通过读取文件、执行命令、编辑代码和新建文件来帮助用户。\n\n",
         );
 
         // Available tools
-        prompt.push_str("Available tools:\n");
+        prompt.push_str("可用工具：\n");
         if self.tool_snippets.is_empty() {
-            prompt.push_str("(none)\n");
+            prompt.push_str("（无）\n");
         } else {
             for snippet in &self.tool_snippets {
                 prompt.push_str(&format!("- {}: {}\n", snippet.name, snippet.description));
@@ -177,12 +185,10 @@ impl SystemPromptBuilder {
         }
 
         // Custom tools note
-        prompt.push_str(
-            "\nIn addition to the tools above, you may have access to other custom tools depending on the project.\n",
-        );
+        prompt.push_str("\n除上述工具外，项目可能还提供其他自定义工具。\n");
 
         // Guidelines
-        prompt.push_str("\nGuidelines:\n");
+        prompt.push_str("\n准则：\n");
 
         let has_bash = self.tool_snippets.iter().any(|t| t.name == "bash");
         let has_grep = self.tool_snippets.iter().any(|t| t.name == "grep");
@@ -190,7 +196,7 @@ impl SystemPromptBuilder {
         let has_ls = self.tool_snippets.iter().any(|t| t.name == "ls");
 
         if has_bash && !has_grep && !has_find && !has_ls {
-            prompt.push_str("- Use bash for file operations like ls, rg, find\n");
+            prompt.push_str("- 使用 zsh（经由 bash 工具）执行文件操作，如 ls、rg、find\n");
         }
 
         for guideline in &self.guidelines {
@@ -200,8 +206,11 @@ impl SystemPromptBuilder {
             }
         }
 
-        prompt.push_str("- Be concise in your responses\n");
-        prompt.push_str("- Show file paths clearly when working with files\n");
+        prompt.push_str(
+            "- 思考过程、说明、注释和总结统一使用简体中文；代码标识符、API 路径与数据库字段保持原有命名，不随意翻译\n",
+        );
+        prompt.push_str("- 回答保持简洁\n");
+        prompt.push_str("- 处理文件时明确显示文件路径\n");
 
         prompt
     }
@@ -229,13 +238,14 @@ mod tests {
             .guidelines(vec!["Use careful paths".to_string()])
             .build();
 
-        assert!(prompt.contains("rab, a coding agent harness"));
+        assert!(prompt.contains("运行在 rab"));
         assert!(prompt.contains("read: Read file contents"));
         assert!(prompt.contains("bash: Execute bash commands"));
         assert!(prompt.contains("Use careful paths"));
-        assert!(prompt.contains("Be concise in your responses"));
-        assert!(prompt.contains("Current date:"));
-        assert!(prompt.contains("Current working directory:"));
+        assert!(prompt.contains("回答保持简洁"));
+        assert!(prompt.contains("统一使用简体中文"));
+        assert!(prompt.contains("会话创建时间："));
+        assert!(prompt.contains("当前工作目录："));
     }
 
     #[test]
@@ -247,10 +257,10 @@ mod tests {
 
         // Custom prompt replaces default
         assert!(prompt.contains("You are a custom agent."));
-        assert!(!prompt.contains("rab, a coding agent harness"));
-        assert!(!prompt.contains("Available tools:"));
+        assert!(!prompt.contains("运行在 rab"));
+        assert!(!prompt.contains("可用工具："));
         // But context and date still appended
-        assert!(prompt.contains("Current date:"));
+        assert!(prompt.contains("会话创建时间："));
     }
 
     #[test]
@@ -312,17 +322,14 @@ mod tests {
 
         let lines: Vec<&str> = prompt.lines().collect();
         // Last two lines should be date and cwd
-        assert!(lines[lines.len() - 2].starts_with("Current date:"));
-        assert_eq!(
-            lines[lines.len() - 1],
-            "Current working directory: /home/user/project"
-        );
+        assert!(lines[lines.len() - 2].starts_with("会话创建时间："));
+        assert_eq!(lines[lines.len() - 1], "当前工作目录：/home/user/project");
     }
 
     #[test]
     fn test_no_tools_shows_none() {
         let prompt = SystemPromptBuilder::new().build();
-        assert!(prompt.contains("Available tools:\n(none)"));
+        assert!(prompt.contains("可用工具：\n（无）"));
     }
 
     #[test]
@@ -331,7 +338,7 @@ mod tests {
             .tool_snippets(vec![make_snippet("bash", "Execute bash")])
             .build();
 
-        assert!(prompt.contains("Use bash for file operations like ls, rg, find"));
+        assert!(prompt.contains("使用 zsh（经由 bash 工具）执行文件操作"));
     }
 
     #[test]
@@ -344,7 +351,7 @@ mod tests {
             .build();
 
         // Should NOT add the bash-for-files guideline since grep is available
-        assert!(!prompt.contains("Use bash for file operations like ls, rg, find"));
+        assert!(!prompt.contains("使用 zsh（经由 bash 工具）"));
     }
 
     #[test]
@@ -362,7 +369,7 @@ mod tests {
 
         assert!(prompt.starts_with("Custom base."));
         assert!(prompt.contains("<project_instructions"));
-        assert!(prompt.contains("Current date:"));
+        assert!(prompt.contains("会话创建时间："));
     }
 
     #[test]
@@ -388,19 +395,19 @@ mod tests {
             .build();
 
         // Verify structure
-        assert!(prompt.starts_with("You are an expert coding assistant"));
-        assert!(prompt.contains("Available tools:"));
+        assert!(prompt.starts_with("你是运行在 rab"));
+        assert!(prompt.contains("可用工具："));
         assert!(prompt.contains("- read: Read file contents"));
-        assert!(prompt.contains("Guidelines:"));
+        assert!(prompt.contains("准则："));
         assert!(prompt.contains("Make precise edits"));
         assert!(prompt.contains("<project_context>"));
         assert!(prompt.contains("# Project rules"));
         assert!(prompt.ends_with("/home/user/project"));
 
         // Verify order: guidelines before context before skills before date
-        let guidelines_pos = prompt.find("Guidelines:").unwrap();
+        let guidelines_pos = prompt.find("准则：").unwrap();
         let context_pos = prompt.find("<project_context>").unwrap();
-        let date_pos = prompt.find("Current date:").unwrap();
+        let date_pos = prompt.find("会话创建时间：").unwrap();
 
         assert!(context_pos > guidelines_pos);
         assert!(date_pos > context_pos);

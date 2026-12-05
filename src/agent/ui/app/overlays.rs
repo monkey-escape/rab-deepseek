@@ -293,6 +293,13 @@ pub fn refresh_agent_config(app: &mut App) {
         .map(|s| s.to_string())
         .collect();
 
+    // Consume the same tool definitions into runnable agent tools so the
+    // live agent's wire tool list matches the rebuilt prompt snippets.
+    let agent_tools: Vec<Box<dyn yoagent::types::AgentTool>> = all_tools
+        .into_iter()
+        .map(|twm| Box::new(twm) as Box<dyn yoagent::types::AgentTool>)
+        .collect();
+
     let has_read_tool = tool_snippets.iter().any(|t| t.name == "read");
 
     // ── Re-register hooks from enabled extensions ────────────────
@@ -432,9 +439,10 @@ pub fn refresh_agent_config(app: &mut App) {
         .has_read_tool(has_read_tool)
         .cwd(&app.cwd)
         .build();
-    // Push to running agent so the next turn uses it
+    // Push to running agent so the next turn uses them
     if let Some(ref mut agent) = app.agent {
         agent.system_prompt = new_system_prompt.clone();
+        agent.set_tools(agent_tools);
     }
     app.system_prompt = new_system_prompt;
 }

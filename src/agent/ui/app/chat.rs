@@ -223,7 +223,7 @@ pub fn handle_bang_command(app: &mut App, command: String) {
             });
         };
 
-        let mut child = match tokio::process::Command::new("sh")
+        let mut child = match tokio::process::Command::new("zsh")
             .arg("-c")
             .arg(&command)
             .current_dir(&cwd)

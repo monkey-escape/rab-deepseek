@@ -64,6 +64,11 @@ pub(crate) fn make_commands(
             handler: Box::new(SessionInfoCommand),
         },
         SlashCommand {
+            name: "cache-stats".to_string(),
+            description: "Show prompt cache hit-rate stats for this session".to_string(),
+            handler: Box::new(CacheStatsCommand),
+        },
+        SlashCommand {
             name: "hotkeys".to_string(),
             description: "Show all keyboard shortcuts".to_string(),
             handler: Box::new(HotkeysCommand),
@@ -356,6 +361,18 @@ impl CommandHandler for SessionInfoCommand {
             cache_write_tokens: 0,
             cost: 0.0,
         })
+    }
+}
+
+// ── /cache-stats ──────────────────────────────────────────────────
+
+/// Sentinel result; the app fills in per-model cache stats from the
+/// live session (see `format_cache_stats`).
+struct CacheStatsCommand;
+
+impl CommandHandler for CacheStatsCommand {
+    fn execute(&self, _args: &str) -> anyhow::Result<CommandResult> {
+        Ok(CommandResult::CacheStats)
     }
 }
 

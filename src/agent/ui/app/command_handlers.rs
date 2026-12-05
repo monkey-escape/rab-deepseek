@@ -79,7 +79,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             app.should_quit = true;
         }
         CommandResult::ModelChanged(model) => {
-            // Handle "provider/model" format (e.g., "deepseek/deepseek-v4-flash")
+            // Handle "provider/model" format (e.g., "deepseek/deepseek-flash")
             if let Some((provider, model_id)) = model.split_once('/') {
                 let provider = provider.trim();
                 let model_id = model_id.trim();
@@ -316,6 +316,19 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                 .session
                 .as_ref()
                 .map(|s| crate::agent::session::format_session_info(s.session()))
+                .unwrap_or_else(|| "No active session".to_string());
+            show_status(app, info);
+        }
+        CommandResult::CacheStats => {
+            let info = app
+                .session
+                .as_ref()
+                .map(|s| {
+                    crate::agent::session::format_cache_stats(
+                        s.session(),
+                        Some(app.registry.as_ref()),
+                    )
+                })
                 .unwrap_or_else(|| "No active session".to_string());
             show_status(app, info);
         }

@@ -627,7 +627,7 @@ impl Session {
 
             // 1. Compaction summary as a user message.
             let comp_text = format!(
-                "The conversation history before this point was compacted into the following summary:\n\n<summary>\n{}\n</summary>",
+                "此前的对话历史已压缩为以下摘要：\n\n<summary>\n{}\n</summary>",
                 summary
             );
             msgs.push(AgentMessage::Llm(Message::User {
@@ -742,7 +742,7 @@ fn append_to_messages(entry: &yoagent::session::SessionEntry, msgs: &mut Vec<Age
                 && !summary.is_empty()
             {
                 let bs_text = format!(
-                    "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n{}\n</summary>",
+                    "以下是本对话曾返回的一个分支的摘要：\n\n<summary>\n{}\n</summary>",
                     summary
                 );
                 msgs.push(AgentMessage::Llm(Message::User {
@@ -862,6 +862,94 @@ pub fn format_session_info(session: &Session) -> String {
     }
 
     info
+}
+
+/// Per-(provider, model) prompt-cache statistics for `/cache-stats`.
+/// Derived from persisted assistant usage entries; savings are priced
+/// from the registry's catalog cost when a registry is available.
+pub fn format_cache_stats(
+    session: &Session,
+    registry: Option<&crate::provider::ProviderRegistry>,
+) -> String {
+    #[derive(Default)]
+    struct Stats {
+        turns: u64,
+        input_miss: u64,
+        cache_read: u64,
+        output: u64,
+    }
+
+    let mut by_model: std::collections::BTreeMap<(String, String), Stats> = Default::default();
+    for entry in session.get_entries() {
+        if let Some(Message::Assistant {
+            provider,
+            model,
+            usage,
+            error_message: None,
+            ..
+        }) = entry.message.as_llm()
+        {
+            let s = by_model
+                .entry((provider.clone(), model.clone()))
+                .or_default();
+            s.turns += 1;
+            s.input_miss += usage.input;
+            s.cache_read += usage.cache_read;
+            s.output += usage.output;
+        }
+    }
+
+    if by_model.is_empty() {
+        return "暂无缓存统计（尚未发起请求）。".to_string();
+    }
+
+    let mut out = String::from("缓存统计（本会话，按模型）");
+    let (mut total_turns, mut total_miss, mut total_read) = (0u64, 0u64, 0u64);
+    for ((provider, model), s) in &by_model {
+        let prompt = s.input_miss + s.cache_read;
+        let hit_pct = if prompt > 0 {
+            s.cache_read as f64 / prompt as f64 * 100.0
+        } else {
+            0.0
+        };
+        out += &format!("\n\n{provider} / {model}");
+        out += &format!(
+            "\n  回合：{}  输入(未命中)：{}  缓存命中：{}  输出：{}",
+            s.turns,
+            format_number(s.input_miss),
+            format_number(s.cache_read),
+            format_number(s.output)
+        );
+        out += &format!("\n  命中率：{hit_pct:.1}%");
+        if let Some(reg) = registry
+            && let Ok(resolved) = reg.resolve(model, Some(provider))
+        {
+            let c = &resolved.model_config.cost;
+            let saved = s.cache_read as f64
+                * (c.input_per_million - c.cache_read_per_million).max(0.0)
+                / 1_000_000.0;
+            out += &format!(
+                "  预估节省：${saved:.4}（目录价：输入 ${}/M、缓存 ${}/M）",
+                c.input_per_million, c.cache_read_per_million
+            );
+        }
+        total_turns += s.turns;
+        total_miss += s.input_miss;
+        total_read += s.cache_read;
+    }
+    let total_prompt = total_miss + total_read;
+    let total_hit = if total_prompt > 0 {
+        total_read as f64 / total_prompt as f64 * 100.0
+    } else {
+        0.0
+    };
+    out += &format!(
+        "\n\n总计：{} 回合，命中率 {:.1}%，缓存命中 {} tokens",
+        total_turns,
+        total_hit,
+        format_number(total_read)
+    );
+    out
 }
 
 /// Format a number in human-readable form (e.g. 1500 -> "1.5K", 1200000 -> "1.2M").
@@ -1827,5 +1915,53 @@ mod tests {
             })
             .collect();
         assert_eq!(synthetic_ids, vec!["call_1", "call_2"]);
+    }
+
+    #[test]
+    fn test_format_cache_stats_aggregates_per_model() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        let mut session = Session::create(&cwd, &sessions_dir).unwrap();
+
+        let usage = |input: u64, cache_read: u64, output: u64| yoagent::types::Usage {
+            input,
+            cache_read,
+            cache_write: 0,
+            output,
+            total_tokens: input + cache_read + output,
+        };
+        let append =
+            |session: &mut Session, provider: &str, model: &str, u: yoagent::types::Usage| {
+                session.append_message(AgentMessage::Llm(Message::assistant(
+                    vec![Content::Text { text: "ok".into() }],
+                    yoagent::types::StopReason::Stop,
+                    model.to_string(),
+                    provider.to_string(),
+                    u,
+                )));
+            };
+        append(
+            &mut session,
+            "deepseek",
+            "deepseek-flash",
+            usage(100, 900, 10),
+        );
+        append(&mut session, "deepseek", "deepseek-flash", usage(100, 0, 5));
+        append(&mut session, "other", "other-model", usage(50, 50, 5));
+
+        let text = format_cache_stats(&session, None);
+        // deepseek-flash: 900 / (200 + 900) = 81.8%
+        assert!(text.contains("deepseek-flash"), "text: {text}");
+        assert!(text.contains("81.8%"), "text: {text}");
+        assert!(text.contains("other-model"), "text: {text}");
+        assert!(text.contains("总计"), "text: {text}");
+    }
+
+    #[test]
+    fn test_format_cache_stats_empty_session() {
+        let session = Session::in_memory(Path::new("/tmp/test"));
+        assert!(format_cache_stats(&session, None).contains("暂无缓存统计"));
     }
 }

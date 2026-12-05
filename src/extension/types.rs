@@ -232,6 +232,7 @@ pub enum CommandResult {
         cache_write_tokens: u64,
         cost: f64,
     },
+    CacheStats,
     OpenSessionSelector,
     SessionNamed {
         name: String,

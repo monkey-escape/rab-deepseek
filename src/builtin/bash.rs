@@ -59,7 +59,7 @@ pub(crate) fn make_bash_tool(
             command_prefix,
             operations,
         }),
-        snippet: "Execute bash commands (ls, grep, find, etc.)",
+        snippet: "Execute zsh commands (ls, grep, find, etc.)",
         guidelines: &[],
         prepare_arguments: None,
         before_tool_call: None,
@@ -96,11 +96,11 @@ struct ShellConfig {
     args: Vec<String>,
 }
 
-/// Resolve the shell to use for command execution.
-/// Resolution order (matching pi):
+/// Resolve the shell to use for command execution (Linux/zsh specialized).
+/// Resolution order:
 /// 1. User-specified shell_path (from BashTool.shell_path)
-/// 2. On Unix: /bin/bash, then bash on PATH, then fallback to sh
-/// 3. On Windows: Git Bash, bash on PATH, fallback to sh
+/// 2. `zsh` on PATH (via `which zsh`)
+/// 3. Fallback to plain `zsh` (spawn error surfaces if zsh is absent)
 fn resolve_shell(shell_path: Option<&str>) -> ShellConfig {
     if let Some(path) = shell_path {
         return ShellConfig {
@@ -109,19 +109,11 @@ fn resolve_shell(shell_path: Option<&str>) -> ShellConfig {
         };
     }
 
-    // Try /bin/bash first (most common on Unix)
-    if std::path::Path::new("/bin/bash").exists() {
-        return ShellConfig {
-            shell: "/bin/bash".to_string(),
-            args: vec!["-c".to_string()],
-        };
-    }
-
-    // Try `which bash`
+    // Try `which zsh`
     #[cfg(unix)]
     {
         if let Ok(output) = std::process::Command::new("which")
-            .arg("bash")
+            .arg("zsh")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .output()
@@ -137,9 +129,9 @@ fn resolve_shell(shell_path: Option<&str>) -> ShellConfig {
         }
     }
 
-    // Fallback to sh
+    // Fallback to zsh on PATH
     ShellConfig {
-        shell: "sh".to_string(),
+        shell: "zsh".to_string(),
         args: vec!["-c".to_string()],
     }
 }
@@ -593,7 +585,7 @@ impl AgentTool for BashTool {
         "bash"
     }
     fn description(&self) -> &str {
-        "Execute a bash command in the current working directory. Returns stdout and stderr. \
+        "Execute a zsh command in the current working directory. Returns stdout and stderr. \
          Output is truncated to last 2000 lines or 50KB (whichever is hit first). If \
          truncated, full output is saved to a temp file. Optionally provide a timeout in seconds."
     }
@@ -604,7 +596,7 @@ impl AgentTool for BashTool {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Bash command to execute"
+                    "description": "zsh command to execute"
                 },
                 "timeout": {
                     "type": "number",
@@ -638,7 +630,7 @@ impl AgentTool for BashTool {
         // Check that the working directory exists
         if !self.cwd.exists() {
             return Err(ToolError::Failed(format!(
-                "Working directory does not exist: {}\nCannot execute bash commands.",
+                "Working directory does not exist: {}\nCannot execute zsh commands.",
                 self.cwd.display()
             )));
         }

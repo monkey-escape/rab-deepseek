@@ -20,7 +20,7 @@ pub struct ExecOutput {
 
 /// Run a shell command in the given working directory (shared helper for default ops).
 async fn run_shell_command(command: &str, cwd: &Path) -> anyhow::Result<ExecOutput> {
-    let output = tokio::process::Command::new("sh")
+    let output = tokio::process::Command::new("zsh")
         .arg("-c")
         .arg(command)
         .current_dir(cwd)
@@ -862,7 +862,7 @@ impl AgentTool for LsTool {
 // Helpers
 // =====================================================================
 
-/// Shell-escape a string for safe use in `sh -c`.
+/// Shell-escape a string for safe use in `zsh -c`.
 /// Wraps in single quotes and handles embedded single quotes
 /// (POSIX shell: everything inside '' is literal except ',
 /// which is written as '\'' to end the quote, add an escaped

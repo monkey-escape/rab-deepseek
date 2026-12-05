@@ -206,7 +206,7 @@ fn entry_context_message(entry: &SessionEntry) -> Option<AgentMessage> {
                 Some(AgentMessage::Llm(Message::User {
                     content: vec![Content::Text {
                         text: format!(
-                            "The conversation history before this point was compacted into the following summary:\n\n<summary>\n{}\n</summary>",
+                            "此前的对话历史已压缩为以下摘要：\n\n<summary>\n{}\n</summary>",
                             summary
                         ),
                     }],
@@ -220,7 +220,7 @@ fn entry_context_message(entry: &SessionEntry) -> Option<AgentMessage> {
                 Some(AgentMessage::Llm(Message::User {
                     content: vec![Content::Text {
                         text: format!(
-                            "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n{}\n</summary>",
+                            "以下是本对话曾返回的一个分支的摘要：\n\n<summary>\n{}\n</summary>",
                             summary
                         ),
                     }],
@@ -628,83 +628,81 @@ pub fn serialize_conversation(messages: &[AgentMessage]) -> String {
 // Summarization Prompts (pi-compatible)
 // ═══════════════════════════════════════════════════════════════════════
 
-pub const SUMMARIZATION_SYSTEM_PROMPT: &str = "You are a context summarization assistant. Your task is to read a conversation \
-     between a user and an AI assistant, then produce a structured summary following \
-     the exact format specified.\n\n\
-     Do NOT continue the conversation. Do NOT respond to any questions in the \
-     conversation. ONLY output the structured summary.";
+pub const SUMMARIZATION_SYSTEM_PROMPT: &str = "你是一个上下文摘要助手。你的任务是阅读用户与 AI 助手之间的对话，并严格按指定格式输出结构化摘要。\n\n不要续写对话，不要回答对话中的任何问题。只输出结构化摘要。摘要正文使用简体中文；文件路径、函数名、错误信息等保留原文。";
 
-const SUMMARIZATION_PROMPT: &str = "The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
+const SUMMARIZATION_PROMPT: &str =
+    "上文是需要摘要的对话。请创建一份结构化的上下文检查点摘要，供另一个 LLM 继续当前工作时使用。
 
-Use this EXACT format:
+严格使用以下格式：
 
-## Goal
-[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+## 目标
+[用户试图完成什么？若会话覆盖多个任务，可列多项。]
 
-## Constraints & Preferences
-- [Any constraints, preferences, or requirements mentioned by user]
-- [Or \"(none)\" if none were mentioned]
+## 约束与偏好
+- [用户提到的约束、偏好或要求]
+- [若无则写“（无）”]
 
-## Progress
-### Done
-- [x] [Completed tasks/changes]
+## 进度
+### 已完成
+- [x] [已完成的任务/变更]
 
-### In Progress
-- [ ] [Current work]
+### 进行中
+- [ ] [当前工作]
 
-### Blocked
-- [Issues preventing progress, if any]
+### 受阻
+- [阻碍进度的问题，如有]
 
-## Key Decisions
-- **[Decision]**: [Brief rationale]
+## 关键决策
+- **[决策]**：[简要理由]
 
-## Next Steps
-1. [Ordered list of what should happen next]
+## 下一步
+1. [按顺序列出接下来应做的事]
 
-## Critical Context
-- [Any data, examples, or references needed to continue]
-- [Or \"(none)\" if not applicable]
+## 关键上下文
+- [继续工作所需的任何数据、示例或引用]
+- [若无则写“（无）”]
 
-Keep each section concise. Preserve exact file paths, function names, and error messages.";
+每节保持简洁。文件路径、函数名和错误信息必须原文保留。";
 
-const UPDATE_SUMMARIZATION_PROMPT: &str = "The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
+const UPDATE_SUMMARIZATION_PROMPT: &str =
+    "上文是新增的对话消息，需要并入 <previous-summary> 标签中已有的摘要。
 
-Update the existing structured summary with new information. RULES:
-- PRESERVE all existing information from the previous summary
-- ADD new progress, decisions, and context from the new messages
-- UPDATE the Progress section: move items from \"In Progress\" to \"Done\" when completed
-- UPDATE \"Next Steps\" based on what was accomplished
-- PRESERVE exact file paths, function names, and error messages
-- If something is no longer relevant, you may remove it
+用新信息更新现有的结构化摘要。规则：
+- 保留已有摘要中的全部信息
+- 从新消息中补充新的进度、决策和上下文
+- 更新“进度”一节：任务完成时从“进行中”移到“已完成”
+- 根据完成情况更新“下一步”
+- 文件路径、函数名和错误信息必须原文保留
+- 若某条信息已不再相关，可以删除
 
-Use this EXACT format:
+严格使用以下格式：
 
-## Goal
-[Preserve existing goals, add new ones if the task expanded]
+## 目标
+[保留已有目标；任务范围扩大时新增目标]
 
-## Constraints & Preferences
-- [Preserve existing, add new ones discovered]
+## 约束与偏好
+- [保留已有约束与偏好，并补充新发现的]
 
-## Progress
-### Done
-- [x] [Include previously done items AND newly completed items]
+## 进度
+### 已完成
+- [x] [包括此前已完成项和本次新完成项]
 
-### In Progress
-- [ ] [Current work - update based on progress]
+### 进行中
+- [ ] [当前工作——按进度更新]
 
-### Blocked
-- [Current blockers - remove if resolved]
+### 受阻
+- [当前阻塞项——已解除的删除]
 
-## Key Decisions
-- **[Decision]**: [Brief rationale] (preserve all previous, add new)
+## 关键决策
+- **[决策]**：[简要理由]（保留此前全部决策，并补充新的）
 
-## Next Steps
-1. [Update based on current state]
+## 下一步
+1. [按当前状态更新]
 
-## Critical Context
-- [Preserve important context, add new if needed]
+## 关键上下文
+- [保留重要上下文，需要时补充]
 
-Keep each section concise. Preserve exact file paths, function names, and error messages.";
+每节保持简洁。文件路径、函数名和错误信息必须原文保留。";
 
 // ═══════════════════════════════════════════════════════════════════════
 // Summarization Generation
@@ -817,7 +815,7 @@ fn branch_entry_message(entry: &SessionEntry) -> Option<AgentMessage> {
                 Some(AgentMessage::Llm(Message::User {
                     content: vec![Content::Text {
                         text: format!(
-                            "The conversation history before this point was compacted into the following summary:\n\n<summary>\n{}\n</summary>",
+                            "此前的对话历史已压缩为以下摘要：\n\n<summary>\n{}\n</summary>",
                             summary
                         ),
                     }],
@@ -831,7 +829,7 @@ fn branch_entry_message(entry: &SessionEntry) -> Option<AgentMessage> {
                 Some(AgentMessage::Llm(Message::User {
                     content: vec![Content::Text {
                         text: format!(
-                            "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n{}\n</summary>",
+                            "以下是本对话曾返回的一个分支的摘要：\n\n<summary>\n{}\n</summary>",
                             summary
                         ),
                     }],
@@ -885,35 +883,34 @@ pub fn build_branch_summary_prompt(
     Some((messages, file_ops))
 }
 
-const BRANCH_SUMMARY_PROMPT: &str =
-    "Create a structured summary of this conversation branch for context when returning later.
+const BRANCH_SUMMARY_PROMPT: &str = "为返回时继续使用本分支的上下文，创建一份结构化的分支对话摘要。
 
-Use this EXACT format:
+严格使用以下格式：
 
-## Goal
-[What was the user trying to accomplish in this branch?]
+## 目标
+[用户在本分支试图完成什么？]
 
-## Constraints & Preferences
-- [Any constraints, preferences, or requirements mentioned]
-- [Or \"(none)\" if none were mentioned]
+## 约束与偏好
+- [提到的任何约束、偏好或要求]
+- [若无则写“（无）”]
 
-## Progress
-### Done
-- [x] [Completed tasks/changes]
+## 进度
+### 已完成
+- [x] [已完成的任务/变更]
 
-### In Progress
-- [ ] [Work that was started but not finished]
+### 进行中
+- [ ] [已开始但未完成的工作]
 
-### Blocked
-- [Issues preventing progress, if any]
+### 受阻
+- [阻碍进度的问题，如有]
 
-## Key Decisions
-- **[Decision]**: [Brief rationale]
+## 关键决策
+- **[决策]**：[简要理由]
 
-## Next Steps
-1. [What should happen next to continue this work]
+## 下一步
+1. [继续此工作接下来应做的事]
 
-Keep each section concise. Preserve exact file paths, function names, and error messages.";
+每节保持简洁。文件路径、函数名和错误信息必须原文保留。";
 
 /// Build the prompt text and metadata for a branch summary.
 pub fn build_branch_summary_text(

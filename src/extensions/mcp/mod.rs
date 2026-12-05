@@ -209,7 +209,11 @@ impl Extension for McpExtension {
             .map(|s| s.tool_prefix.as_str())
             .unwrap_or("server");
 
-        for (server_name, entry) in &cfg.mcp_servers {
+        // Sort servers by name: `mcp_servers` is a HashMap, and a stable
+        // tool order keeps the request prefix byte-stable across processes.
+        let mut servers: Vec<(&String, &ServerEntry)> = cfg.mcp_servers.iter().collect();
+        servers.sort_by(|a, b| a.0.cmp(b.0));
+        for (server_name, entry) in servers {
             let direct = entry.direct_tools.as_ref();
             let has_direct = match direct {
                 Some(v) if v.is_boolean() => v.as_bool().unwrap_or(false),
