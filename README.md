@@ -19,8 +19,8 @@ command — see [Generating models](#-generating-models) below.
 
 ## Features
 
-- **Multi-provider support** — OpenAI-compatible (OpenCode, DeepSeek, GitHub Copilot, etc.),
-  Anthropic Messages API, Google Generative AI, OpenAI Responses API. Auto-detected from model config.
+- **DeepSeek only** — this fork's built-in catalog contains only the direct
+  `deepseek` provider (`deepseek-flash`, `deepseek-v4-pro`); third-party DeepSeek serving is not supported.
 - **Rich TUI** — crossterm-based terminal UI with markdown rendering, syntax highlighting,
   image display (Kitty protocol), themes, and customizable keybindings.
 - **Interactive & non-interactive modes** — full TUI for chat-style interaction, or pipe-friendly
@@ -38,8 +38,6 @@ command — see [Generating models](#-generating-models) below.
   Hook system for before/after tool call interception.
 - **Rhai scripting** — dynamic extensions via Rhai scripts in `.rhai` files.
   Tools, commands, hooks, and skills definable in plain script.
-- **OAuth** — Device code flow (RFC 8628) for headless authentication. GitHub Copilot OAuth
-  with auto-model-fetch.
 - **Configurable** — JSON settings with deep merge (global + project-local overrides),
   custom system prompts, skills, prompt templates, themes.
 - **Session compaction & branch summarization** — automatic and manual compaction to manage
@@ -85,10 +83,17 @@ Model and provider information (base URLs, model costs, capabilities, compat fla
 rab generate-models
 ```
 
-This fetches provider/model data for GitHub Copilot, OpenCode (Zen), OpenCode Go, and DeepSeek,
-applies pi-style corrections (Anthropic Messages compat for Claude models, DeepSeek thinking format,
-etc.), and writes to `src/provider/models.json`. User overrides in `~/.rab/agent/models.json`
-are preserved and merged at runtime.
+This fetches the direct DeepSeek provider from models.dev, applies pi-style corrections
+(DeepSeek thinking format, caps, compat flags), and writes to `src/provider/models.json`.
+User overrides in `~/.rab/agent/models.json` are preserved and merged at runtime.
+
+For official model metadata (context window, max tokens, input modalities, thinking
+levels), prefer the live endpoint sync:
+
+```bash
+rab sync-models --provider deepseek --dry-run   # inspect drift
+rab sync-models --provider deepseek             # apply
+```
 
 ## 🚀 Usage
 
@@ -141,7 +146,7 @@ Key settings:
 ~/.rab/
 ├── agent/
 │   ├── settings.json           # Global settings
-│   ├── auth.json               # API keys and OAuth credentials
+│   ├── auth.json               # API keys
 │   ├── models.json             # User model overrides
 │   ├── SYSTEM.md               # Custom system prompt
 │   ├── APPEND_SYSTEM.md        # Appended system prompt

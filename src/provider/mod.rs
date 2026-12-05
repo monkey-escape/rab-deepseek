@@ -2,7 +2,6 @@ pub mod auth;
 pub mod compat;
 pub mod generate_models;
 pub mod models;
-pub mod oauth;
 pub mod openai_compat;
 pub mod registry;
 pub mod sync_models;

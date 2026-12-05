@@ -445,24 +445,13 @@ pub async fn run_print(
         }
     };
 
-    let mut api_key = resolved
+    let api_key = resolved
         .as_ref()
         .map(|r| r.api_key.clone())
         .or_else(|| auth.api_key("deepseek"))
         .unwrap_or_default();
 
-    // Refresh OAuth token if expired
-    let provider = resolved
-        .as_ref()
-        .map(|r| r.model_config.provider.as_str())
-        .unwrap_or("");
-    if api_key.is_empty() && crate::provider::oauth::is_built_in(provider) {
-        api_key = crate::provider::auth::refresh_oauth_token(provider)
-            .await
-            .unwrap_or(api_key);
-    }
-
-    let mut mc = resolved
+    let mc = resolved
         .as_ref()
         .map(|r| r.model_config.clone())
         .unwrap_or_else(|| crate::agent::base_model_config(&model));
@@ -471,6 +460,10 @@ pub async fn run_print(
         .map(|r| r.rab_compat.clone())
         .unwrap_or_default();
     let thinking_map = resolved.as_ref().and_then(|r| r.thinking_map.clone());
+    let provider = resolved
+        .as_ref()
+        .map(|r| r.model_config.provider.as_str())
+        .unwrap_or("");
 
     // Print-mode equivalents of the TUI info commands (no LLM call).
     let trimmed_message = message.trim();
@@ -503,15 +496,6 @@ pub async fn run_print(
         }
         return Ok(());
     }
-
-    // Inject provider attribution/session headers
-    let session_id = Some(agent_session.session_id());
-    let enable_telemetry = settings.enable_install_telemetry.unwrap_or(false);
-    crate::provider::inject_provider_attribution_headers(
-        &mut mc,
-        session_id.as_deref(),
-        enable_telemetry,
-    );
 
     agent_session.set_registry(registry);
     let tool_texts: Vec<String> = agent_tools

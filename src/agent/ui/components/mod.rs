@@ -6,8 +6,6 @@ pub mod footer_component;
 pub mod fork_selector;
 pub mod header;
 pub mod info_message;
-pub mod login_dialog;
-pub mod oauth_selector;
 pub mod scoped_models_selector;
 pub mod session_picker;
 pub mod settings_list;
@@ -24,8 +22,6 @@ pub use extensions_selector::{ExtensionInfo, ExtensionsCallbacks, ExtensionsSele
 pub use footer_component::FooterComponent;
 pub use header::HeaderComponent;
 pub use info_message::InfoMessageComponent;
-pub use login_dialog::LoginDialog;
-pub use oauth_selector::OAuthSelector;
 pub use scoped_models_selector::ScopedModelsSelector;
 pub use session_picker::SessionPicker;
 pub use settings_list::SettingsList;

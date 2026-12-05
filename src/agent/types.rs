@@ -188,6 +188,32 @@ pub fn message_is_system_stop(msg: &AgentMessage) -> bool {
     text.trim_start().starts_with("[Agent stopped:")
 }
 
+/// Humanize yoagent's `RateLimited` display leak. The upstream
+/// `#[error("Rate limited, retry after {retry_after_ms:?}ms")]` prints the
+/// `Option` Debug form, e.g. `retry after Some(49089000)ms` or
+/// `retry after Nonems`. Rewrite those into a readable duration; the
+/// retry logic itself is unaffected (it uses the typed variant).
+pub fn humanize_provider_error(text: &str) -> String {
+    if let Some(idx) = text.find("retry after Some(") {
+        let rest = &text[idx + "retry after Some(".len()..];
+        if let Some(end) = rest.find(")ms")
+            && let Ok(ms) = rest[..end].parse::<u64>()
+        {
+            let hours = ms as f64 / 3_600_000.0;
+            return format!(
+                "{}retry after {}ms（约{hours:.1}小时）{}",
+                &text[..idx],
+                ms,
+                &rest[end + 3..]
+            );
+        }
+    }
+    if text.contains("retry after Nonems") {
+        return text.replace("retry after Nonems", "retry after 未知时长");
+    }
+    text.to_string()
+}
+
 /// Extract the error_message from an Assistant message, if present.
 pub fn message_error(msg: &AgentMessage) -> Option<&str> {
     match msg {
@@ -404,6 +430,24 @@ pub fn base_model_config(model: &str) -> yoagent::provider::model::ModelConfig {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn humanize_rate_limit_some_ms() {
+        let out = humanize_provider_error("Rate limited, retry after Some(49089000)ms");
+        assert_eq!(out, "Rate limited, retry after 49089000ms（约13.6小时）");
+    }
+
+    #[test]
+    fn humanize_rate_limit_none_and_passthrough() {
+        assert_eq!(
+            humanize_provider_error("Rate limited, retry after Nonems"),
+            "Rate limited, retry after 未知时长"
+        );
+        assert_eq!(
+            humanize_provider_error("API error: boom"),
+            "API error: boom"
+        );
+    }
 
     /// DeepSeek's official level map: low/high/max supported, medium/minimal
     /// unsupported (null).

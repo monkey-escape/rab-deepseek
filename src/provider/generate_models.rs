@@ -31,186 +31,15 @@ struct ProviderInfo {
     headers: &'static [(&'static str, &'static str)],
 }
 
-const TARGET_PROVIDERS: &[ProviderInfo] = &[
-    // ── Existing providers ───────────────────────────────────────────
-    ProviderInfo {
-        key: "github-copilot",
-        models_dev_key: "github-copilot",
-        name: "GitHub Copilot",
-        base_url: "https://api.individual.githubcopilot.com",
-        default_api: "",
-        env_var: "COPILOT_GITHUB_TOKEN",
-        headers: &[
-            ("User-Agent", "GitHubCopilotChat/0.35.0"),
-            ("Editor-Version", "vscode/1.107.0"),
-            ("Editor-Plugin-Version", "copilot-chat/0.35.0"),
-            ("Copilot-Integration-Id", "vscode-chat"),
-        ],
-    },
-    ProviderInfo {
-        key: "opencode",
-        models_dev_key: "opencode",
-        name: "OpenCode Zen",
-        base_url: "https://opencode.ai/zen",
-        default_api: "",
-        env_var: "OPENCODE_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "opencode-go",
-        models_dev_key: "opencode-go",
-        name: "OpenCode Zen Go",
-        base_url: "https://opencode.ai/zen/go",
-        default_api: "",
-        env_var: "OPENCODE_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "deepseek",
-        models_dev_key: "deepseek",
-        name: "DeepSeek",
-        base_url: "https://api.deepseek.com",
-        default_api: "openai-completions",
-        env_var: "DEEPSEEK_API_KEY",
-        headers: &[],
-    },
-    // ── New providers (pi-compatible) ────────────────────────────────
-    ProviderInfo {
-        key: "anthropic",
-        models_dev_key: "anthropic",
-        name: "Anthropic",
-        base_url: "https://api.anthropic.com",
-        default_api: "anthropic-messages",
-        env_var: "ANTHROPIC_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "google",
-        models_dev_key: "google",
-        name: "Google Gemini",
-        base_url: "https://generativelanguage.googleapis.com",
-        default_api: "google-generative-ai",
-        env_var: "GEMINI_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "openai",
-        models_dev_key: "openai",
-        name: "OpenAI",
-        base_url: "https://api.openai.com/v1",
-        default_api: "openai-responses",
-        env_var: "OPENAI_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "xai",
-        models_dev_key: "xai",
-        name: "xAI",
-        base_url: "https://api.x.ai/v1",
-        default_api: "openai-completions",
-        env_var: "XAI_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "groq",
-        models_dev_key: "groq",
-        name: "Groq",
-        base_url: "https://api.groq.com/openai/v1",
-        default_api: "openai-completions",
-        env_var: "GROQ_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "cerebras",
-        models_dev_key: "cerebras",
-        name: "Cerebras",
-        base_url: "https://api.cerebras.ai/v1",
-        default_api: "openai-completions",
-        env_var: "CEREBRAS_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "mistral",
-        models_dev_key: "mistral",
-        name: "Mistral",
-        base_url: "https://api.mistral.ai",
-        default_api: "mistral-conversations",
-        env_var: "MISTRAL_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "openrouter",
-        models_dev_key: "openrouter",
-        name: "OpenRouter",
-        base_url: "https://openrouter.ai/api/v1",
-        default_api: "openai-completions",
-        env_var: "OPENROUTER_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "minimax",
-        models_dev_key: "minimax",
-        name: "MiniMax",
-        base_url: "https://api.minimaxi.com/anthropic",
-        default_api: "anthropic-messages",
-        env_var: "MINIMAX_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "moonshotai",
-        models_dev_key: "moonshotai",
-        name: "Moonshot AI",
-        base_url: "https://api.moonshot.ai/v1",
-        default_api: "openai-completions",
-        env_var: "MOONSHOT_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "together",
-        models_dev_key: "togetherai",
-        name: "Together AI",
-        base_url: "https://api.together.ai/v1",
-        default_api: "openai-completions",
-        env_var: "TOGETHER_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "fireworks",
-        models_dev_key: "fireworks-ai",
-        name: "Fireworks AI",
-        base_url: "https://api.fireworks.ai/inference",
-        default_api: "anthropic-messages",
-        env_var: "FIREWORKS_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "huggingface",
-        models_dev_key: "huggingface",
-        name: "Hugging Face",
-        base_url: "https://router.huggingface.co/v1",
-        default_api: "openai-completions",
-        env_var: "HF_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "zai",
-        models_dev_key: "zai-coding-plan",
-        name: "Z.ai (Zhipu AI)",
-        base_url: "https://api.z.ai/api/paas/v4",
-        default_api: "openai-completions",
-        env_var: "ZAI_API_KEY",
-        headers: &[],
-    },
-    ProviderInfo {
-        key: "nvidia",
-        models_dev_key: "nvidia",
-        name: "NVIDIA NIM",
-        base_url: "https://integrate.api.nvidia.com/v1",
-        default_api: "openai-completions",
-        env_var: "NVIDIA_API_KEY",
-        headers: &[],
-    },
-];
+const TARGET_PROVIDERS: &[ProviderInfo] = &[ProviderInfo {
+    key: "deepseek",
+    models_dev_key: "deepseek",
+    name: "DeepSeek",
+    base_url: "https://api.deepseek.com",
+    default_api: "openai-completions",
+    env_var: "DEEPSEEK_API_KEY",
+    headers: &[],
+}];
 
 /// Run the generate. Called from main.rs when args contain "generate-models".
 pub async fn run_generate_models() -> anyhow::Result<()> {
@@ -296,6 +125,10 @@ pub async fn run_generate_models() -> anyhow::Result<()> {
 
             providers_obj.insert(info.key.to_string(), provider_entry);
         }
+
+        // DeepSeek-only fork: drop every provider that is not a target so
+        // stale entries from earlier catalogs cannot linger.
+        providers_obj.retain(|k, _| TARGET_PROVIDERS.iter().any(|t| t.key == k));
 
         // Count total models
         providers_obj
@@ -408,201 +241,25 @@ fn build_model_entry(
 }
 
 /// Determine the API identifier and optional base URL override for a model.
+/// DeepSeek-only fork: always the provider's default API at `{base}/v1`.
 fn resolve_api_and_base_url<'a>(
     info: &ProviderInfo,
-    model_id: &str,
-    npm: Option<&str>,
+    _model_id: &str,
+    _npm: Option<&str>,
     _obj: &'a serde_json::Map<String, Value>,
 ) -> (&'a str, Option<String>) {
     let base_path = info.base_url;
-
-    // If the provider has a default_api set, use it and derive base URL.
-    if !info.default_api.is_empty() && matches_npm_to_default(info.default_api, npm) {
-        let base = match info.default_api {
-            "anthropic-messages" | "mistral-conversations" => base_path.to_string(),
-            "openai-completions" | "openai-responses" | "google-generative-ai" => {
-                if base_path.ends_with("/v1") {
-                    base_path.to_string()
-                } else {
-                    format!("{}/v1", base_path)
-                }
-            }
-            _ => format!("{}/v1", base_path),
-        };
-        return (info.default_api, Some(base));
-    }
-
-    // Proxy providers (empty default_api): determine API from npm SDK hint,
-    // then apply model-specific overrides that take precedence.
-    if info.default_api.is_empty() {
-        // Default for proxy providers: openai-completions with /v1
-        let mut api = "openai-completions";
-        let mut base_url = format!("{}/v1", base_path);
-
-        // Apply npm SDK hints
-        match npm {
-            Some("@ai-sdk/openai") => {
-                api = "openai-responses";
-                base_url = format!("{}/v1", base_path);
-            }
-            Some("@ai-sdk/anthropic") => {
-                api = "anthropic-messages";
-                base_url = base_path.to_string();
-            }
-            Some("@ai-sdk/google") => {
-                api = "google-generative-ai";
-                base_url = format!("{}/v1", base_path);
-            }
-            _ => {}
-        }
-
-        // Model-specific overrides (take precedence over npm hints)
-        if info.key == "opencode-go" {
-            // models.dev reports these as @ai-sdk/anthropic but the opencode-go
-            // endpoints only support openai-completions at /v1/chat/completions
-            if model_id == "minimax-m2.7"
-                || model_id == "qwen3.5-plus"
-                || model_id == "qwen3.6-plus"
-            {
-                api = "openai-completions";
-                base_url = format!("{}/v1", base_path);
-            }
-        }
-
-        return (api, Some(base_url));
-    }
-
-    // Non-proxy providers with matching default_api are handled above.
-    // Remaining providers (copilot, openai, xai, etc.) have explicit default_api
-    // that didn't match npm, so apply provider-specific overrides.
-
-    // Provider-specific overrides
-    match info.key {
-        "github-copilot" => resolve_github_copilot_api(model_id),
-        "opencode-go" => resolve_opencode_go_api(model_id),
-        "openai" => ("openai-responses", Some(format!("{}/v1", base_path))),
-        "xai" => {
-            if model_id == "grok-4.5" {
-                ("openai-responses", Some(format!("{}/v1", base_path)))
-            } else {
-                ("openai-completions", Some(format!("{}/v1", base_path)))
-            }
-        }
-        _ => {
-            // Fallback: use default_api with /v1 suffix.
-            let base = if base_path.ends_with("/v1") {
-                base_path.to_string()
-            } else {
-                format!("{}/v1", base_path)
-            };
-            (info.default_api, Some(base))
-        }
-    }
-}
-
-/// Returns true if a given npm SDK hint matches the provider's default API.
-fn matches_npm_to_default(default_api: &str, npm: Option<&str>) -> bool {
-    match (default_api, npm) {
-        // Anthropic Messages: @ai-sdk/anthropic or no npm hint
-        ("anthropic-messages", None) => true,
-        ("anthropic-messages", Some("@ai-sdk/anthropic")) => true,
-        // OpenAI Completions: @ai-sdk/openai-compatible, no hint, or non-matching hint
-        ("openai-completions", None) => true,
-        ("openai-completions", Some("@ai-sdk/openai-compatible")) => true,
-        // OpenAI Responses: @ai-sdk/openai
-        ("openai-responses", Some("@ai-sdk/openai")) => true,
-        // Google Generative AI: @ai-sdk/google
-        ("google-generative-ai", Some("@ai-sdk/google")) => true,
-        // Mistral Conversations: no npm hint
-        ("mistral-conversations", None) => true,
-        _ => false,
-    }
-}
-
-fn resolve_github_copilot_api(model_id: &str) -> (&'static str, Option<String>) {
-    let base = "https://api.individual.githubcopilot.com";
-    // Claude models (excluding fable) use Anthropic Messages API.
-    // claude-fable-* uses openai-completions.
-    if model_id.starts_with("claude-") && !model_id.contains("fable") {
-        return ("anthropic-messages", Some(base.into()));
-    }
-    // gpt-5, oswe, mai- models use openai-responses
-    if model_id.starts_with("gpt-5") || model_id.starts_with("oswe") || model_id.starts_with("mai-")
-    {
-        return ("openai-responses", Some(base.into()));
-    }
-    ("openai-completions", Some(base.into()))
-}
-
-fn resolve_opencode_go_api(_model_id: &str) -> (&'static str, Option<String>) {
-    let base = "https://opencode.ai/zen/go";
-    // Default for opencode-go: openai-completions at /v1/chat/completions.
-    // Only models with @ai-sdk/anthropic npm hint use anthropic-messages at root.
-    ("openai-completions", Some(format!("{}/v1", base)))
-}
-
-fn is_anthropic_adaptive_thinking_model(model_id: &str) -> bool {
-    model_id.contains("opus-4-6")
-        || model_id.contains("opus-4.6")
-        || model_id.contains("opus-4-7")
-        || model_id.contains("opus-4.7")
-        || model_id.contains("opus-4-8")
-        || model_id.contains("opus-4.8")
-        || model_id.contains("sonnet-4-6")
-        || model_id.contains("sonnet-4.6")
-        || model_id.contains("sonnet-5")
-        || model_id.contains("sonnet.5")
-        || model_id.contains("fable-5")
-}
-
-fn is_anthropic_temperature_unsupported(model_id: &str) -> bool {
-    let id = model_id.to_lowercase();
-    id.contains("opus-4-7")
-        || id.contains("opus-4.7")
-        || id.contains("opus-4-8")
-        || id.contains("opus-4.8")
-}
-
-/// Detect default OpenAI-completions compat from the provider key and base URL.
-fn detect_openai_compat(info: &ProviderInfo) -> serde_json::Value {
-    let base_url = info.base_url;
-    let is_deepseek = info.key == "deepseek" || base_url.contains("deepseek.com");
-    let is_xai = info.key == "xai" || base_url.contains("api.x.ai");
-    let is_zai =
-        info.key == "zai" || base_url.contains("api.z.ai") || base_url.contains("open.bigmodel.cn");
-    let is_moonshot = info.key == "moonshotai" || base_url.contains("api.moonshot.");
-    let is_together = info.key == "together" || base_url.contains("api.together.");
-    let is_nvidia = info.key == "nvidia" || base_url.contains("integrate.api.nvidia.com");
-
-    let use_max_tokens = is_deepseek || is_moonshot || is_together || is_nvidia || is_zai;
-    let has_thinking_control = is_deepseek;
-    let thinking_format = if is_deepseek {
-        "deepseek"
-    } else if is_zai {
-        "zai"
-    } else if is_together {
-        "together"
+    let base = if base_path.ends_with("/v1") {
+        base_path.to_string()
     } else {
-        "openai"
+        format!("{}/v1", base_path)
     };
-
-    serde_json::json!({
-        "supportsStore": false,
-        "supportsDeveloperRole": false,
-        "supportsReasoningEffort": !is_xai && !is_zai && !is_moonshot && !is_together && !is_nvidia,
-        "supportsUsageInStreaming": true,
-        "supportsThinkingControl": has_thinking_control,
-        "maxTokensField": if use_max_tokens { "max_tokens" } else { "max_completion_tokens" },
-        "requiresToolResultName": false,
-        "requiresAssistantAfterToolResult": false,
-        "requiresReasoningContentOnAssistantMessages": is_deepseek,
-        "thinkingFormat": thinking_format,
-    })
+    (info.default_api, Some(base))
 }
 
-/// Apply pi-style corrections to a model entry.
+/// Apply DeepSeek corrections to a model entry.
 fn apply_corrections(
-    info: &ProviderInfo,
+    _info: &ProviderInfo,
     model_id: &str,
     entry: &mut Value,
     api: &str,
@@ -610,216 +267,28 @@ fn apply_corrections(
     _obj: &serde_json::Map<String, Value>,
     _npm: Option<&str>,
 ) {
-    // ── Anthropic Messages corrections ────────────────────────────────────
-    if api == "anthropic-messages" {
-        let mut compat = serde_json::Map::new();
-
-        // forceAdaptiveThinking for extended-thinking models
-        if is_anthropic_adaptive_thinking_model(model_id) {
-            compat.insert("forceAdaptiveThinking".into(), Value::Bool(true));
-        }
-
-        // supportsTemperature: false for opus-4.7 / opus-4.8
-        if is_anthropic_temperature_unsupported(model_id) {
-            compat.insert("supportsTemperature".into(), Value::Bool(false));
-        }
-
-        // supportsEagerToolInputStreaming: false for specific GitHub Copilot models
-        let copilot_eager_unsupported = matches!(
-            (info.key, model_id),
-            ("github-copilot", "claude-haiku-4.5")
-                | ("github-copilot", "claude-sonnet-4")
-                | ("github-copilot", "claude-sonnet-4.5")
-        );
-        if copilot_eager_unsupported {
-            compat.insert("supportsEagerToolInputStreaming".into(), Value::Bool(false));
-        }
-
-        if !compat.is_empty() {
-            entry["compat"] = Value::Object(compat);
-        }
-
-        // thinkingLevelMap overrides for GitHub Copilot Claude models
-        if info.key == "github-copilot" {
-            let override_map: Option<Value> = match model_id {
-                "claude-opus-4.6" | "claude-opus-4-6" => Some(serde_json::json!({ "max": "max" })),
-                "claude-opus-4.7" | "claude-opus-4-7" => Some(serde_json::json!({
-                    "xhigh": "xhigh", "max": "max", "minimal": "low"
-                })),
-                "claude-opus-4.8" | "claude-opus-4-8" => Some(serde_json::json!({
-                    "xhigh": "xhigh", "max": "max", "minimal": "low"
-                })),
-                "claude-sonnet-4.6" | "claude-sonnet-4-6" => {
-                    Some(serde_json::json!({ "minimal": "low", "max": "max" }))
-                }
-                _ => None,
-            };
-            if let Some(map) = override_map {
-                entry["thinkingLevelMap"] = map;
-            }
-        }
-
-        // Anthropic adaptive thinking thinkingLevelMap
-        if model_id.contains("opus-4-6")
-            || model_id.contains("opus-4.6")
-            || model_id.contains("sonnet-4-6")
-            || model_id.contains("sonnet-4.6")
-        {
-            entry["thinkingLevelMap"] = serde_json::json!({ "max": "max" });
-        }
-        if model_id.contains("opus-4-7")
-            || model_id.contains("opus-4.7")
-            || model_id.contains("opus-4-8")
-            || model_id.contains("opus-4.8")
-            || model_id.contains("sonnet-5")
-            || model_id.contains("sonnet.5")
-        {
-            entry["thinkingLevelMap"] = serde_json::json!({ "xhigh": "xhigh", "max": "max" });
-        }
-        if model_id.contains("fable-5") {
-            entry["thinkingLevelMap"] =
-                serde_json::json!({ "off": null, "xhigh": "xhigh", "max": "max" });
-        }
-
-        return;
-    }
-
-    // ── OpenAI Responses corrections ──────────────────────────────────────
-    if api == "openai-responses" || api == "openai-codex-responses" {
-        // GPT-5.x thinking level maps (pi-compatible)
-        if model_id.starts_with("gpt-5") {
-            let mut tlm = serde_json::Map::new();
-            // Default off → "none" for models that don't support reasoning off
-            if model_id.contains("gpt-5.4")
-                || model_id.contains("gpt-5.5")
-                || model_id.ends_with("gpt-5.5-pro")
-            {
-                tlm.insert("off".into(), Value::String("none".into()));
-            } else {
-                tlm.insert("off".into(), Value::Null);
-            }
-            // xhigh for gpt-5.2+
-            if model_id.contains("gpt-5.2")
-                || model_id.contains("gpt-5.3")
-                || model_id.contains("gpt-5.4")
-                || model_id.contains("gpt-5.5")
-                || model_id.contains("gpt-5.6")
-                || model_id.ends_with("gpt-5.5-pro")
-            {
-                tlm.insert("xhigh".into(), Value::String("xhigh".into()));
-            }
-            // max for gpt-5.6
-            if model_id.contains("gpt-5.6") {
-                tlm.insert("max".into(), Value::String("max".into()));
-            }
-            // minimal → null for gpt-5.5
-            if model_id.ends_with("gpt-5.5") || model_id.ends_with("gpt-5.5-pro") {
-                tlm.insert("minimal".into(), Value::Null);
-            }
-            if !tlm.is_empty() {
-                entry["thinkingLevelMap"] = Value::Object(tlm);
-            }
-        }
-
-        // GitHub Copilot: minimal → "low" for gpt-5.x
-        if info.key == "github-copilot" && model_id.starts_with("gpt-5") {
-            let existing = entry
-                .get("thinkingLevelMap")
-                .cloned()
-                .unwrap_or(Value::Object(serde_json::Map::new()));
-            let mut map = existing.as_object().cloned().unwrap_or_default();
-            map.insert("minimal".into(), Value::String("low".into()));
-            entry["thinkingLevelMap"] = Value::Object(map);
-        }
-
-        return;
-    }
-
-    // ── OpenAI Completions corrections ───────────────────────────────────
     if api != "openai-completions" {
         return;
     }
-
-    // Auto-detect compat from provider metadata (keep as Value for bracket-mut access)
-    let mut compat = detect_openai_compat(info);
-
     // Official DeepSeek ids are now `deepseek-flash` / `deepseek-v4-pro`
     // (legacy deepseek-chat / deepseek-reasoner / deepseek-v4-flash retired).
     if model_id == "deepseek-flash" || model_id.contains("deepseek-v4") {
-        compat["requiresReasoningContentOnAssistantMessages"] = Value::Bool(true);
-        if info.key == "opencode" {
-            compat["thinkingFormat"] = Value::String("openai".into());
-            compat["supportsLongCacheRetention"] = Value::Bool(false);
-        } else {
-            compat["thinkingFormat"] = Value::String("deepseek".into());
-        }
+        entry["compat"] = serde_json::json!({
+            "supportsStore": false,
+            "supportsDeveloperRole": false,
+            "supportsReasoningEffort": true,
+            "supportsUsageInStreaming": true,
+            "supportsThinkingControl": true,
+            "maxTokensField": "max_tokens",
+            "requiresToolResultName": false,
+            "requiresAssistantAfterToolResult": false,
+            "requiresReasoningContentOnAssistantMessages": true,
+            "thinkingFormat": "deepseek",
+        });
         entry["thinkingLevelMap"] = serde_json::json!({
-            "minimal": null, "low": null, "medium": null, "high": "high", "max": "max"
+            "minimal": null, "low": "low", "medium": null, "high": "high", "max": "max"
         });
     }
-
-    if model_id == "kimi-k2.6" {
-        compat["thinkingFormat"] = Value::String("deepseek".into());
-        compat["supportsReasoningEffort"] = Value::Bool(false);
-        compat["supportsLongCacheRetention"] = Value::Bool(false);
-        if info.key == "opencode-go" {
-            entry["thinkingLevelMap"] = serde_json::json!({
-                "minimal": null, "low": null, "medium": null
-            });
-        }
-    }
-
-    if model_id == "kimi-k2.5" {
-        compat["supportsLongCacheRetention"] = Value::Bool(false);
-    }
-
-    if model_id == "minimax-m2.7" {
-        compat["supportsLongCacheRetention"] = Value::Bool(false);
-    }
-
-    if model_id == "grok-build-0.1" {
-        compat["supportsReasoningEffort"] = Value::Bool(false);
-        entry["thinkingLevelMap"] = serde_json::json!({
-            "off": null, "minimal": null, "low": null, "medium": null
-        });
-    }
-
-    if info.key == "opencode-go" && model_id.starts_with("qwen3") {
-        compat["thinkingFormat"] = Value::String("qwen".into());
-    }
-
-    // GitHub Copilot: openai-completions models
-    if info.key == "github-copilot" {
-        compat["supportsReasoningEffort"] = Value::Bool(false);
-        if model_id.starts_with("gpt-5") {
-            entry["thinkingLevelMap"] = match entry.get("thinkingLevelMap").cloned() {
-                Some(Value::Object(mut map)) => {
-                    map.insert("minimal".into(), Value::String("low".into()));
-                    Value::Object(map)
-                }
-                _ => serde_json::json!({ "minimal": "low" }),
-            };
-        }
-    }
-
-    // Grok 4.5 uses openai-responses, but grok-3/grok-4 use openai-completions
-    if info.key == "xai"
-        && (model_id.contains("grok-3")
-            || (model_id.contains("grok-4") && !model_id.contains("grok-4.5")))
-    {
-        compat["supportsStore"] = Value::Bool(false);
-        compat["supportsDeveloperRole"] = Value::Bool(false);
-    }
-
-    // DeepSeek thinkingLevelMap for openai-completions
-    if info.key == "deepseek" && (model_id == "deepseek-flash" || model_id.contains("deepseek-v4"))
-    {
-        entry["thinkingLevelMap"] = serde_json::json!({
-            "minimal": null, "low": null, "medium": null, "high": "high", "max": "max"
-        });
-    }
-
-    entry["compat"] = compat;
 }
 
 async fn fetch(url: &str) -> anyhow::Result<String> {

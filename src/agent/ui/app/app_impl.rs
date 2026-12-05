@@ -31,10 +31,6 @@ use tokio::sync::mpsc;
 use super::agent::handle_auto_compact;
 use super::agent::handle_compact_command;
 use super::agent::start_agent_loop;
-use super::auth::{
-    complete_login, handle_login, show_api_key_login_dialog, show_auth_type_or_provider_selector,
-    show_login_provider_selector, show_logout_provider_selector, show_oauth_login_dialog,
-};
 use super::chat::chat_add;
 use super::chat::rebuild_chat_from_messages;
 use super::chat::show_status;
@@ -145,12 +141,6 @@ pub struct App {
     /// Handle for the forwarding task that relays events from the agent's event
     /// receiver to the UI channel. The Agent stays in `app.agent` during streaming.
     pub forward_handle: Option<tokio::task::JoinHandle<()>>,
-
-    /// Handle for the OAuth login task, aborted on quit to avoid background polling.
-    pub oauth_join_handle: Option<tokio::task::JoinHandle<()>>,
-
-    /// Provider ID of an in-flight OAuth login.
-    pub pending_oauth_provider: Option<String>,
 
     /// Display settings.
     pub hide_thinking: bool,
@@ -522,8 +512,6 @@ impl App {
             pending_auto_compact: false,
             agent: None,
             forward_handle: None,
-            oauth_join_handle: None,
-            pending_oauth_provider: None,
             pending_command_result: if config.open_session_picker {
                 Some(CommandResult::OpenSessionSelector)
             } else {
@@ -956,47 +944,6 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                         }
                     },
                     OverlayResult::ScopedModelsCancelled => {}
-                    OverlayResult::LoginAuthTypeSelected(auth_type) => {
-                        show_login_provider_selector(&mut app, &mut tui, Some(auth_type));
-                    }
-                    OverlayResult::LoginProviderSelected(provider_id) => {
-                        if crate::provider::oauth::get(&provider_id).is_some() {
-                            show_oauth_login_dialog(&mut app, &mut tui, &provider_id);
-                        } else {
-                            show_api_key_login_dialog(&mut app, &mut tui, &provider_id);
-                        }
-                    }
-                    OverlayResult::LoginApiKeyProvided { provider, key } => {
-                        if let Some(err_msg) = key.strip_prefix("OAUTH_LOGIN_FAILED:") {
-                            app.status_text = Some(format!("OAuth 登录失败：{}", err_msg));
-                        } else {
-                            match crate::provider::auth::login(&provider, &key) {
-                                Ok(_) => {
-                                    app.status_text = Some(format!("已登录 {}", provider));
-                                    app.refresh_registry();
-                                    handle_login(&mut app, &provider, Some(&key));
-                                }
-                                Err(e) => {
-                                    app.status_text = Some(format!("登录失败：{}", e));
-                                }
-                            }
-                        }
-                    }
-                    OverlayResult::LogoutProviderSelected(provider_id) => {
-                        match crate::provider::auth::logout(Some(&provider_id)) {
-                            Ok(true) => {
-                                app.status_text = Some(format!("已退出登录：{}", provider_id));
-                                app.refresh_registry();
-                            }
-                            Ok(false) => {
-                                app.status_text =
-                                    Some(format!("No credentials for {}", provider_id));
-                            }
-                            Err(e) => {
-                                app.status_text = Some(format!("退出登录失败：{}", e));
-                            }
-                        }
-                    }
                     OverlayResult::ImportConfirmed(path) => {
                         let result = (|| -> Result<PathBuf, String> {
                             let resolved = crate::builtin::resolve_path(&path, &app.cwd);
@@ -1193,40 +1140,6 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
             }
         }
 
-        // Clean up completed OAuth handle
-        if app
-            .oauth_join_handle
-            .as_ref()
-            .is_some_and(|h| h.is_finished())
-        {
-            app.oauth_join_handle.take();
-
-            let oauth_provider = app.pending_oauth_provider.take();
-            if let Some(ref provider_id) = oauth_provider
-                && let Ok(Some(crate::provider::auth::AuthCredential::Oauth { .. })) =
-                    crate::provider::auth::read_credential(provider_id)
-            {
-                let provider_name = app
-                    .registry
-                    .list_providers()
-                    .into_iter()
-                    .find(|(id, _)| id == provider_id)
-                    .map(|(_, name)| name)
-                    .unwrap_or_else(|| provider_id.clone());
-                let msg = format!("✓ Logged in to {} via OAuth", provider_name);
-                app.status_text = Some(msg.clone());
-                show_status(&mut app, &msg);
-                app.refresh_registry();
-                let auth_type = crate::agent::ui::components::oauth_selector::AuthType::OAuth;
-                complete_login(&mut app, provider_id, auth_type);
-            } else if oauth_provider.is_some() {
-                let err_msg = app.status_text.clone().unwrap_or_default();
-                if !err_msg.is_empty() {
-                    show_status(&mut app, &err_msg);
-                }
-            }
-        }
-
         // Handle pending agent submission (async)
         if !app.is_streaming
             && let Some(text) = app.pending_submit.take()
@@ -1274,24 +1187,6 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                 CommandResult::ScopedModels => {
                     open_scoped_models_selector(&mut app, &mut tui);
                 }
-                CommandResult::Login {
-                    ref provider,
-                    ref api_key,
-                } => {
-                    if let (Some(provider), Some(key)) = (provider, api_key) {
-                        handle_login(&mut app, provider, Some(key));
-                    } else if let Some(provider) = provider {
-                        show_api_key_login_dialog(&mut app, &mut tui, provider);
-                    } else {
-                        show_auth_type_or_provider_selector(&mut app, &mut tui);
-                    }
-                }
-                CommandResult::Logout { provider } => match provider {
-                    Some(p) => {
-                        crate::provider::auth::logout(Some(&p)).ok();
-                    }
-                    None => show_logout_provider_selector(&mut app, &mut tui),
-                },
                 CommandResult::ImportSession { path } => {
                     let resolved = crate::builtin::resolve_path(&path, &app.cwd);
                     if !resolved.exists() {
@@ -1484,9 +1379,6 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
         app.status_text = None;
 
         if app.should_quit {
-            if let Some(handle) = app.oauth_join_handle.take() {
-                handle.abort();
-            }
             break;
         }
     }
