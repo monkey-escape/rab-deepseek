@@ -8,8 +8,7 @@ use crate::agent::session::MessageCost;
 use crate::agent::session::Session;
 use crate::agent::types::{message_text, user_message};
 use crate::provider::ProviderRegistry;
-use yoagent::types::AgentMessage;
-use yoagent::types::Message;
+use yoagent::types::{AgentMessage, Content, Message};
 
 // ── Compaction types ───────────────────────────────────────────────
 
@@ -76,8 +75,9 @@ pub struct AgentSession {
     rab_compat: Option<crate::provider::compat::RabOpenAiCompat>,
     /// Model thinkingLevelMap for compaction LLM calls.
     thinking_map: Option<std::collections::HashMap<String, serde_json::Value>>,
-    /// Current thinking level from the session (for compaction summarization).
-    thinking_level: yoagent::types::ThinkingLevel,
+    /// Estimated tokens for system prompt + tool definitions, counted
+    /// toward the auto-compaction threshold alongside history messages.
+    prompt_overhead_tokens: u64,
     /// Lifecycle event listeners.
     event_listeners: Vec<CompactionEventCallback>,
     /// Whether overflow recovery has already been attempted (prevents loops).
@@ -116,7 +116,7 @@ impl AgentSession {
             model_config: None,
             rab_compat: None,
             thinking_map: None,
-            thinking_level: yoagent::types::ThinkingLevel::Off,
+            prompt_overhead_tokens: 0,
             event_listeners: Vec::new(),
             overflow_recovery_attempted: false,
             compaction_cancel: crate::extension::Cancel::new(),
@@ -231,19 +231,26 @@ impl AgentSession {
         self.registry = Some(registry);
     }
 
-    /// Sync the thinking level from the session context.
-    /// Should be called after the session context changes.
-    pub fn sync_thinking_level(&mut self) {
-        let ctx = self.inner.build_context();
-        let level_str = ctx.thinking_level.to_lowercase();
-        self.thinking_level = match level_str.as_str() {
-            "off" => yoagent::types::ThinkingLevel::Off,
-            "minimal" => yoagent::types::ThinkingLevel::Minimal,
-            "low" => yoagent::types::ThinkingLevel::Low,
-            "medium" => yoagent::types::ThinkingLevel::Medium,
-            "high" => yoagent::types::ThinkingLevel::High,
-            _ => yoagent::types::ThinkingLevel::Off,
-        };
+    /// Set the estimated token overhead of the system prompt plus tool
+    /// definitions. Counted toward the auto-compaction threshold so the
+    /// trigger reflects the full request size, not just history.
+    pub fn set_prompt_overhead_tokens(&mut self, tokens: u64) {
+        self.prompt_overhead_tokens = tokens;
+    }
+
+    /// Estimate token overhead for a system prompt plus tool texts using
+    /// yoagent's message estimator (the same heuristic used for history).
+    pub fn estimate_prompt_overhead(system_prompt: &str, tool_texts: &[String]) -> u64 {
+        let mut text = String::with_capacity(system_prompt.len());
+        text.push_str(system_prompt);
+        for t in tool_texts {
+            text.push('\n');
+            text.push_str(t);
+        }
+        yoagent::context::message_tokens(&AgentMessage::Llm(Message::User {
+            content: vec![Content::Text { text }],
+            timestamp: 0,
+        })) as u64
     }
 
     /// Get the current compaction settings (mutable, for modification).
@@ -569,7 +576,9 @@ impl AgentSession {
         let mut agent = agent
             .with_api_key(api_key)
             .with_system_prompt(system_prompt)
-            .with_thinking(self.thinking_level)
+            // Summaries deliberately run without thinking: cheaper,
+            // deterministic, and the 4096-token budget is for the summary.
+            .with_thinking(yoagent::types::ThinkingLevel::Off)
             .with_execution_limits(yoagent::context::ExecutionLimits {
                 max_total_tokens: 4096,
                 max_turns: 1,
@@ -641,10 +650,11 @@ impl AgentSession {
         // Check threshold
         if reason == CompactionReason::Threshold {
             let context_msgs = self.inner.build_context().messages;
-            let context_tokens: u64 = context_msgs
+            let history_tokens: u64 = context_msgs
                 .iter()
                 .map(|m| yoagent::context::message_tokens(m) as u64)
                 .sum();
+            let context_tokens = history_tokens + self.prompt_overhead_tokens;
             if !compaction_mod::should_compact(
                 context_tokens,
                 self.context_window,

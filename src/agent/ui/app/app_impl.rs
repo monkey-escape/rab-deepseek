@@ -273,6 +273,30 @@ impl App {
             thinking_map,
         );
         agent_session.set_registry(config.registry.clone());
+        {
+            use yoagent::types::AgentTool as _;
+            let tool_texts: Vec<String> = config
+                .extensions
+                .iter()
+                .filter(|ext| {
+                    crate::extension::is_extension_enabled(ext.as_ref(), &config.settings)
+                })
+                .flat_map(|ext| ext.tools())
+                .map(|twm| {
+                    format!(
+                        "{} {} {}",
+                        twm.name(),
+                        twm.description(),
+                        twm.parameters_schema()
+                    )
+                })
+                .collect();
+            let overhead = crate::agent::AgentSession::estimate_prompt_overhead(
+                &config.system_prompt,
+                &tool_texts,
+            );
+            agent_session.set_prompt_overhead_tokens(overhead);
+        }
         agent_session.set_auto_compact(config.settings.get_auto_compact());
         if let Some(ref cc) = config.settings.compaction {
             agent_session.apply_compaction_config(cc);
