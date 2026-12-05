@@ -278,7 +278,7 @@ impl AgentTool for GrepTool {
     ) -> Result<ToolResult, ToolError> {
         let pattern = params["pattern"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("Missing 'pattern' argument".into()))?;
+            .ok_or_else(|| ToolError::InvalidArgs("缺少 'pattern' 参数".into()))?;
         let search_path = params["path"].as_str().unwrap_or(".");
         let search_owned = resolve_path(search_path, &self.cwd);
         let abs_search = &search_owned;
@@ -291,7 +291,7 @@ impl AgentTool for GrepTool {
 
         if !abs_search.exists() {
             return Err(ToolError::Failed(format!(
-                "Path not found: {}",
+                "路径不存在：{}",
                 abs_search.display()
             )));
         }
@@ -385,12 +385,12 @@ async fn run_rg_with_ops(
     let exec_output = ops
         .exec(&command, cwd)
         .await
-        .map_err(|e| ToolError::Failed(format!("Failed to run rg: {}", e)))?;
+        .map_err(|e| ToolError::Failed(format!("执行 rg 失败：{}", e)))?;
 
     let exit_code = exec_output.exit_code.unwrap_or(-1);
     if exit_code == 2 {
         return Err(ToolError::Failed(format!(
-            "ripgrep error: {}",
+            "ripgrep 错误：{}",
             exec_output.stderr.trim()
         )));
     }
@@ -431,7 +431,7 @@ async fn run_rg_with_ops(
     }
 
     if results.is_empty() {
-        return Ok("No matches found".to_string());
+        return Ok("没有匹配结果".to_string());
     }
 
     Ok(results.join("\n"))
@@ -475,19 +475,19 @@ async fn run_grep_with_ops(
     let exec_output = ops
         .exec(&command, cwd)
         .await
-        .map_err(|e| ToolError::Failed(format!("Failed to run grep: {}", e)))?;
+        .map_err(|e| ToolError::Failed(format!("执行 grep 失败：{}", e)))?;
 
     let exit_code = exec_output.exit_code.unwrap_or(-1);
     if exit_code == 2 {
         return Err(ToolError::Failed(format!(
-            "grep error: {}",
+            "grep 错误：{}",
             exec_output.stderr.trim()
         )));
     }
 
     let trimmed = exec_output.stdout.trim();
     if trimmed.is_empty() {
-        return Ok("No matches found".to_string());
+        return Ok("没有匹配结果".to_string());
     }
 
     let lines: Vec<&str> = trimmed.lines().collect();
@@ -548,7 +548,7 @@ impl AgentTool for FindTool {
     ) -> Result<ToolResult, ToolError> {
         let pattern = params["pattern"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("Missing 'pattern' argument".into()))?;
+            .ok_or_else(|| ToolError::InvalidArgs("缺少 'pattern' 参数".into()))?;
         let search_path = params["path"].as_str().unwrap_or(".");
         let search_owned = resolve_path(search_path, &self.cwd);
         let abs_search = &search_owned;
@@ -556,7 +556,7 @@ impl AgentTool for FindTool {
 
         if !abs_search.exists() {
             return Err(ToolError::Failed(format!(
-                "Path not found: {}",
+                "路径不存在：{}",
                 abs_search.display()
             )));
         }
@@ -637,12 +637,12 @@ async fn run_fd_with_ops(
     let exec_output = ops
         .exec(&command, cwd)
         .await
-        .map_err(|e| ToolError::Failed(format!("Failed to run fd: {}", e)))?;
+        .map_err(|e| ToolError::Failed(format!("执行 fd 失败：{}", e)))?;
 
     let exit_code = exec_output.exit_code.unwrap_or(-1);
     if exit_code != 0 && exit_code != 1 && exec_output.stdout.trim().is_empty() {
         return Err(ToolError::Failed(format!(
-            "fd error: {}",
+            "fd 错误：{}",
             exec_output.stderr.trim()
         )));
     }
@@ -655,7 +655,7 @@ async fn run_fd_with_ops(
         .collect();
 
     if results.is_empty() {
-        return Ok("No files found matching pattern".to_string());
+        return Ok("没有符合条件的文件".to_string());
     }
 
     let relativized: Vec<String> = results
@@ -701,12 +701,12 @@ async fn run_find_with_ops(
     let exec_output = ops
         .exec(&command, cwd)
         .await
-        .map_err(|e| ToolError::Failed(format!("Failed to run find: {}", e)))?;
+        .map_err(|e| ToolError::Failed(format!("执行 find 失败：{}", e)))?;
 
     let exit_code = exec_output.exit_code.unwrap_or(-1);
     if exit_code != 0 && exit_code != 1 {
         return Err(ToolError::Failed(format!(
-            "find error: {}",
+            "find 错误：{}",
             exec_output.stderr.trim()
         )));
     }
@@ -719,7 +719,7 @@ async fn run_find_with_ops(
         .collect();
 
     if lines.is_empty() {
-        return Ok("No files found matching pattern".to_string());
+        return Ok("没有符合条件的文件".to_string());
     }
 
     let relativized: Vec<String> = lines
@@ -788,13 +788,13 @@ impl AgentTool for LsTool {
 
         if !self.operations.path_exists(&abs_path).unwrap_or(false) {
             return Err(ToolError::Failed(format!(
-                "Path not found: {}",
+                "路径不存在：{}",
                 abs_path.display()
             )));
         }
         if !self.operations.is_dir(&abs_path).unwrap_or(false) {
             return Err(ToolError::Failed(format!(
-                "Not a directory: {}",
+                "不是目录：{}",
                 abs_path.display()
             )));
         }
@@ -821,7 +821,7 @@ impl AgentTool for LsTool {
                     .collect()
             }
             Err(e) => {
-                return Err(ToolError::Failed(format!("Cannot read directory: {}", e)));
+                return Err(ToolError::Failed(format!("无法读取目录：{}", e)));
             }
         };
 
@@ -905,7 +905,7 @@ fn truncate_line(line: &str, max_chars: usize) -> String {
     if line.len() <= max_chars {
         line.to_string()
     } else {
-        format!("{}... [truncated]", &line[..max_chars])
+        format!("{}...[已截断]", &line[..max_chars])
     }
 }
 
@@ -931,7 +931,7 @@ impl ListRenderer {
         Self {
             tool_name: "grep",
             pattern_format: "/{}/ ",
-            no_results_text: "No matches found",
+            no_results_text: "没有匹配结果",
             collapsed_lines: 15,
             show_glob: true,
         }
@@ -941,7 +941,7 @@ impl ListRenderer {
         Self {
             tool_name: "find",
             pattern_format: "{} in ",
-            no_results_text: "No files found matching pattern",
+            no_results_text: "没有符合条件的文件",
             collapsed_lines: 20,
             show_glob: false,
         }

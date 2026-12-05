@@ -377,17 +377,11 @@ fn finish_bash_execution(
     };
 
     let final_output = if cancelled {
-        format_status_output(&result_text, "Command aborted")
+        format_status_output(&result_text, "命令已中止")
     } else if let Some(secs) = timed_out {
-        format_status_output(
-            &result_text,
-            &format!("Command timed out after {} seconds", secs),
-        )
+        format_status_output(&result_text, &format!("命令在 {} 秒后超时", secs))
     } else if exit_code != 0 {
-        format_status_output(
-            &result_text,
-            &format!("Command exited with code {}", exit_code),
-        )
+        format_status_output(&result_text, &format!("命令以退出码 {} 结束", exit_code))
     } else {
         emit_update(ctx, result_text.clone(), details.clone());
         return Ok(into_tool_result(result_text, details));
@@ -610,7 +604,7 @@ impl AgentTool for BashTool {
     ) -> std::result::Result<ToolResult, ToolError> {
         let command = params["command"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("Missing 'command' argument".into()))?;
+            .ok_or_else(|| ToolError::InvalidArgs("缺少 'command' 参数".into()))?;
         let timeout = params["timeout"].as_u64();
         let started_at = Instant::now();
 
@@ -628,7 +622,7 @@ impl AgentTool for BashTool {
         // Check that the working directory exists
         if !self.cwd.exists() {
             return Err(ToolError::Failed(format!(
-                "Working directory does not exist: {}\nCannot execute zsh commands.",
+                "工作目录不存在：{}\n无法执行 zsh 命令。",
                 self.cwd.display()
             )));
         }
@@ -676,7 +670,7 @@ impl AgentTool for BashTool {
 
         let mut child =
             spawn_bash_command(&effective_command, &self.cwd, self.shell_path.as_deref())
-                .map_err(|e| ToolError::Failed(format!("Failed to spawn command: {}", e)))?;
+                .map_err(|e| ToolError::Failed(format!("启动命令失败：{}", e)))?;
 
         let pid = child.id().unwrap_or(0);
 
@@ -687,11 +681,11 @@ impl AgentTool for BashTool {
         let stdout_pipe = child
             .stdout
             .take()
-            .ok_or_else(|| ToolError::Failed("Failed to capture stdout".into()))?;
+            .ok_or_else(|| ToolError::Failed("捕获 stdout 失败".into()))?;
         let stderr_pipe = child
             .stderr
             .take()
-            .ok_or_else(|| ToolError::Failed("Failed to capture stderr".into()))?;
+            .ok_or_else(|| ToolError::Failed("捕获 stderr 失败".into()))?;
 
         use tokio::io::AsyncReadExt;
         let read_task = tokio::spawn(async move {
@@ -999,7 +993,7 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(
-            err.contains("Cancelled") || err.contains("aborted"),
+            err.contains("Cancelled") || err.contains("已中止"),
             "expected cancellation error, got: {}",
             err
         );
@@ -1016,7 +1010,7 @@ mod tests {
             .await;
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("timed out"));
+        assert!(err.contains("超时"));
     }
 
     #[test]
@@ -1070,7 +1064,7 @@ mod tests {
             .await;
         assert!(result.is_err(), "non-zero exit should return error");
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("exited with code 42"), "got: {}", err);
+        assert!(err.contains("退出码 42"), "got: {}", err);
     }
 
     #[tokio::test]
@@ -1085,7 +1079,7 @@ mod tests {
         assert!(result.is_err(), "non-zero exit should return error");
         let err = result.unwrap_err().to_string();
         assert!(err.contains("before"), "got: {}", err);
-        assert!(err.contains("exited with code 1"), "got: {}", err);
+        assert!(err.contains("退出码 1"), "got: {}", err);
     }
 
     #[tokio::test]
@@ -1167,7 +1161,7 @@ mod tests {
             .await;
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("timed out"), "got: {}", err);
+        assert!(err.contains("超时"), "got: {}", err);
     }
 
     #[tokio::test]
@@ -1197,7 +1191,7 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(
-            err.contains("aborted") || err.contains("Cancelled"),
+            err.contains("已中止") || err.contains("Cancelled"),
             "expected cancellation error, got: {}",
             err
         );

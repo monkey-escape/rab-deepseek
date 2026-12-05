@@ -449,7 +449,7 @@ impl AgentTool for ScriptTool {
             result.into_string().map_err(|_| "not a string".into())
         })
         .await
-        .map_err(|e| ToolError::Failed(format!("plugin panicked: {e}")))?
+        .map_err(|e| ToolError::Failed(format!("脚本插件异常退出：{e}")))?
         .map_err(ToolError::Failed)?;
 
         Ok(ToolResult {

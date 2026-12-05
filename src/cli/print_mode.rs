@@ -80,9 +80,7 @@ pub async fn run_print_mode(
                 eprintln!(
                     "{}{}",
                     colored::Colorize::red("✗ "),
-                    colored::Colorize::red(
-                        "Print mode timed out after 120s — the provider may have hung."
-                    )
+                    colored::Colorize::red("print 模式超时（120 秒）——供应商可能已无响应。")
                 );
                 break;
             }
@@ -151,7 +149,7 @@ pub async fn run_print_mode(
                         colored::Colorize::dimmed(truncated.as_str())
                     );
                     if content.len() > 500 {
-                        eprintln!("{}", colored::Colorize::dimmed("... (truncated)"));
+                        eprintln!("{}", colored::Colorize::dimmed("…（已截断）"));
                     }
                 }
             }
@@ -171,7 +169,7 @@ pub async fn run_print_mode(
             yoagent::types::AgentEvent::MessageEnd { message } => {
                 if let Some(err) = crate::agent::types::message_error(message) {
                     let msg = if err.is_empty() {
-                        "Provider error: The agent encountered an issue and stopped."
+                        "供应商错误：助手遇到问题并已停止。"
                     } else {
                         err
                     };
@@ -208,11 +206,11 @@ pub async fn run_print_mode(
 
     // Run auto-compaction if needed
     match agent_session.check_auto_compact().await {
-        Ok(true) => eprintln!("{}", colored::Colorize::dimmed("✓ Compaction completed")),
+        Ok(true) => eprintln!("{}", colored::Colorize::dimmed("✓ 压缩已完成")),
         Ok(false) => {}
         Err(e) => eprintln!(
             "{}",
-            colored::Colorize::yellow(format!("Auto-compaction skipped: {}", e).as_str())
+            colored::Colorize::yellow(format!("自动压缩已跳过：{}", e).as_str())
         ),
     }
 

@@ -24,7 +24,7 @@ pub fn prepare_write_args(mut args: serde_json::Value) -> Result<serde_json::Val
                 _ => unreachable!(),
             });
         } else if val.is_null() {
-            return Err("Missing 'path' argument".to_string());
+            return Err("缺少 'path' 参数".to_string());
         }
     }
 
@@ -296,11 +296,11 @@ impl AgentTool for WriteTool {
     ) -> std::result::Result<ToolResult, ToolError> {
         let path = params["path"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("Missing 'path' argument".into()))?
+            .ok_or_else(|| ToolError::InvalidArgs("缺少 'path' 参数".into()))?
             .to_string();
         let content = params["content"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("Missing 'content' argument".into()))?
+            .ok_or_else(|| ToolError::InvalidArgs("缺少 'content' 参数".into()))?
             .to_string();
 
         if ctx.cancel.is_cancelled() {

@@ -429,7 +429,7 @@ impl McpProxyTool {
         let result = client
             .call_tool(tool_name, args)
             .await
-            .map_err(|e| format!("MCP call failed: {}", e))?;
+            .map_err(|e| format!("MCP 调用失败：{}", e))?;
 
         let is_error = result.is_error;
         let content: Vec<Content> = result
@@ -1035,14 +1035,14 @@ impl AgentTool for McpProxyTool {
                     let server_name = params.get("server").and_then(|v| v.as_str()).unwrap_or("");
                     if server_name.is_empty() {
                         return Err(ToolError::InvalidArgs(
-                            "Missing 'server' argument for auth-start action".into(),
+                            "auth-start 动作缺少 'server' 参数".into(),
                         ));
                     }
                     return Ok(ToolResult {
                         content: vec![Content::Text {
                             text: format!(
-                                "OAuth authentication for \"{}\" is not yet implemented in this version. \
-                                 Please start the server manually and configure authentication.",
+                                "此版本尚未实现针对 \"{}\" 的 OAuth 认证。 \
+                                 请手动启动服务器并配置认证。",
                                 server_name
                             ),
                         }],
@@ -1053,13 +1053,13 @@ impl AgentTool for McpProxyTool {
                     let server_name = params.get("server").and_then(|v| v.as_str()).unwrap_or("");
                     if server_name.is_empty() {
                         return Err(ToolError::InvalidArgs(
-                            "Missing 'server' argument for auth-complete action".into(),
+                            "auth-complete 动作缺少 'server' 参数".into(),
                         ));
                     }
                     return Ok(ToolResult {
                         content: vec![Content::Text {
                             text: format!(
-                                "OAuth completion for \"{}\" is not yet implemented in this version.",
+                                "此版本尚未实现针对 \"{}\" 的 OAuth 完成流程。",
                                 server_name
                             ),
                         }],
@@ -1068,7 +1068,7 @@ impl AgentTool for McpProxyTool {
                 }
                 _ => {
                     return Err(ToolError::InvalidArgs(format!(
-                        "Unknown action '{}'. Supported: ui-messages, auth-start, auth-complete",
+                        "未知动作 '{}'。支持：ui-messages、auth-start、auth-complete",
                         action
                     )));
                 }
@@ -1151,14 +1151,14 @@ impl AgentTool for McpDirectTool {
         // Ensure connected
         if !manager.ensure_connected(&self.server_name).await {
             return Err(ToolError::Failed(format!(
-                "Server '{}' is not available",
+                "服务器 '{}' 不可用",
                 self.server_name
             )));
         }
 
         manager.touch(&self.server_name);
         let client = manager.get_client(&self.server_name).ok_or_else(|| {
-            ToolError::Failed(format!("Server '{}' has no client", self.server_name))
+            ToolError::Failed(format!("服务器 '{}' 没有客户端", self.server_name))
         })?;
 
         drop(manager);
@@ -1167,7 +1167,7 @@ impl AgentTool for McpDirectTool {
         let result = client
             .call_tool(&self.original_name, params)
             .await
-            .map_err(|e| ToolError::Failed(format!("MCP call failed: {}", e)))?;
+            .map_err(|e| ToolError::Failed(format!("MCP 调用失败：{}", e)))?;
 
         if result.is_error {
             let error_text = result

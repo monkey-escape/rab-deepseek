@@ -20,12 +20,12 @@ pub(crate) fn make_commands(
     vec![
         SlashCommand {
             name: "settings".to_string(),
-            description: "Open settings menu".to_string(),
+            description: "打开设置菜单".to_string(),
             handler: Box::new(SettingsCommand),
         },
         SlashCommand {
             name: "model".to_string(),
-            description: "Select model (opens selector UI)".to_string(),
+            description: "选择模型（打开选择器）".to_string(),
             handler: Box::new(ModelCommand {
                 available_models: models.clone(),
                 provider_models: provider_models_snap.clone(),
@@ -33,94 +33,94 @@ pub(crate) fn make_commands(
         },
         SlashCommand {
             name: "scoped-models".to_string(),
-            description: "Enable/disable models for cycling".to_string(),
+            description: "启用/禁用循环切换的模型".to_string(),
             handler: Box::new(ScopedModelsCommand {
                 available_models: models,
             }),
         },
         SlashCommand {
             name: "export".to_string(),
-            description: "Export session (HTML default, or specify path: .html/.jsonl)".to_string(),
+            description: "导出会话（默认 HTML，或指定路径：.html/.jsonl）".to_string(),
             handler: Box::new(ExportCommand),
         },
         SlashCommand {
             name: "import".to_string(),
-            description: "Import and resume a session from a JSONL file".to_string(),
+            description: "从 JSONL 文件导入并恢复会话".to_string(),
             handler: Box::new(ImportCommand),
         },
         SlashCommand {
             name: "copy".to_string(),
-            description: "Copy last agent message to clipboard".to_string(),
+            description: "复制最后一条助手消息到剪贴板".to_string(),
             handler: Box::new(CopyCommand),
         },
         SlashCommand {
             name: "name".to_string(),
-            description: "Set session display name".to_string(),
+            description: "设置会话显示名称".to_string(),
             handler: Box::new(NameCommand),
         },
         SlashCommand {
             name: "session".to_string(),
-            description: "Show session info and stats".to_string(),
+            description: "显示会话信息与统计".to_string(),
             handler: Box::new(SessionInfoCommand),
         },
         SlashCommand {
             name: "cache-stats".to_string(),
-            description: "Show prompt cache hit-rate stats for this session".to_string(),
+            description: "显示本会话的提示缓存命中统计".to_string(),
             handler: Box::new(CacheStatsCommand),
         },
         SlashCommand {
             name: "hotkeys".to_string(),
-            description: "Show all keyboard shortcuts".to_string(),
+            description: "显示所有快捷键".to_string(),
             handler: Box::new(HotkeysCommand),
         },
         SlashCommand {
             name: "fork".to_string(),
-            description: "Create a new fork from a previous user message".to_string(),
+            description: "从某条用户消息创建新 fork".to_string(),
             handler: Box::new(ForkCommand),
         },
         SlashCommand {
             name: "clone".to_string(),
-            description: "Duplicate the current session at the current position".to_string(),
+            description: "复制当前会话到当前位置".to_string(),
             handler: Box::new(CloneCommand),
         },
         SlashCommand {
             name: "tree".to_string(),
-            description: "Navigate session tree (switch branches)".to_string(),
+            description: "浏览会话树（切换分支）".to_string(),
             handler: Box::new(TreeCommand),
         },
         SlashCommand {
             name: "login".to_string(),
-            description: "Configure provider authentication".to_string(),
+            description: "配置供应商认证".to_string(),
             handler: Box::new(LoginCommand),
         },
         SlashCommand {
             name: "logout".to_string(),
-            description: "Remove provider authentication".to_string(),
+            description: "移除供应商认证".to_string(),
             handler: Box::new(LogoutCommand),
         },
         SlashCommand {
             name: "new".to_string(),
-            description: "Start a new session".to_string(),
+            description: "新建会话".to_string(),
             handler: Box::new(NewCommand),
         },
         SlashCommand {
             name: "compact".to_string(),
-            description: "Manually compact the session context".to_string(),
+            description: "手动压缩会话上下文".to_string(),
             handler: Box::new(CompactCommand),
         },
         SlashCommand {
             name: "resume".to_string(),
-            description: "Resume a different session".to_string(),
+            description: "恢复其它会话".to_string(),
             handler: Box::new(ResumeCommand),
         },
         SlashCommand {
             name: "reload".to_string(),
-            description: "Reload keybindings, extensions, skills, prompts, and themes".to_string(),
+            description: "重新加载快捷键、扩展、技能、提示模板与主题".to_string(),
             handler: Box::new(ReloadCommand),
         },
         SlashCommand {
             name: "quit".to_string(),
-            description: "Exit rab".to_string(),
+            description: "退出 rab".to_string(),
             handler: Box::new(QuitCommand),
         },
         SlashCommand {
@@ -132,7 +132,7 @@ pub(crate) fn make_commands(
         },
         SlashCommand {
             name: "extensions".to_string(),
-            description: "Enable/disable extensions".to_string(),
+            description: "启用/禁用扩展".to_string(),
             handler: Box::new(ExtensionsCommand),
         },
         SlashCommand {

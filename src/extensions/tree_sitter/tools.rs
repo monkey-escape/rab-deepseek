@@ -183,7 +183,7 @@ impl AgentTool for FindDefinitionTool {
     ) -> Result<ToolResult, ToolError> {
         let name = params["name"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("Missing 'name'".into()))?;
+            .ok_or_else(|| ToolError::InvalidArgs("缺少 'name' 参数".into()))?;
         let hits = find_symbols_globally(name, &self.manager)
             .await
             .map_err(ToolError::Failed)?;
@@ -248,17 +248,17 @@ impl AgentTool for GetSymbolBodyTool {
     ) -> Result<ToolResult, ToolError> {
         let path_str = params["path"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("Missing 'path'".into()))?;
+            .ok_or_else(|| ToolError::InvalidArgs("缺少 'path' 参数".into()))?;
         let name = params["name"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("Missing 'name'".into()))?;
+            .ok_or_else(|| ToolError::InvalidArgs("缺少 'name' 参数".into()))?;
         let path = Path::new(path_str);
 
         let syms = match extract_file(path, &self.manager).await {
             Ok(Some((_, s))) => s,
             Ok(None) => {
                 return Err(ToolError::Failed(format!(
-                    "Symbol '{name}' not found in {path_str}"
+                    "在 {path_str} 中找不到符号 '{name}'"
                 )));
             }
             Err(e) => return Err(ToolError::Failed(e)),
@@ -266,10 +266,10 @@ impl AgentTool for GetSymbolBodyTool {
         let sym = syms
             .iter()
             .find(|s| s.name == name)
-            .ok_or_else(|| ToolError::Failed(format!("Symbol '{name}' not found in {path_str}")))?;
+            .ok_or_else(|| ToolError::Failed(format!("在 {path_str} 中找不到符号 '{name}'")))?;
 
         let source = read_file_safe(path)
-            .ok_or_else(|| ToolError::Failed(format!("Could not read {path_str}")))?;
+            .ok_or_else(|| ToolError::Failed(format!("无法读取 {path_str}")))?;
         let body = &source[sym.range.start_byte..sym.range.end_byte];
         let line_count = body.lines().count();
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -322,7 +322,7 @@ impl AgentTool for FindCallersTool {
     ) -> Result<ToolResult, ToolError> {
         let name = params["name"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("Missing 'name'".into()))?;
+            .ok_or_else(|| ToolError::InvalidArgs("缺少 'name' 参数".into()))?;
         let cwd = std::env::current_dir().unwrap_or_default();
         let search_dir = params
             .get("path")
@@ -424,17 +424,17 @@ impl AgentTool for FindCalleesTool {
     ) -> Result<ToolResult, ToolError> {
         let path_str = params["path"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("Missing 'path'".into()))?;
+            .ok_or_else(|| ToolError::InvalidArgs("缺少 'path' 参数".into()))?;
         let name = params["name"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("Missing 'name'".into()))?;
+            .ok_or_else(|| ToolError::InvalidArgs("缺少 'name' 参数".into()))?;
         let path = Path::new(path_str);
 
         let syms = match extract_file(path, &self.manager).await {
             Ok(Some((_, s))) => s,
             Ok(None) => {
                 return Err(ToolError::Failed(format!(
-                    "Symbol '{name}' not found in {path_str}"
+                    "在 {path_str} 中找不到符号 '{name}'"
                 )));
             }
             Err(e) => return Err(ToolError::Failed(e)),
@@ -442,7 +442,7 @@ impl AgentTool for FindCalleesTool {
         let sym = syms
             .iter()
             .find(|s| s.name == name)
-            .ok_or_else(|| ToolError::Failed(format!("Symbol '{name}' not found in {path_str}")))?;
+            .ok_or_else(|| ToolError::Failed(format!("在 {path_str} 中找不到符号 '{name}'")))?;
 
         let callees = callees_for_symbol(path, sym, &self.manager)
             .await

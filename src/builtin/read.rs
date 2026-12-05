@@ -343,7 +343,7 @@ impl AgentTool for ReadTool {
     ) -> std::result::Result<ToolResult, ToolError> {
         let path = params["path"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("Missing 'path' argument".into()))?;
+            .ok_or_else(|| ToolError::InvalidArgs("缺少 'path' 参数".into()))?;
         let offset = params["offset"].as_u64().map(|o| o as usize).unwrap_or(0);
         let limit = params["limit"].as_u64().map(|l| l as usize);
 
@@ -362,15 +362,11 @@ impl AgentTool for ReadTool {
                 .to_string();
             let file_len = self.operations.file_size(&abs_path).unwrap_or(0) as usize;
             let binary = self.operations.read_file(&abs_path).map_err(|e| {
-                ToolError::Failed(format!(
-                    "Failed to read image {}: {}",
-                    abs_path.display(),
-                    e
-                ))
+                ToolError::Failed(format!("读取图片 {} 失败：{}", abs_path.display(), e))
             })?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&binary);
             let msg = format!(
-                "Read image file [{}] - {} ({})\n{}:{};base64,{}",
+                "已读取图片文件 [{}] - {} ({})\n{}:{};base64,{}",
                 mime,
                 file_name,
                 crate::builtin::format_size(file_len),
@@ -389,9 +385,10 @@ impl AgentTool for ReadTool {
             });
         }
 
-        let content = self.operations.read_text_file(&abs_path).map_err(|e| {
-            ToolError::Failed(format!("Failed to read {}: {}", abs_path.display(), e))
-        })?;
+        let content = self
+            .operations
+            .read_text_file(&abs_path)
+            .map_err(|e| ToolError::Failed(format!("读取 {} 失败：{}", abs_path.display(), e)))?;
 
         let all_lines: Vec<&str> = content.split('\n').collect();
         let total_file_lines = if content.ends_with('\n') {
@@ -403,7 +400,7 @@ impl AgentTool for ReadTool {
         let start_line = if offset > 0 { offset - 1 } else { 0 };
         if start_line >= total_file_lines {
             return Err(ToolError::Failed(format!(
-                "Offset {} is beyond end of file ({} lines total)",
+                "偏移 {} 超出文件末尾（共 {} 行）",
                 offset, total_file_lines
             )));
         }
@@ -1120,7 +1117,7 @@ mod tests {
             .await;
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
-        assert!(err.contains("beyond end of file"));
+        assert!(err.contains("超出文件末尾"));
     }
 
     #[tokio::test]

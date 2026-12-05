@@ -164,7 +164,7 @@ fn normalize_for_fuzzy_match(text: &str) -> String {
 fn prepare_edit_arguments(args: &serde_json::Value) -> Result<(String, Vec<Edit>), String> {
     let path = args["path"]
         .as_str()
-        .ok_or_else(|| "Missing 'path' argument".to_string())?;
+        .ok_or_else(|| "缺少 'path' 参数".to_string())?;
 
     let edits = if let Some(edits_val) = args.get("edits") {
         if let Some(s) = edits_val.as_str() {
@@ -856,10 +856,10 @@ impl AgentTool for EditTool {
     ) -> std::result::Result<ToolResult, ToolError> {
         let path_str = params["path"]
             .as_str()
-            .ok_or_else(|| ToolError::InvalidArgs("Missing 'path' argument".into()))?
+            .ok_or_else(|| ToolError::InvalidArgs("缺少 'path' 参数".into()))?
             .to_string();
         let edits: Vec<Edit> = serde_json::from_value(params["edits"].clone())
-            .map_err(|e| ToolError::InvalidArgs(format!("Invalid edits: {}", e)))?;
+            .map_err(|e| ToolError::InvalidArgs(format!("无效的 edits：{}", e)))?;
 
         if ctx.cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
