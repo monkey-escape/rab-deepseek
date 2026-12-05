@@ -2,7 +2,7 @@
 //!
 //! Extracted from `mod.rs` to reduce file size.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::builtin::export;
@@ -16,6 +16,93 @@ use super::chat::copy_to_clipboard;
 use super::chat::show_status;
 use crate::tui::components::Text;
 
+/// Maximum images queued for one message.
+const MAX_PENDING_IMAGES: usize = 8;
+
+/// Built-in `/image` command: queue an attachment for the next submission.
+fn handle_image_command(app: &mut App, args: &str) {
+    let args = args.trim();
+
+    if args.is_empty() {
+        if app.pending_images.is_empty() {
+            show_status(app, "用法：/image <path> 或 /image clear".to_string());
+        } else {
+            let list = app
+                .pending_images
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("、");
+            show_status(
+                app,
+                format!(
+                    "待发送图片（{}）：{}。使用 /image clear 清空。",
+                    app.pending_images.len(),
+                    list
+                ),
+            );
+        }
+        return;
+    }
+
+    if args.eq_ignore_ascii_case("clear") {
+        app.pending_images.clear();
+        show_status(app, "已清空待发送图片。".to_string());
+        return;
+    }
+
+    if app.pending_images.len() >= MAX_PENDING_IMAGES {
+        show_status(
+            app,
+            format!("单条消息最多附加 {MAX_PENDING_IMAGES} 张图片。"),
+        );
+        return;
+    }
+
+    if !app.model_supports_images() {
+        show_status(
+            app,
+            format!(
+                "当前模型 {} 不支持图片输入，请先切换到支持图片的模型（如 deepseek-flash）。",
+                app.model
+            ),
+        );
+        return;
+    }
+
+    let raw = args.trim_matches(|c| c == '"' || c == '\'');
+    let path = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        app.cwd.join(raw)
+    };
+
+    if !path.is_file() {
+        show_status(app, format!("图片不存在：{}", path.display()));
+        return;
+    }
+    if crate::util::image::infer_mime_type(&path).is_none() {
+        show_status(
+            app,
+            format!(
+                "不支持的图片格式：{}（仅支持 PNG/JPEG/GIF/WebP）",
+                path.display()
+            ),
+        );
+        return;
+    }
+
+    app.pending_images.push(path.clone());
+    show_status(
+        app,
+        format!(
+            "已附加图片（{}）：{}",
+            app.pending_images.len(),
+            path.display()
+        ),
+    );
+}
+
 /// Handle slash commands by dispatching through extension command handlers.
 /// For commands that need TUI access (overlays), the result is stored in
 /// `pending_command_result` and consumed in the main loop where TUI is available.
@@ -25,6 +112,12 @@ pub fn handle_slash_command(app: &mut App, input: &str) {
         Some((cmd, rest)) => (cmd.trim_start_matches('/'), rest),
         None => (input.trim_start_matches('/'), ""),
     };
+
+    // Built-in attachment command (not owned by an extension).
+    if cmd_name == "image" {
+        handle_image_command(app, args);
+        return;
+    }
 
     // Helper: is the extension that owns this command enabled?
     fn is_ext_enabled(ext: &dyn Extension, settings: &crate::settings::Settings) -> bool {

@@ -114,6 +114,7 @@ pub async fn run_print_mode(
     thinking_level: Option<&str>,
     json_output: bool,
     memory_recall: Option<crate::provider::openai_compat::MemoryRecall>,
+    images: Vec<crate::util::image::ImageAttachment>,
 ) -> anyhow::Result<()> {
     use yoagent::provider::model::ApiProtocol;
 
@@ -150,16 +151,20 @@ pub async fn run_print_mode(
         });
 
     let (yo_tx, mut yo_rx) = tokio::sync::mpsc::unbounded_channel();
-    let msg_for_agent = message.clone();
+    // One user message carrying text and any attached images; the same message
+    // is persisted so later turns and resumed sessions can see the images.
+    let user_message = crate::agent::types::user_message_with_images(&message, &images);
+    let agent_message = AgentMessage::Llm(user_message.clone());
 
     // Spawn agent loop (it blocks until done, sending events to yo_tx).
     let agent_handle = tokio::spawn(async move {
-        agent.prompt_with_sender(msg_for_agent, yo_tx).await;
+        agent
+            .prompt_messages_with_sender(vec![agent_message], yo_tx)
+            .await;
     });
 
     // Persist user prompt via AgentSession
-    let rab_prompt = crate::agent::types::user_message(&message);
-    agent_session.send_user_message_obj(&rab_prompt);
+    agent_session.send_user_message_obj(&AgentMessage::Llm(user_message));
 
     let mut thinking_prefix_printed = false;
     const PRINT_MODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);

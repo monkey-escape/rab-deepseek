@@ -17,8 +17,9 @@ use super::helpers::{expand_skill_command, parse_bang_command};
 pub fn submit_message(app: &mut App, message: String) {
     let trimmed = message.trim().to_string();
 
-    // Don't submit empty messages (pi-style)
-    if trimmed.is_empty() {
+    // Don't submit empty messages (pi-style), unless images are attached:
+    // an image-only turn is valid.
+    if trimmed.is_empty() && app.pending_images.is_empty() {
         return;
     }
 
@@ -37,6 +38,12 @@ pub fn submit_message(app: &mut App, message: String) {
     if expanded != after_skill || after_skill != trimmed {
         // Handle streaming for expanded content (same logic as below)
         if app.is_streaming {
+            // Attachments cannot ride a steer message; defer the whole turn.
+            if !app.pending_images.is_empty() {
+                app.pending_submit = Some(expanded);
+                app.status_text = Some("图片将在当前轮结束后随消息发送".into());
+                return;
+            }
             let steer_msg = super::user_agent_message(&expanded);
             if let Some(ref agent) = app.agent {
                 agent.steer(steer_msg);
@@ -61,6 +68,12 @@ pub fn submit_message(app: &mut App, message: String) {
     }
 
     if app.is_streaming {
+        // Attachments cannot ride a steer message; defer the whole turn.
+        if !app.pending_images.is_empty() {
+            app.pending_submit = Some(trimmed);
+            app.status_text = Some("图片将在当前轮结束后随消息发送".into());
+            return;
+        }
         let steer_msg = super::user_agent_message(&trimmed);
         if let Some(ref agent) = app.agent {
             agent.steer(steer_msg);
@@ -225,6 +238,42 @@ pub async fn start_agent_loop(
         return;
     }
 
+    // 图片附件随本轮发送：先加载并校验能力，失败时不启动本轮。
+    let images = if app.pending_images.is_empty() {
+        Vec::new()
+    } else {
+        if !app.model_supports_images() {
+            show_status(
+                app,
+                format!(
+                    "当前模型 {} 不支持图片输入，请先切换到支持图片的模型（如 deepseek-flash）。",
+                    app.model
+                ),
+            );
+            return;
+        }
+        match app
+            .pending_images
+            .iter()
+            .map(|path| crate::util::image::load_image_attachment(path))
+            .collect::<anyhow::Result<Vec<_>>>()
+        {
+            Ok(loaded) => {
+                app.pending_images.clear();
+                for image in &loaded {
+                    for hint in &image.hints {
+                        show_status(app, format!("{}：{}", image.path.display(), hint));
+                    }
+                }
+                loaded
+            }
+            Err(err) => {
+                show_status(app, format!("图片加载失败：{err}"));
+                return;
+            }
+        }
+    };
+
     // Reset stop flag — new turn starting
     app.stop_requested.store(false, Ordering::Relaxed);
 
@@ -333,15 +382,13 @@ pub async fn start_agent_loop(
     }
 
     // Start the turn.
-    // When preloaded messages are provided, use prompt_messages so they're
-    // all injected in one turn; the main message is appended to the list.
-    let user_msg = super::user_agent_message(&message);
-    let mut rx = if !all_preloaded.is_empty() {
-        all_preloaded.push(user_msg);
-        agent.prompt_messages(all_preloaded).await
-    } else {
-        agent.prompt(message).await
-    };
+    // Always go through prompt_messages so text + image attachments ride the
+    // same user message; the main message is appended to any preloaded ones.
+    let user_msg = yoagent::types::AgentMessage::Llm(
+        crate::agent::types::user_message_with_images(&message, &images),
+    );
+    all_preloaded.push(user_msg);
+    let mut rx = agent.prompt_messages(all_preloaded).await;
 
     // Forward events from the agent's receiver to the UI channel.
     // This runs concurrently while the agent loop processes the turn.

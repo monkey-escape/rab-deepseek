@@ -58,14 +58,22 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
             // steered/follow-up messages queued during streaming.
             if crate::agent::types::message_is_user(&message) {
                 let text = crate::agent::types::message_text(&message);
-                if !text.is_empty() {
+                let images = crate::agent::types::message_image_count(&message);
+                if !text.is_empty() || images > 0 {
+                    let display = if images == 0 {
+                        text
+                    } else if text.is_empty() {
+                        format!("[图片 x {images}]")
+                    } else {
+                        format!("{text}\n[图片 x {images}]")
+                    };
                     // pi: add Spacer(1) before user messages when chat isn't empty
                     let mut chat = app.chat_container.borrow_mut();
                     if !chat.children().is_empty() {
                         chat.add_child(std::boxed::Box::new(Spacer::new(1)));
                     }
                     chat.add_child(std::boxed::Box::new(
-                        crate::agent::ui::components::UserMessageComponent::new(&text),
+                        crate::agent::ui::components::UserMessageComponent::new(&display),
                     ));
                 }
             }

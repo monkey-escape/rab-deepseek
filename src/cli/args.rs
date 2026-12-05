@@ -13,6 +13,8 @@ pub struct CliArgs {
     /// Explicit thinking level from `--thinking` (e.g. "low", "high", "max").
     pub thinking_override: Option<String>,
     pub message_parts: Vec<String>,
+    /// Image files attached to the initial prompt (`-i` / `--image`, repeatable).
+    pub images: Vec<String>,
     pub continue_session: bool,
     pub resume_session: bool,
     pub session_path: Option<String>,
@@ -46,6 +48,19 @@ pub fn parse_args(args: &[String]) -> CliArgs {
                 i += 1;
                 if i < args.len() {
                     result.thinking_override = Some(args[i].clone());
+                }
+            }
+            "-i" | "--image" => {
+                i += 1;
+                if i < args.len() {
+                    // Codex-style: allow comma-separated paths in one flag.
+                    result.images.extend(
+                        args[i]
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    );
                 }
             }
             "--json" => {
@@ -145,6 +160,8 @@ Options:
                                provider-qualified ("deepseek/deepseek-v4-pro")
   --thinking <level>           Thinking effort: max, high, medium, low, or off
                                (validated against the model's supported levels)
+  -i, --image <path>           Attach an image to the prompt (repeatable or
+                               comma-separated; PNG/JPEG/GIF/WebP)
   --json                       Print mode: emit one JSON result object on stdout
                                (text, thinking, usage, tool calls, stop reason)
   -c, --continue               Continue most recent session
@@ -170,6 +187,9 @@ Examples:
   rab --model deepseek-v4-pro "Fix this"  Use a specific model
   rab --thinking low "Fix this" Cheapest DeepSeek effort for quick tasks
   rab --json "Summarize README" Structured result for scripts/CI
+  rab -i screenshot.png "这个报错什么意思？"
+                               Attach an image to a print-mode prompt
+  rab --image a.png,b.png "对比这两张图"
   rab generate-models           Generate model definitions
   rab sync-models --provider deepseek --dry-run  Preview live metadata drift
 "#;
@@ -373,6 +393,25 @@ mod tests {
         // --unknown-flag is consumed but value becomes a message part
         // because parse_args only recognizes known flags
         assert_eq!(args.message_parts, vec!["value", "hello"]);
+    }
+
+    #[test]
+    fn parse_args_image_flags() {
+        let args = parse_args(&[
+            "-i".into(),
+            "shot.png".into(),
+            "--image".into(),
+            "a.png,b.jpg".into(),
+            "描述".into(),
+        ]);
+        assert_eq!(args.images, vec!["shot.png", "a.png", "b.jpg"]);
+        assert_eq!(args.message_parts, vec!["描述"]);
+    }
+
+    #[test]
+    fn parse_args_image_without_value_is_ignored() {
+        let args = parse_args(&["--image".into()]);
+        assert!(args.images.is_empty());
     }
 
     #[test]

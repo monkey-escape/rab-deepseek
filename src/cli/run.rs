@@ -397,6 +397,7 @@ pub async fn run_interactive(
         api_key,
         registry,
         open_session_picker: args.resume_session,
+        initial_images: args.images.iter().map(std::path::PathBuf::from).collect(),
     };
     ui::run(config, session).await
 }
@@ -416,7 +417,15 @@ pub async fn run_print(
     mut agent_session: crate::agent::AgentSession,
     thinking_level: Option<&str>,
     json_output: bool,
+    image_paths: Vec<String>,
 ) -> anyhow::Result<()> {
+    // 图片在启动阶段统一处理；任何一张失败都直接报错，避免发半套附件。
+    let images = crate::util::image::load_image_attachments(&image_paths)?;
+    for image in &images {
+        for hint in &image.hints {
+            eprintln!("note: {}: {}", image.path.display(), hint);
+        }
+    }
     // 每轮尾部召回：存储指向会话 cwd，预算来自 settings。
     let memory_recall = {
         let limit = settings.memory_recall_limit();
@@ -482,6 +491,9 @@ pub async fn run_print(
     } else {
         None
     };
+    if local_command.is_some() && !images.is_empty() {
+        anyhow::bail!("本地命令不接受 --image；请把图片附加给模型消息。");
+    }
     if let Some(output) = local_command {
         if json_output {
             // Keep the `--json` contract: one object in the standard shape.
@@ -539,6 +551,7 @@ pub async fn run_print(
         thinking_level,
         json_output,
         memory_recall,
+        images,
     )
     .await
 }

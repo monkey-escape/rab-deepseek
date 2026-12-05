@@ -82,6 +82,8 @@ pub struct AppConfig {
     pub registry: Arc<ProviderRegistry>,
     /// If true, open the session picker immediately on startup (for --resume CLI).
     pub open_session_picker: bool,
+    /// Images queued from the CLI (`-i/--image`); attached to the first prompt.
+    pub initial_images: Vec<PathBuf>,
 }
 
 /// Main application state.
@@ -130,6 +132,8 @@ pub struct App {
     pub is_streaming: bool,
     /// Pending agent submission (set by sync handle_input, consumed by async main loop).
     pub pending_submit: Option<String>,
+    /// Images attached to the next regular submission (`/image <path>` or CLI).
+    pub pending_images: Vec<PathBuf>,
     /// Pre-loaded messages for the next agent turn (drained from steer/follow-up queues).
     pub pending_preloaded_msgs: Option<Vec<yoagent::types::AgentMessage>>,
     /// Pending manual compaction (carries optional custom instructions).
@@ -351,6 +355,15 @@ impl App {
             })
             .collect();
 
+        // Register the built-in /image command (attachment queue).
+        auto_commands.push(AutoSlashCommand {
+            name: "image".to_string(),
+            description: Some("附加图片到下一轮消息".to_string()),
+            argument_hint: Some("<path>|clear".to_string()),
+            argument_completions: None,
+            get_argument_completions: None,
+        });
+
         // Register /skill:name commands for autocomplete (pi-compatible)
         for skill in &config.skills {
             let cmd_name = format!("skill:{}", skill.name);
@@ -382,6 +395,12 @@ impl App {
             .flat_map(|e| e.commands())
             .map(|c| (c.name, c.description))
             .collect();
+
+        // Built-in /image (not owned by an extension).
+        commands.push((
+            "image".to_string(),
+            "附加图片到下一轮消息：/image <path> | clear".to_string(),
+        ));
 
         // Add skill commands (pi-compatible: /skill:name is an implicit command)
         for skill in &config.skills {
@@ -497,6 +516,7 @@ impl App {
             event_rx: rx,
             is_streaming: false,
             pending_submit: None,
+            pending_images: config.initial_images,
             pending_preloaded_msgs: None,
             pending_compact: None,
             pending_auto_compact: false,
@@ -648,6 +668,19 @@ impl App {
                 self.status_text = Some(format!("刷新模型注册表失败：{}", e));
             }
         }
+    }
+
+    /// Whether the current model accepts image input; unknown models are
+    /// treated as supporting it so a missing catalog entry never blocks work.
+    pub fn model_supports_images(&self) -> bool {
+        self.registry
+            .resolve(&self.model, Some(&self.current_provider))
+            .map(|r| {
+                r.input_modalities
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case("image"))
+            })
+            .unwrap_or(true)
     }
 
     /// Propagate `hide_thinking` to all chat container children and the streaming component.

@@ -139,6 +139,14 @@ async fn main() -> anyhow::Result<()> {
                 .any(|m| m.eq_ignore_ascii_case("image"))
         })
         .unwrap_or(true);
+    // 图片能力必须匹配：text-only 模型直接拒绝，避免把 base64 发给不支持的模型。
+    if !args.images.is_empty() && !supports_images {
+        anyhow::bail!(
+            "模型 '{}' 不支持图片输入（catalog 的 input 模态不含 image）。\
+             请改用支持图片的模型（如 deepseek-flash），或移除 --image。",
+            model
+        );
+    }
     let builtin_ext = run::build_builtin_extension(
         &cwd,
         &available_models,
@@ -280,6 +288,7 @@ async fn main() -> anyhow::Result<()> {
             session,
             thinking_level_str,
             args.json_output,
+            args.images,
         )
         .await
     }

@@ -4,14 +4,90 @@
 //! 输入格式仅接受 PNG / JPEG / GIF / WebP；其他格式不猜测转换。
 
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use base64::Engine as _;
+use yoagent::types::Content;
 
 /// 最长边上限（像素）。
 pub const DEFAULT_MAX_DIMENSION: u32 = 2000;
 /// base64 载荷上限（字节），略低于常见供应商的 5MB 限制。
 pub const DEFAULT_MAX_BASE64_BYTES: usize = 4_718_592; // 4.5 * 1024 * 1024
+/// 读取前的原始文件上限：超过后直接报错，避免无谓的内存峰值。
+pub const DEFAULT_MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 已处理、可直接放入用户消息的图片附件。
+#[derive(Debug, Clone)]
+pub struct ImageAttachment {
+    pub path: PathBuf,
+    pub data_base64: String,
+    pub mime_type: String,
+    /// 缩放/转码提示，由调用方展示给用户（不进入模型消息）。
+    pub hints: Vec<String>,
+}
+
+impl ImageAttachment {
+    /// 构造用户消息中的图片内容块。
+    pub fn content(&self) -> Content {
+        Content::Image {
+            data: self.data_base64.clone(),
+            mime_type: self.mime_type.clone(),
+        }
+    }
+}
+
+/// 按扩展名推断 MIME；不支持的类型返回 None（不做内容猜测）。
+pub fn infer_mime_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// 读取并处理一张图片：校验扩展名、大小，再缩放/重编码到内联限制内。
+pub fn load_image_attachment(path: &Path) -> anyhow::Result<ImageAttachment> {
+    let mime_type = infer_mime_type(path).with_context(|| {
+        format!(
+            "不支持的图片格式：{}（仅支持 PNG/JPEG/GIF/WebP）",
+            path.display()
+        )
+    })?;
+
+    let metadata =
+        std::fs::metadata(path).with_context(|| format!("无法读取图片：{}", path.display()))?;
+    if metadata.len() > DEFAULT_MAX_INPUT_BYTES {
+        anyhow::bail!(
+            "图片过大：{}（{} MB，上限 {} MB）",
+            path.display(),
+            metadata.len() / (1024 * 1024),
+            DEFAULT_MAX_INPUT_BYTES / (1024 * 1024)
+        );
+    }
+
+    let bytes = std::fs::read(path).with_context(|| format!("无法读取图片：{}", path.display()))?;
+    let processed = process_image(&bytes, mime_type)
+        .with_context(|| format!("处理图片失败：{}", path.display()))?;
+
+    Ok(ImageAttachment {
+        path: path.to_path_buf(),
+        data_base64: processed.data_base64,
+        mime_type: processed.mime_type,
+        hints: processed.hints,
+    })
+}
+
+/// 按参数顺序加载全部图片；任一失败即整体失败（fail fast）。
+pub fn load_image_attachments(paths: &[String]) -> anyhow::Result<Vec<ImageAttachment>> {
+    paths
+        .iter()
+        .map(|p| load_image_attachment(Path::new(p)))
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ImageLimits {
@@ -236,5 +312,44 @@ mod tests {
             .unwrap();
         let processed = process_image(&jpeg, "image/jpeg").unwrap();
         assert_eq!(processed.mime_type, "image/jpeg");
+    }
+
+    #[test]
+    fn infer_mime_type_from_extension() {
+        assert_eq!(infer_mime_type(Path::new("shot.PNG")), Some("image/png"));
+        assert_eq!(infer_mime_type(Path::new("shot.jpeg")), Some("image/jpeg"));
+        assert_eq!(infer_mime_type(Path::new("shot.bmp")), None);
+        assert_eq!(infer_mime_type(Path::new("noext")), None);
+    }
+
+    #[test]
+    fn load_image_attachment_processes_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.png");
+        std::fs::write(&path, png_bytes(32, 32)).unwrap();
+
+        let image = load_image_attachment(&path).unwrap();
+        assert_eq!(image.mime_type, "image/png");
+        assert!(image.hints.is_empty());
+        assert_eq!(
+            image.data_base64,
+            base64::engine::general_purpose::STANDARD.encode(png_bytes(32, 32))
+        );
+        assert!(matches!(image.content(), Content::Image { .. }));
+    }
+
+    #[test]
+    fn load_image_attachment_rejects_unsupported_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        let err = load_image_attachment(&path).unwrap_err();
+        assert!(err.to_string().contains("不支持的图片格式"));
+    }
+
+    #[test]
+    fn load_image_attachment_reports_missing_file() {
+        let err = load_image_attachment(Path::new("/nonexistent/shot.png")).unwrap_err();
+        assert!(err.to_string().contains("无法读取图片"));
     }
 }

@@ -44,6 +44,12 @@
 - Recall is injected in `openai_compat` into the last user message of the request body only — never persisted into session history, never the compaction request. Do not move it into the session/prompt layer: that would pollute history and shift the cached prefix.
 - Project memory is meant to be committed with the repo; never store secrets or transient test fixtures there.
 
+## Images and vision
+- `-i/--image <path>` is repeatable and accepts comma-separated paths; without a message it seeds the TUI with attachments for the first prompt. In the TUI use `/image <path>`, `/image` (list) and `/image clear`.
+- All attachments go through `util::image` (PNG/JPEG/GIF/WebP, 2000px longest side, 4.5MB base64, iterative downscale). Do not add format guessing beyond the extension list.
+- Gate on the model's catalog `input` modalities: text-only models must fail fast (CLI) or refuse the attachment (TUI) instead of sending base64 to an unsupported endpoint.
+- Images are `Content::Image` blocks in the user message, text first; the same message is persisted, so `-c` replay and later turns include them. Keep the provider's `image_url` data-URL serialization intact.
+
 ## Print mode contract
 - `--json` emits exactly one JSON object on stdout (text, thinking, usage, tools, stopReason, error); progress and thinking stay on stderr; failures exit non-zero.
 - Local commands (`/cache-stats`, `/session`, `/memory`) do not call the model and follow the same `--json` contract when enabled.

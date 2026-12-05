@@ -6,6 +6,36 @@ pub use yoagent::types::{AgentMessage, Content, Message};
 
 // ── Helper functions for working with yoagent types ─────────────────
 
+/// Construct a user message with optional text and image attachments.
+///
+/// Images follow the text so instructions read first; an image-only message
+/// is valid (used by the TUI when the user sends attachments without text).
+pub fn user_message_with_images(
+    text: &str,
+    images: &[crate::util::image::ImageAttachment],
+) -> Message {
+    let mut content = Vec::with_capacity(images.len() + 1);
+    if !text.is_empty() {
+        content.push(Content::Text {
+            text: text.to_string(),
+        });
+    }
+    content.extend(
+        images
+            .iter()
+            .map(crate::util::image::ImageAttachment::content),
+    );
+    if content.is_empty() {
+        content.push(Content::Text {
+            text: String::new(),
+        });
+    }
+    Message::User {
+        content,
+        timestamp: yoagent::types::now_ms(),
+    }
+}
+
 /// Extract all text content from a `Vec<Content>` as a single string.
 pub(crate) fn content_text(content: &[Content]) -> String {
     content
@@ -19,6 +49,22 @@ pub(crate) fn content_text(content: &[Content]) -> String {
         })
         .collect::<Vec<_>>()
         .join("")
+}
+
+/// Count image blocks in message content.
+pub fn content_image_count(content: &[Content]) -> usize {
+    content
+        .iter()
+        .filter(|c| matches!(c, Content::Image { .. }))
+        .count()
+}
+
+/// Count image blocks in an agent message (0 for extension/non-user messages).
+pub fn message_image_count(message: &AgentMessage) -> usize {
+    match message {
+        AgentMessage::Llm(Message::User { content, .. }) => content_image_count(content),
+        _ => 0,
+    }
 }
 
 /// Extract all tool calls from a `Vec<Content>`.
@@ -429,6 +475,44 @@ mod tests {
         assert_eq!(nearest_supported_level(&supported, "bogus"), Some("off"));
         // Nothing supported -> None.
         assert_eq!(nearest_supported_level(&[], "high"), None);
+    }
+
+    #[test]
+    fn user_message_with_images_orders_text_first() {
+        let image = crate::util::image::ImageAttachment {
+            path: std::path::PathBuf::from("shot.png"),
+            data_base64: "abc".into(),
+            mime_type: "image/png".into(),
+            hints: Vec::new(),
+        };
+        let message = user_message_with_images("看看这个", std::slice::from_ref(&image));
+        let Message::User { content, .. } = &message else {
+            panic!("expected user message");
+        };
+        assert_eq!(content_image_count(content), 1);
+        assert!(matches!(&content[0], Content::Text { text } if text == "看看这个"));
+        assert!(
+            matches!(&content[1], Content::Image { mime_type, .. } if mime_type == "image/png")
+        );
+
+        let agent = AgentMessage::Llm(message);
+        assert_eq!(message_image_count(&agent), 1);
+    }
+
+    #[test]
+    fn user_message_with_images_allows_image_only() {
+        let image = crate::util::image::ImageAttachment {
+            path: std::path::PathBuf::from("shot.jpg"),
+            data_base64: "abc".into(),
+            mime_type: "image/jpeg".into(),
+            hints: Vec::new(),
+        };
+        let message = user_message_with_images("", std::slice::from_ref(&image));
+        let Message::User { content, .. } = &message else {
+            panic!("expected user message");
+        };
+        assert_eq!(content.len(), 1);
+        assert!(matches!(&content[0], Content::Image { .. }));
     }
 
     #[test]
