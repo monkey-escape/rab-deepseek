@@ -59,8 +59,8 @@ impl Extension for TreeSitterExtension {
         vec![
             ToolDefinition {
                 tool: Box::new(tools::ListSymbolsTool::new(manager.clone())),
-                snippet: "List symbols (functions, classes, methods) in a file or project",
-                guidelines: &["Use list_symbols for code structure queries instead of grep."],
+                snippet: "列出文件或项目中的符号（函数、类、方法）",
+                guidelines: &["代码结构查询优先用 list_symbols，不要用 grep。"],
                 prepare_arguments: None,
                 before_tool_call: None,
                 after_tool_call: None,
@@ -70,8 +70,8 @@ impl Extension for TreeSitterExtension {
             },
             ToolDefinition {
                 tool: Box::new(tools::FindDefinitionTool::new(manager.clone())),
-                snippet: "Find where a symbol is defined across the project",
-                guidelines: &["Use find_definition for precise AST-based definition lookup."],
+                snippet: "查找符号在整个项目中的定义位置",
+                guidelines: &["精确定位定义时用 find_definition（基于 AST）。"],
                 prepare_arguments: None,
                 before_tool_call: None,
                 after_tool_call: None,
@@ -81,8 +81,8 @@ impl Extension for TreeSitterExtension {
             },
             ToolDefinition {
                 tool: Box::new(tools::GetSymbolBodyTool::new(manager.clone())),
-                snippet: "Get full source of a named symbol from a file",
-                guidelines: &["Use get_symbol_body to extract by AST byte range."],
+                snippet: "获取文件中指定符号的完整源码",
+                guidelines: &["按 AST 字节范围提取符号源码时用 get_symbol_body。"],
                 prepare_arguments: None,
                 before_tool_call: None,
                 after_tool_call: None,
@@ -92,8 +92,8 @@ impl Extension for TreeSitterExtension {
             },
             ToolDefinition {
                 tool: Box::new(tools::FindCallersTool::new(manager.clone())),
-                snippet: "Find all call sites of a function or method",
-                guidelines: &["Use find_callers for AST-based caller analysis."],
+                snippet: "查找函数或方法的所有调用点",
+                guidelines: &["调用方分析用 find_callers（基于 AST）。"],
                 prepare_arguments: None,
                 before_tool_call: None,
                 after_tool_call: None,
@@ -103,8 +103,8 @@ impl Extension for TreeSitterExtension {
             },
             ToolDefinition {
                 tool: Box::new(tools::FindCalleesTool::new(manager)),
-                snippet: "Find what a function/method calls",
-                guidelines: &["Use find_callees for AST-based callee analysis."],
+                snippet: "查找函数/方法调用了什么",
+                guidelines: &["被调用方分析用 find_callees（基于 AST）。"],
                 prepare_arguments: None,
                 before_tool_call: None,
                 after_tool_call: None,

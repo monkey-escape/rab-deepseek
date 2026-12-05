@@ -187,11 +187,11 @@ impl Extension for McpExtension {
                 manager: self.manager.clone(),
                 tool_cache: self.tool_cache.clone(),
             }),
-            snippet: "MCP gateway - connect to MCP servers and call their tools. Non-MCP Pi tools should be called directly, not through mcp.",
+            snippet: "MCP 网关：连接 MCP 服务器并调用其工具。非 MCP 工具请直接调用，不要经由 mcp。",
             guidelines: &[
-                "Use mcp to connect to external MCP tool servers",
-                "Direct tools for configured servers can be called directly without mcp",
-                "The proxy tool handles connect, list, search, describe, and call operations",
+                "使用 mcp 连接外部 MCP 工具服务器",
+                "已配置直连的服务器工具可直接调用，无需经由 mcp",
+                "代理工具负责 connect、list、search、describe 与 call 操作",
             ],
             prepare_arguments: None,
             before_tool_call: None,
@@ -298,7 +298,7 @@ impl Extension for McpExtension {
                         input_schema,
                         manager: self.manager.clone(),
                     }),
-                    snippet: "MCP direct tool",
+                    snippet: "MCP 直连工具",
                     guidelines: &[],
                     prepare_arguments: None,
                     before_tool_call: None,
@@ -955,20 +955,20 @@ impl AgentTool for McpProxyTool {
     }
 
     fn description(&self) -> &str {
-        "MCP gateway - connect to MCP servers and call their tools. Non-MCP Pi tools should be called directly, not through mcp.\n\n\
-         Direct tools available (call as normal tools): varies by configuration\n\n\
-         Servers: varies by configuration\n\n\
-         Usage:\n\
-           mcp({ })                              → Show server status\n\
-           mcp({ server: \"name\" })               → List tools from server\n\
-           mcp({ search: \"query\" })              → Search MCP tools by name/description\n\
-           mcp({ describe: \"tool_name\" })        → Show tool details and parameters\n\
-           mcp({ connect: \"server-name\" })       → Connect to a server and refresh metadata\n\
-           mcp({ tool: \"name\", args: '{\"key\": \"value\"}' })    → Call a tool (args is JSON string)\n\
-           mcp({ action: \"ui-messages\" })        → Retrieve accumulated messages from completed UI sessions\n\
-           mcp({ action: \"auth-start\", server: \"name\" })      → Start manual OAuth and get a browser URL\n\
-           mcp({ action: \"auth-complete\", server: \"name\", args: '{\"redirectUrl\":\"...\"}' }) → Complete OAuth\n\n\
-         Mode: action > tool (call) > connect > describe > search > server (list) > nothing (status)"
+        "MCP 网关：连接 MCP 服务器并调用其工具。非 MCP 工具请直接调用，不要经由 mcp。\n\n\
+         可用的直连工具（按普通工具调用）：视配置而定\n\n\
+         服务器：视配置而定\n\n\
+         用法：\n\
+           mcp({ })                              → 显示服务器状态\n\
+           mcp({ server: \"name\" })               → 列出服务器的工具\n\
+           mcp({ search: \"query\" })              → 按名称/描述搜索 MCP 工具\n\
+           mcp({ describe: \"tool_name\" })        → 显示工具详情与参数\n\
+           mcp({ connect: \"server-name\" })       → 连接服务器并刷新元数据\n\
+           mcp({ tool: \"name\", args: '{\"key\": \"value\"}' })    → 调用工具（args 为 JSON 字符串）\n\
+           mcp({ action: \"ui-messages\" })        → 取回已完成 UI 会话累积的消息\n\
+           mcp({ action: \"auth-start\", server: \"name\" })      → 发起手动 OAuth 并获取浏览器 URL\n\
+           mcp({ action: \"auth-complete\", server: \"name\", args: '{\"redirectUrl\":\"...\"}' }) → 完成 OAuth\n\n\
+         优先级：action > tool（调用）> connect > describe > search > server（列表）> 空（状态）"
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -977,39 +977,39 @@ impl AgentTool for McpProxyTool {
             "properties": {
                 "server": {
                     "type": "string",
-                    "description": "Server name for listing tools"
+                    "description": "要列出工具的服务器名称"
                 },
                 "tool": {
                     "type": "string",
-                    "description": "Tool name to call"
+                    "description": "要调用的工具名称"
                 },
                 "args": {
                     "type": "string",
-                    "description": "JSON string of arguments for the tool call"
+                    "description": "工具调用参数的 JSON 字符串"
                 },
                 "connect": {
                     "type": "string",
-                    "description": "Server name to connect to"
+                    "description": "要连接的服务器名称"
                 },
                 "describe": {
                     "type": "string",
-                    "description": "Tool name to describe"
+                    "description": "要描述的工具名称"
                 },
                 "search": {
                     "type": "string",
-                    "description": "Search query for finding tools"
+                    "description": "查找工具的搜索词"
                 },
                 "regex": {
                     "type": "boolean",
-                    "description": "Treat search query as regex (default: false)"
+                    "description": "将搜索词视为正则（默认 false）"
                 },
                 "includeSchemas": {
                     "type": "boolean",
-                    "description": "Include parameter schemas in search results (default: true)"
+                    "description": "在搜索结果中包含参数 schema（默认 true）"
                 },
                 "action": {
                     "type": "string",
-                    "description": "Action: 'ui-messages', 'auth-start', or 'auth-complete'"
+                    "description": "动作：'ui-messages'、'auth-start' 或 'auth-complete'"
                 }
             }
         })

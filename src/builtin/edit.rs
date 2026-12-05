@@ -51,12 +51,12 @@ impl EditOperations for DefaultEditOperations {
 pub(crate) fn make_edit_tool(cwd: PathBuf, operations: Arc<dyn EditOperations>) -> ToolDefinition {
     ToolDefinition {
         tool: Box::new(EditTool { cwd, operations }),
-        snippet: "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
+        snippet: "用精确文本替换做精确编辑（一次调用可包含多个不相邻编辑）",
         guidelines: &[
-            "Use edit for precise changes (edits[].oldText must match exactly)",
-            "When changing multiple separate locations in one file, use one edit call with multiple entries in edits[] instead of multiple edit calls",
-            "Each edits[].oldText is matched against the original file, not after earlier edits are applied. Do not emit overlapping or nested edits. Merge nearby changes into one edit.",
-            "Keep edits[].oldText as small as possible while still being unique in the file. Do not pad with large unchanged regions.",
+            "精确修改使用 edit（edits[].oldText 必须完全一致）",
+            "同一文件多处修改时，用一次 edit 调用并在 edits[] 中放多条，不要拆成多次调用",
+            "每条 edits[].oldText 都与文件原内容匹配（不是应用前序编辑后的结果）。不要产生重叠或嵌套的编辑；相邻的修改应合并为一条。",
+            "edits[].oldText 尽可能小，但必须在文件中唯一；不要用大片未变更内容填充。",
         ],
         prepare_arguments: Some(prepare_edit_args),
         before_tool_call: None,
@@ -816,10 +816,7 @@ impl AgentTool for EditTool {
         "edit"
     }
     fn description(&self) -> &str {
-        "Edit a single file using exact text replacement. Every edits[].oldText must match a \
-         unique, non-overlapping region of the original file. If two changes affect the same \
-         block or nearby lines, merge them into one edit instead of emitting overlapping edits. \
-         Do not include large unchanged regions just to connect distant changes."
+        "对单个文件做精确文本替换编辑。每条 edits[].oldText 必须匹配原文件中唯一且互不重叠的区域。若两处修改落在同一代码块或相邻行，应合并为一条，不要产生重叠编辑。不要为了连接相距较远的修改而涵盖大片未变更区域。"
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
@@ -829,7 +826,7 @@ impl AgentTool for EditTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the file to edit"
+                    "description": "要编辑的文件路径"
                 },
                 "edits": {
                     "type": "array",
@@ -840,11 +837,11 @@ impl AgentTool for EditTool {
                         "properties": {
                             "oldText": {
                                 "type": "string",
-                                "description": "Text to search for"
+                                "description": "要查找的原文"
                             },
                             "newText": {
                                 "type": "string",
-                                "description": "Text to replace with"
+                                "description": "要替换成的新文本"
                             }
                         }
                     }

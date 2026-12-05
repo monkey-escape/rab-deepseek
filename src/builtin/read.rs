@@ -53,8 +53,8 @@ pub(crate) fn make_read_tool(
             cwd: cwd.clone(),
             operations,
         }),
-        snippet: "Read file contents",
-        guidelines: &["Use read to examine files instead of cat or sed."],
+        snippet: "读取文件内容",
+        guidelines: &["查看文件内容时使用 read，不要用 cat 或 sed。"],
         prepare_arguments: None,
         before_tool_call: None,
         after_tool_call: None,
@@ -314,10 +314,7 @@ impl AgentTool for ReadTool {
         "read"
     }
     fn description(&self) -> &str {
-        "Read the contents of a file. Supports text files and images (jpg, png, gif, webp). \
-         Images are sent as attachments. For text files, output is truncated to 2000 lines or \
-         50KB (whichever is hit first). Use offset/limit for large files. When you need the \
-         full file, continue with offset until complete."
+        "读取文件内容。支持文本文件与图片（jpg、png、gif、webp），图片将作为附件发送。文本输出截断至 2000 行或 50KB（先到者为准）。大文件请使用 offset/limit；需要完整文件时，继续以 offset 续读直至文件末尾。"
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
@@ -326,15 +323,15 @@ impl AgentTool for ReadTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the file to read (relative or absolute)"
+                    "description": "要读取的文件路径（相对或绝对）"
                 },
                 "offset": {
                     "type": "number",
-                    "description": "Line number to start reading from (1-indexed)"
+                    "description": "起始行号（从 1 开始）"
                 },
                 "limit": {
                     "type": "number",
-                    "description": "Maximum number of lines to read"
+                    "description": "最多读取的行数"
                 }
             }
         })

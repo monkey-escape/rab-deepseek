@@ -90,14 +90,14 @@ impl AgentTool for ListSymbolsTool {
         "List Symbols"
     }
     fn description(&self) -> &str {
-        "List symbols (functions, classes, methods, etc.) in a file or across the project."
+        "列出文件或整个项目中的符号（函数、类、方法等）。"
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "File path. Omit for project-wide." },
-                "kind": { "type": "string", "description": "Filter: function, class, method, interface, type, variable" }
+                "path": { "type": "string", "description": "文件路径；省略则为全项目范围" },
+                "kind": { "type": "string", "description": "过滤类型：function、class、method、interface、type、variable" }
             }
         })
     }
@@ -168,12 +168,12 @@ impl AgentTool for FindDefinitionTool {
         "Find Definition"
     }
     fn description(&self) -> &str {
-        "Find where a symbol (function, class, type, etc.) is defined across the project."
+        "查找符号（函数、类、类型等）在整个项目中的定义位置。"
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object", "required": ["name"],
-            "properties": { "name": { "type": "string", "description": "Name of the symbol to find" } }
+            "properties": { "name": { "type": "string", "description": "要查找的符号名称" } }
         })
     }
     async fn execute(
@@ -230,14 +230,14 @@ impl AgentTool for GetSymbolBodyTool {
         "Get Symbol Body"
     }
     fn description(&self) -> &str {
-        "Get the full source code of a named symbol from a file. Extracts by AST byte range."
+        "获取文件中指定符号的完整源码（按 AST 字节范围提取）。"
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object", "required": ["path", "name"],
             "properties": {
-                "path": { "type": "string", "description": "Path to the file" },
-                "name": { "type": "string", "description": "Name of the symbol" }
+                "path": { "type": "string", "description": "文件路径" },
+                "name": { "type": "string", "description": "符号名称" }
             }
         })
     }
@@ -304,14 +304,14 @@ impl AgentTool for FindCallersTool {
         "Find Callers"
     }
     fn description(&self) -> &str {
-        "Find all call sites of a function or method across the project. Uses AST queries."
+        "查找函数或方法在整个项目中的所有调用点（使用 AST 查询）。"
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object", "required": ["name"],
             "properties": {
-                "name": { "type": "string", "description": "Name of the function/method" },
-                "path": { "type": "string", "description": "Directory to search (defaults to cwd)" }
+                "name": { "type": "string", "description": "函数/方法名称" },
+                "path": { "type": "string", "description": "要搜索的目录（默认当前目录）" }
             }
         })
     }
@@ -406,14 +406,14 @@ impl AgentTool for FindCalleesTool {
         "Find Callees"
     }
     fn description(&self) -> &str {
-        "Find all functions/methods called by a given symbol. Uses AST queries."
+        "查找指定符号调用的所有函数/方法（使用 AST 查询）。"
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object", "required": ["path", "name"],
             "properties": {
-                "path": { "type": "string", "description": "Path to the file" },
-                "name": { "type": "string", "description": "Name of the function/method" }
+                "path": { "type": "string", "description": "文件路径" },
+                "name": { "type": "string", "description": "函数/方法名称" }
             }
         })
     }

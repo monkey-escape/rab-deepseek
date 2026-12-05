@@ -172,8 +172,8 @@ impl Extension for FileSearchExtension {
                     cwd: self.cwd.clone(),
                     operations: self.grep_operations.clone(),
                 }),
-                snippet: "Search file contents for patterns (respects .gitignore)",
-                guidelines: &["Use grep for searching file contents with patterns"],
+                snippet: "按模式搜索文件内容（遵守 .gitignore）",
+                guidelines: &["搜索文件内容时使用 grep"],
                 prepare_arguments: None,
                 before_tool_call: None,
                 after_tool_call: None,
@@ -184,8 +184,8 @@ impl Extension for FileSearchExtension {
                     cwd: self.cwd.clone(),
                     operations: self.find_operations.clone(),
                 }),
-                snippet: "Find files by glob pattern (respects .gitignore)",
-                guidelines: &["Use find for locating files by pattern"],
+                snippet: "按 glob 模式查找文件（遵守 .gitignore）",
+                guidelines: &["按模式定位文件时使用 find"],
                 prepare_arguments: None,
                 before_tool_call: None,
                 after_tool_call: None,
@@ -196,8 +196,8 @@ impl Extension for FileSearchExtension {
                     cwd: self.cwd.clone(),
                     operations: self.ls_operations.clone(),
                 }),
-                snippet: "List directory contents",
-                guidelines: &["Use ls for exploring directory structure"],
+                snippet: "列出目录内容",
+                guidelines: &["浏览目录结构时使用 ls"],
                 prepare_arguments: None,
                 before_tool_call: None,
                 after_tool_call: None,
@@ -232,9 +232,7 @@ impl AgentTool for GrepTool {
         "grep"
     }
     fn description(&self) -> &str {
-        "Search file contents for a pattern. Returns matching lines with file paths and line numbers. \
-         Respects .gitignore. Output is truncated to 100 matches. \
-         Long lines are truncated to 500 chars."
+        "按模式搜索文件内容，返回匹配行及文件路径与行号。遵守 .gitignore。输出截断至 100 条匹配；长行截断至 500 字符。"
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
@@ -243,31 +241,31 @@ impl AgentTool for GrepTool {
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Search pattern (regex or literal string)"
+                    "description": "搜索模式（正则或字面字符串）"
                 },
                 "path": {
                     "type": "string",
-                    "description": "Directory or file to search (default: current directory)"
+                    "description": "要搜索的目录或文件（默认当前目录）"
                 },
                 "glob": {
                     "type": "string",
-                    "description": "Filter files by glob pattern, e.g. '*.rs' or '**/*.spec.rs'"
+                    "description": "用 glob 模式过滤文件，如 '*.rs' 或 '**/*.spec.rs'"
                 },
                 "ignoreCase": {
                     "type": "boolean",
-                    "description": "Case-insensitive search (default: false)"
+                    "description": "不区分大小写搜索（默认 false）"
                 },
                 "literal": {
                     "type": "boolean",
-                    "description": "Treat pattern as literal string instead of regex (default: false)"
+                    "description": "将模式视为字面字符串而非正则（默认 false）"
                 },
                 "context": {
                     "type": "number",
-                    "description": "Number of lines to show before and after each match (default: 0)"
+                    "description": "每处匹配前后显示的行数（默认 0）"
                 },
                 "limit": {
                     "type": "number",
-                    "description": "Maximum number of matches to return (default: 100)"
+                    "description": "最多返回的匹配数（默认 100）"
                 }
             }
         })
@@ -520,8 +518,7 @@ impl AgentTool for FindTool {
         "find"
     }
     fn description(&self) -> &str {
-        "Search for files by glob pattern. Returns matching file paths relative to the search directory. \
-         Respects .gitignore. Output is truncated to 1000 results."
+        "按 glob 模式查找文件，返回相对于搜索目录的文件路径。遵守 .gitignore。输出截断至 1000 条结果。"
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
@@ -530,15 +527,15 @@ impl AgentTool for FindTool {
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Glob pattern to match files, e.g. '*.rs', '**/*.json', or 'src/**/*.spec.rs'"
+                    "description": "要匹配文件的 glob 模式，如 '*.rs'、'**/*.json' 或 'src/**/*.spec.rs'"
                 },
                 "path": {
                     "type": "string",
-                    "description": "Directory to search in (default: current directory)"
+                    "description": "要搜索的目录（默认当前目录）"
                 },
                 "limit": {
                     "type": "number",
-                    "description": "Maximum number of results (default: 1000)"
+                    "description": "最多返回的结果数（默认 1000）"
                 }
             }
         })
@@ -761,8 +758,7 @@ impl AgentTool for LsTool {
         "ls"
     }
     fn description(&self) -> &str {
-        "List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. \
-         Includes dotfiles. Output is truncated to 500 entries."
+        "列出目录内容，条目按字母排序，目录带 '/' 后缀。包含点文件。输出截断至 500 条。"
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
@@ -770,11 +766,11 @@ impl AgentTool for LsTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Directory to list (default: current directory)"
+                    "description": "要列出的目录（默认当前目录）"
                 },
                 "limit": {
                     "type": "number",
-                    "description": "Maximum number of entries to return (default: 500)"
+                    "description": "最多返回的条目数（默认 500）"
                 }
             }
         })

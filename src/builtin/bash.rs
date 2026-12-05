@@ -59,7 +59,7 @@ pub(crate) fn make_bash_tool(
             command_prefix,
             operations,
         }),
-        snippet: "Execute zsh commands (ls, grep, find, etc.)",
+        snippet: "执行 zsh 命令（ls、grep、find 等）",
         guidelines: &[],
         prepare_arguments: None,
         before_tool_call: None,
@@ -585,9 +585,7 @@ impl AgentTool for BashTool {
         "bash"
     }
     fn description(&self) -> &str {
-        "Execute a zsh command in the current working directory. Returns stdout and stderr. \
-         Output is truncated to last 2000 lines or 50KB (whichever is hit first). If \
-         truncated, full output is saved to a temp file. Optionally provide a timeout in seconds."
+        "在当前工作目录执行一条 zsh 命令，返回 stdout 与 stderr。输出截断至最后 2000 行或 50KB（先到者为准）；截断时完整输出会保存到临时文件。可选 timeout（秒）。"
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
@@ -596,11 +594,11 @@ impl AgentTool for BashTool {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "zsh command to execute"
+                    "description": "要执行的 zsh 命令"
                 },
                 "timeout": {
                     "type": "number",
-                    "description": "Timeout in seconds (optional, no default timeout)"
+                    "description": "超时秒数（可选，默认无超时）"
                 }
             }
         })

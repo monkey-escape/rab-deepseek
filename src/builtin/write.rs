@@ -100,8 +100,8 @@ pub(crate) fn make_write_tool(
 ) -> ToolDefinition {
     ToolDefinition {
         tool: Box::new(WriteTool { cwd, operations }),
-        snippet: "Create or overwrite files",
-        guidelines: &["Use write only for new files or complete rewrites."],
+        snippet: "新建或覆盖文件",
+        guidelines: &["write 仅用于新建文件或整文件重写。"],
         prepare_arguments: Some(prepare_write_args),
         before_tool_call: None,
         after_tool_call: None,
@@ -271,8 +271,7 @@ impl AgentTool for WriteTool {
         "write"
     }
     fn description(&self) -> &str {
-        "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. \
-         Automatically creates parent directories."
+        "写入文件内容。不存在时自动创建，存在时覆盖。自动创建父目录。"
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
@@ -281,11 +280,11 @@ impl AgentTool for WriteTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the file to write"
+                    "description": "要写入的文件路径"
                 },
                 "content": {
                     "type": "string",
-                    "description": "Content to write to the file"
+                    "description": "要写入文件的内容"
                 }
             }
         })
