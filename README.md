@@ -19,8 +19,8 @@ command — see [Generating models](#-generating-models) below.
 
 ## Features
 
-- **Multi-provider support** — OpenAI-compatible (OpenCode, DeepSeek, GitHub Copilot, etc.),
-  Anthropic Messages API, Google Generative AI, OpenAI Responses API. Auto-detected from model config.
+- **DeepSeek only** — this fork's built-in catalog contains only the direct
+  `deepseek` provider (`deepseek-flash`, `deepseek-v4-pro`); third-party DeepSeek serving is not supported.
 - **Rich TUI** — crossterm-based terminal UI with markdown rendering, syntax highlighting,
   image display (Kitty protocol), themes, and customizable keybindings.
 - **Interactive & non-interactive modes** — full TUI for chat-style interaction, or pipe-friendly

@@ -12,7 +12,7 @@
 - use latest stable version of all dependencies — check crates.io before adding or bumping
 
 # rab-deepseek specialization (personal fork — specialize deliberately, do not generalize)
-- This is a personal agent: Simplified Chinese for model/user-visible text and summaries, DeepSeek Flash-first provider defaults (direct `deepseek` provider), Linux + zsh only. Do not preserve Windows/macOS or non-DeepSeek fallbacks unless explicitly asked.
+- This is a personal agent: Simplified Chinese for model/user-visible text and summaries, DeepSeek Flash-first provider defaults (direct `deepseek` provider), Linux + zsh only. Do not preserve Windows/macOS or non-DeepSeek fallbacks unless explicitly asked. The built-in model catalog contains only the direct `deepseek` provider; do not re-add other providers or third-party DeepSeek serving.
 - Chinese specialization: translate prompt/summary-visible text only. Never rename or translate existing code identifiers, API paths, JSON/config fields, or database fields.
 - Keep changes minimal and targeted; no unrelated refactors or drive-by reformatting.
 - Authentication is API-key only (`auth.json` `api_key` entries, currently the `deepseek` provider). Do not build, use, or test OAuth/login flows for this fork; leave the dormant OAuth code untouched.
