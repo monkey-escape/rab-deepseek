@@ -430,6 +430,7 @@ pub fn refresh_agent_config(app: &mut App) {
 
     // ── Build system prompt ──────────────────────────────────────
     let new_system_prompt = crate::agent::SystemPromptBuilder::new()
+        .started_at(Some(app.prompt_started_at.clone()))
         .tool_snippets(tool_snippets)
         .guidelines(tool_guidelines)
         .context_files(context_files)

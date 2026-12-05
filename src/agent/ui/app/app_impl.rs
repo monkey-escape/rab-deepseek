@@ -91,6 +91,10 @@ pub struct App {
     pub current_provider: String,
     pub thinking_level: Option<String>,
     pub system_prompt: String,
+    /// Frozen creation timestamp of the active session, embedded in the
+    /// system prompt tail. Refreshed on session switch/new so resumed
+    /// sessions keep a byte-stable prefix.
+    pub prompt_started_at: String,
     pub theme: RabTheme,
 
     /// Slash commands from all extensions.
@@ -247,6 +251,7 @@ pub struct App {
 
 impl App {
     pub fn new(config: AppConfig, session: AgentSession) -> Self {
+        let prompt_started_at = session.session().created_at().to_string();
         let mut agent_session = session;
         let resolved = config
             .registry
@@ -435,6 +440,7 @@ impl App {
             current_provider: config.provider,
             thinking_level: config.thinking_level,
             system_prompt: config.system_prompt,
+            prompt_started_at,
             theme,
             commands,
             available_models: config.available_models,
@@ -622,6 +628,7 @@ impl App {
 
     /// Switch to a different session: open the file, clear state, rebuild chat.
     pub fn switch_to_session(&mut self, new_session: AgentSession) {
+        let started_at = new_session.session().created_at().to_string();
         let ctx = new_session.session().build_context();
         self.clear_session_state();
         rebuild_chat_from_messages(
@@ -641,6 +648,9 @@ impl App {
 
         self.session = Some(new_session);
         self.agent = None;
+        // Refresh the frozen prompt timestamp (and prompt) for this session.
+        self.prompt_started_at = started_at;
+        super::overlays::refresh_agent_config(self);
     }
 }
 

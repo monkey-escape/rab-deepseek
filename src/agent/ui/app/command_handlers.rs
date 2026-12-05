@@ -291,6 +291,12 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                 }
             }
 
+            // Refresh the frozen prompt timestamp for the fresh session.
+            if let Some(ref sess) = app.session {
+                app.prompt_started_at = sess.session().created_at().to_string();
+            }
+            super::overlays::refresh_agent_config(app);
+
             // Clear everything (matching pi's renderCurrentSessionState)
             app.agent = None;
             app.clear_session_state();
