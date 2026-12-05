@@ -13,7 +13,7 @@ use crate::tui::TUI;
 /// and performs post-login completion (model auto-selection, registry refresh).
 pub fn handle_login(app: &mut App, provider: &str, api_key: Option<&str>) {
     let provider = if provider.is_empty() {
-        "opencode-go"
+        "deepseek"
     } else {
         provider
     };

@@ -71,7 +71,7 @@ impl ProviderRegistry {
         Ok(())
     }
 
-    /// Resolve a model ID (e.g. "deepseek-v4-flash") to a `ResolvedModel`.
+    /// Resolve a model ID (e.g. "deepseek-flash") to a `ResolvedModel`.
     ///
     /// Scans all providers for a matching model ID. If `preferred_provider` is
     /// set, that provider is checked first; otherwise returns the first match.

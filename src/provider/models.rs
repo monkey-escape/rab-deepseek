@@ -1,7 +1,7 @@
 //! models.json — parses built-in and user models.json files
 //! and constructs yoagent ModelConfigs with rab compat carried alongside.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::Context;
@@ -13,7 +13,7 @@ use super::compat::RabOpenAiCompat;
 /// Root structure of models.json
 #[derive(Debug, Deserialize)]
 struct ModelsJson {
-    providers: HashMap<String, ProviderDef>,
+    providers: BTreeMap<String, ProviderDef>,
 }
 
 /// A provider definition in models.json
@@ -216,7 +216,7 @@ pub fn load_user(path: &Path) -> anyhow::Result<Vec<ProviderEntry>> {
 /// Merge user providers on top of built-in providers.
 /// User providers with the same `id` replace built-in entries entirely.
 pub fn merge(builtin: Vec<ProviderEntry>, user: Vec<ProviderEntry>) -> Vec<ProviderEntry> {
-    let mut map: HashMap<String, ProviderEntry> = HashMap::new();
+    let mut map: BTreeMap<String, ProviderEntry> = BTreeMap::new();
     for entry in builtin {
         map.insert(entry.id.clone(), entry);
     }

@@ -423,49 +423,19 @@
             "supportsUsageInStreaming": true,
             "thinkingFormat": "deepseek"
           },
-          "contextWindow": 1000000,
+          "contextWindow": 1048576,
           "cost": {
-            "cacheRead": 0.0028,
+            "cacheRead": 0.003,
             "cacheWrite": 0.0,
-            "input": 0.14,
-            "output": 0.28
+            "input": 0.15,
+            "output": 0.6
           },
-          "id": "deepseek-chat",
+          "id": "deepseek-flash",
           "input": [
             "text"
           ],
-          "maxTokens": 384000,
-          "name": "DeepSeek Chat",
-          "reasoning": false
-        },
-        {
-          "api": "openai-completions",
-          "baseUrl": "https://api.deepseek.com/v1",
-          "compat": {
-            "maxTokensField": "max_tokens",
-            "requiresAssistantAfterToolResult": false,
-            "requiresReasoningContentOnAssistantMessages": true,
-            "requiresToolResultName": false,
-            "supportsDeveloperRole": false,
-            "supportsReasoningEffort": true,
-            "supportsStore": false,
-            "supportsThinkingControl": true,
-            "supportsUsageInStreaming": true,
-            "thinkingFormat": "deepseek"
-          },
-          "contextWindow": 1000000,
-          "cost": {
-            "cacheRead": 0.0028,
-            "cacheWrite": 0.0,
-            "input": 0.14,
-            "output": 0.28
-          },
-          "id": "deepseek-reasoner",
-          "input": [
-            "text"
-          ],
-          "maxTokens": 384000,
-          "name": "DeepSeek Reasoner",
+          "maxTokens": 393216,
+          "name": "DeepSeek V4.1 Flash 1017",
           "reasoning": true,
           "thinkingLevelMap": {
             "high": "high",
@@ -490,55 +460,18 @@
             "supportsUsageInStreaming": true,
             "thinkingFormat": "deepseek"
           },
-          "contextWindow": 1000000,
+          "contextWindow": 1048576,
           "cost": {
-            "cacheRead": 0.0028,
+            "cacheRead": 0.022,
             "cacheWrite": 0.0,
-            "input": 0.14,
-            "output": 0.28
-          },
-          "id": "deepseek-v4-flash",
-          "input": [
-            "text"
-          ],
-          "maxTokens": 384000,
-          "name": "DeepSeek V4 Flash",
-          "reasoning": true,
-          "thinkingLevelMap": {
-            "high": "high",
-            "low": null,
-            "max": "max",
-            "medium": null,
-            "minimal": null
-          }
-        },
-        {
-          "api": "openai-completions",
-          "baseUrl": "https://api.deepseek.com/v1",
-          "compat": {
-            "maxTokensField": "max_tokens",
-            "requiresAssistantAfterToolResult": false,
-            "requiresReasoningContentOnAssistantMessages": true,
-            "requiresToolResultName": false,
-            "supportsDeveloperRole": false,
-            "supportsReasoningEffort": true,
-            "supportsStore": false,
-            "supportsThinkingControl": true,
-            "supportsUsageInStreaming": true,
-            "thinkingFormat": "deepseek"
-          },
-          "contextWindow": 1000000,
-          "cost": {
-            "cacheRead": 0.003625,
-            "cacheWrite": 0.0,
-            "input": 0.435,
-            "output": 0.87
+            "input": 0.66,
+            "output": 1.98
           },
           "id": "deepseek-v4-pro",
           "input": [
             "text"
           ],
-          "maxTokens": 384000,
+          "maxTokens": 393216,
           "name": "DeepSeek V4 Pro",
           "reasoning": true,
           "thinkingLevelMap": {

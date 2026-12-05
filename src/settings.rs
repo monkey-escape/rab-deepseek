@@ -594,9 +594,14 @@ impl Settings {
         Ok(())
     }
 
-    /// Resolved model name (defaults to deepseek-v4-flash).
+    /// Resolved model name (defaults to deepseek-flash).
     pub fn model(&self) -> &str {
-        self.default_model.as_deref().unwrap_or("deepseek-v4-flash")
+        self.default_model.as_deref().unwrap_or("deepseek-flash")
+    }
+
+    /// Resolved provider name (defaults to direct DeepSeek).
+    pub fn provider(&self) -> &str {
+        self.default_provider.as_deref().unwrap_or("deepseek")
     }
 }
 
@@ -1450,7 +1455,7 @@ mod tests {
     #[test]
     fn test_default_model_when_not_set() {
         let s = Settings::default();
-        assert_eq!(s.model(), "deepseek-v4-flash");
+        assert_eq!(s.model(), "deepseek-flash");
     }
 
     #[test]

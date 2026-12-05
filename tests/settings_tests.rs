@@ -21,7 +21,7 @@ fn defaults_when_no_config() {
     let tmp = tmp_dir();
     let global = tmp.join("global.json");
     let s = Settings::load_from(global, &tmp).unwrap();
-    assert_eq!(s.model(), "deepseek-v4-flash");
+    assert_eq!(s.model(), "deepseek-flash");
     assert!(s.default_model.is_none());
     assert!(!s.verbose);
 }
@@ -303,11 +303,11 @@ fn model_save_roundtrip() {
 
     let mut s = Settings::default();
     s.mark_modified("defaultModel");
-    s.default_model = Some("deepseek-v4-flash".into());
+    s.default_model = Some("deepseek-flash".into());
     s.save_to(global.clone()).unwrap();
 
     let loaded = Settings::load_from(global, &tmp).unwrap();
-    assert_eq!(loaded.model(), "deepseek-v4-flash");
+    assert_eq!(loaded.model(), "deepseek-flash");
 }
 
 #[test]
@@ -315,7 +315,7 @@ fn model_override_takes_precedence_over_settings() {
     // Simulates main.rs behavior: --model flag > settings.defaultModel
     let tmp = tmp_dir();
     let global = tmp.join("global.json");
-    write_file(&global, r#"{"defaultModel": "deepseek-v4-flash"}"#);
+    write_file(&global, r#"{"defaultModel": "deepseek-flash"}"#);
 
     let settings = Settings::load_from(global.clone(), &tmp).unwrap();
     // Simulate CLI arg: --model=deepseek-v4-pro overrides settings
@@ -324,7 +324,7 @@ fn model_override_takes_precedence_over_settings() {
 
     assert_eq!(model, "deepseek-v4-pro");
     // Settings still has the original value
-    assert_eq!(settings.model(), "deepseek-v4-flash");
+    assert_eq!(settings.model(), "deepseek-flash");
 }
 
 #[test]
@@ -347,5 +347,5 @@ fn model_defaults_when_not_set() {
 
     let settings = Settings::load_from(global, &tmp).unwrap();
     // Uses the hardcoded default in settings.model()
-    assert_eq!(settings.model(), "deepseek-v4-flash");
+    assert_eq!(settings.model(), "deepseek-flash");
 }

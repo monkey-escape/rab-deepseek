@@ -32,14 +32,14 @@ fn test_model_command_no_args_opens_selector() {
 
 #[test]
 fn test_model_command_valid_model() {
-    let ext = test_ext()
-        .with_available_models(vec!["deepseek-v4-flash".into(), "deepseek-v4-pro".into()]);
+    let ext =
+        test_ext().with_available_models(vec!["deepseek-flash".into(), "deepseek-v4-pro".into()]);
     let cmds = ext.commands();
     let model_cmd = cmds.iter().find(|c| c.name == "model").unwrap();
-    let result = model_cmd.handler.execute("deepseek-v4-flash");
+    let result = model_cmd.handler.execute("deepseek-flash");
     assert!(result.is_ok());
     match result.unwrap() {
-        CommandResult::ModelChanged(ref name) => assert_eq!(name, "deepseek-v4-flash"),
+        CommandResult::ModelChanged(ref name) => assert_eq!(name, "deepseek-flash"),
         other => panic!("Expected ModelChanged, got {:?}", other),
     }
 }
@@ -59,15 +59,15 @@ fn test_model_command_unknown_model() {
 
 #[test]
 fn test_model_argument_completions() {
-    let ext = test_ext()
-        .with_available_models(vec!["deepseek-v4-flash".into(), "deepseek-v4-pro".into()]);
+    let ext =
+        test_ext().with_available_models(vec!["deepseek-flash".into(), "deepseek-v4-pro".into()]);
     let cmds = ext.commands();
     let model_cmd = cmds.iter().find(|c| c.name == "model").unwrap();
     let completions = model_cmd.handler.argument_completions("deep");
     assert_eq!(completions.len(), 2);
     let completions = model_cmd.handler.argument_completions("flash");
     assert_eq!(completions.len(), 1);
-    assert_eq!(completions[0].value, "deepseek-v4-flash");
+    assert_eq!(completions[0].value, "deepseek-flash");
     let completions = model_cmd.handler.argument_completions("zzz");
     assert_eq!(completions.len(), 0);
 }

@@ -245,14 +245,14 @@ pub fn extension_message(
     ))
 }
 
-/// Create a base ModelConfig for the opencode-go provider.
+/// Create a base ModelConfig for the direct DeepSeek provider.
 /// Sets the standard context_window (1M) and max_tokens (393216)
 /// for DeepSeek v4 models. Callers override if needed.
 pub fn base_model_config(model: &str) -> yoagent::provider::model::ModelConfig {
     let mut mc = yoagent::provider::model::ModelConfig::openai_compat(
-        "https://opencode.ai/zen/go/v1",
+        "https://api.deepseek.com/v1",
         model,
-        "opencode-go",
+        "deepseek",
         yoagent::provider::model::OpenAiCompat::deepseek(),
     );
     mc.context_window = 1_000_000;

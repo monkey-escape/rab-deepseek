@@ -743,7 +743,9 @@ fn apply_corrections(
     // Auto-detect compat from provider metadata (keep as Value for bracket-mut access)
     let mut compat = detect_openai_compat(info);
 
-    if model_id.contains("deepseek-v4") {
+    // Official DeepSeek ids are now `deepseek-flash` / `deepseek-v4-pro`
+    // (legacy deepseek-chat / deepseek-reasoner / deepseek-v4-flash retired).
+    if model_id == "deepseek-flash" || model_id.contains("deepseek-v4") {
         compat["requiresReasoningContentOnAssistantMessages"] = Value::Bool(true);
         if info.key == "opencode" {
             compat["thinkingFormat"] = Value::String("openai".into());
@@ -773,14 +775,6 @@ fn apply_corrections(
 
     if model_id == "minimax-m2.7" {
         compat["supportsLongCacheRetention"] = Value::Bool(false);
-    }
-
-    if model_id == "deepseek-reasoner" {
-        compat["requiresReasoningContentOnAssistantMessages"] = Value::Bool(true);
-        compat["thinkingFormat"] = Value::String("deepseek".into());
-        entry["thinkingLevelMap"] = serde_json::json!({
-            "minimal": null, "low": null, "medium": null, "high": "high", "max": "max"
-        });
     }
 
     if model_id == "grok-build-0.1" {
@@ -817,8 +811,9 @@ fn apply_corrections(
         compat["supportsDeveloperRole"] = Value::Bool(false);
     }
 
-    // DeepSeek V4 thinkingLevelMap for openai-completions
-    if info.key == "deepseek" && model_id.contains("deepseek-v4") {
+    // DeepSeek thinkingLevelMap for openai-completions
+    if info.key == "deepseek" && (model_id == "deepseek-flash" || model_id.contains("deepseek-v4"))
+    {
         entry["thinkingLevelMap"] = serde_json::json!({
             "minimal": null, "low": null, "medium": null, "high": "high", "max": "max"
         });

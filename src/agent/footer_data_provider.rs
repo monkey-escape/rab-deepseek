@@ -252,8 +252,8 @@ mod tests {
     #[test]
     fn test_set_test_model_id() {
         let mut provider = FooterDataProvider::new(PathBuf::from("/tmp"));
-        provider.set_test_model_id(Some("deepseek-v4-flash"));
-        assert_eq!(provider.get_model_id(), Some("deepseek-v4-flash"));
+        provider.set_test_model_id(Some("deepseek-flash"));
+        assert_eq!(provider.get_model_id(), Some("deepseek-flash"));
         provider.set_test_model_id(None);
         assert!(provider.get_model_id().is_none());
     }
