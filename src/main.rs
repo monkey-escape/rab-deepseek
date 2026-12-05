@@ -51,7 +51,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Load provider registry
     let agent_dir = get_agent_dir();
-    let registry = rab::provider::ProviderRegistry::load(&agent_dir)?;
+    let registry = std::sync::Arc::new(rab::provider::ProviderRegistry::load(&agent_dir)?);
     let resolved = registry.resolve(&model, Some(settings.provider())).ok();
 
     // Available models from registry
@@ -191,6 +191,7 @@ async fn main() -> anyhow::Result<()> {
             agent_tools,
             resolved,
             auth,
+            registry.clone(),
             session,
         )
         .await

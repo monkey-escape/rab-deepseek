@@ -352,7 +352,7 @@ pub async fn run_interactive(
     prompt_template_dirs: Vec<std::path::PathBuf>,
     resolved: Option<crate::provider::ResolvedModel>,
     auth: crate::provider::auth::AuthStorage,
-    registry: crate::provider::ProviderRegistry,
+    registry: Arc<crate::provider::ProviderRegistry>,
     session: crate::agent::AgentSession,
 ) -> anyhow::Result<()> {
     let api_key = resolved
@@ -384,7 +384,7 @@ pub async fn run_interactive(
         prompt_templates,
         prompt_template_dirs,
         api_key,
-        registry: Arc::new(registry),
+        registry,
         open_session_picker: args.resume_session,
     };
     ui::run(config, session).await
@@ -401,6 +401,7 @@ pub async fn run_print(
     agent_tools: Vec<Box<dyn yoagent::types::AgentTool>>,
     resolved: Option<crate::provider::ResolvedModel>,
     auth: crate::provider::auth::AuthStorage,
+    registry: Arc<crate::provider::ProviderRegistry>,
     mut agent_session: crate::agent::AgentSession,
 ) -> anyhow::Result<()> {
     let mut api_key = resolved
@@ -439,6 +440,7 @@ pub async fn run_print(
         enable_telemetry,
     );
 
+    agent_session.set_registry(registry);
     agent_session.set_compaction_config(
         api_key.clone(),
         &model,
