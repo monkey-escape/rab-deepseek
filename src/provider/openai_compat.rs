@@ -12,11 +12,85 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest_eventsource::EventSource;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use yoagent::provider::model::ModelConfig;
 use yoagent::provider::traits::*;
 use yoagent::types::*;
+
+/// Outcome of observing a new canonical request prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixOutcome {
+    /// First request on this provider instance.
+    First,
+    /// Byte-identical resent prefix.
+    Same,
+    /// Previous prefix plus appended messages (cache-friendly).
+    Append,
+    /// Returned to a previously seen prefix (e.g. branch switch back).
+    Return,
+    /// Earlier content changed in place — busts the prefix cache.
+    Rewrite,
+}
+
+/// Tracks request prefixes (`messages` + `tools`) across calls on one
+/// provider instance and classifies each new prefix. Comparison is
+/// structural (whole message values, in order) rather than string-prefix
+/// based: appending a message changes the serialized array's closing
+/// bracket, so a naive `starts_with` on JSON text would misfire on every
+/// tool-loop step. A changed earlier message, changed tools, or a shrunk
+/// never-seen history is a `Rewrite`. Seen-hash set is bounded (cleared
+/// wholesale at 64 entries) to cap memory.
+#[derive(Debug, Default)]
+struct PrefixGuard {
+    last_messages: Option<Vec<serde_json::Value>>,
+    last_tools: Option<String>,
+    seen_hashes: HashSet<[u8; 32]>,
+}
+
+impl PrefixGuard {
+    fn observe(
+        &mut self,
+        messages: &[serde_json::Value],
+        tools: &serde_json::Value,
+    ) -> PrefixOutcome {
+        let tools_canon = serde_json::to_string(tools).unwrap_or_default();
+        let mut hasher = Sha256::new();
+        hasher.update(tools_canon.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(
+            serde_json::to_string(messages)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        let hash: [u8; 32] = hasher.finalize().into();
+
+        let tools_unchanged = self.last_tools.as_deref() == Some(tools_canon.as_str());
+        let outcome = match &self.last_messages {
+            None => PrefixOutcome::First,
+            Some(last) if tools_unchanged && messages == last.as_slice() => PrefixOutcome::Same,
+            Some(last)
+                if tools_unchanged
+                    && messages.len() > last.len()
+                    && messages[..last.len()] == last[..] =>
+            {
+                PrefixOutcome::Append
+            }
+            _ if self.seen_hashes.contains(&hash) => PrefixOutcome::Return,
+            _ => PrefixOutcome::Rewrite,
+        };
+        if self.seen_hashes.len() >= 64 {
+            self.seen_hashes.clear();
+        }
+        self.seen_hashes.insert(hash);
+        self.last_messages = Some(messages.to_vec());
+        self.last_tools = Some(tools_canon);
+        outcome
+    }
+}
 
 /// Our custom OpenAI-compatible streaming provider.
 ///
@@ -25,11 +99,31 @@ use yoagent::types::*;
 /// if absent.
 pub struct RabOpenAiCompatProvider {
     pub compat: RabOpenAiCompat,
+    /// Model `thinkingLevelMap` (level name → effort string, or null when
+    /// unsupported). When present it takes precedence over the built-in
+    /// effort mapping in [`reasoning_effort_for`].
+    pub thinking_map: Option<HashMap<String, serde_json::Value>>,
+    /// Tracks the canonical request prefix across calls on this provider
+    /// instance so non-append rewrites (which bust prefix caches) can be
+    /// diagnosed. See [`PrefixGuard`].
+    prefix_guard: Mutex<PrefixGuard>,
 }
 
 impl RabOpenAiCompatProvider {
     pub fn new(compat: RabOpenAiCompat) -> Self {
-        Self { compat }
+        Self {
+            compat,
+            thinking_map: None,
+            prefix_guard: Mutex::new(PrefixGuard::default()),
+        }
+    }
+
+    pub fn with_thinking_map(
+        mut self,
+        thinking_map: Option<HashMap<String, serde_json::Value>>,
+    ) -> Self {
+        self.thinking_map = thinking_map;
+        self
     }
 }
 
@@ -50,8 +144,33 @@ impl StreamProvider for RabOpenAiCompatProvider {
         let base_url = &model_config.base_url;
         let url = format!("{}/chat/completions", base_url);
 
-        let body = build_request_body(&config, model_config, rab_compat);
+        let body = build_request_body(
+            &config,
+            model_config,
+            rab_compat,
+            self.thinking_map.as_ref(),
+        );
         debug!("OpenAI compat request: model={} url={}", config.model, url);
+
+        // Prefix-cache diagnostics: warn only when an existing prefix is
+        // rewritten in place; normal appends and returns to a previously
+        // seen prefix (branch/compaction rollback) are expected.
+        let messages_arr = body["messages"].as_array().cloned().unwrap_or_default();
+        let tools_val = body
+            .get("tools")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
+        {
+            let mut guard = self.prefix_guard.lock().unwrap_or_else(|e| e.into_inner());
+            let outcome = guard.observe(&messages_arr, &tools_val);
+            debug!("cache prefix: {:?}", outcome);
+            if outcome == PrefixOutcome::Rewrite {
+                warn!(
+                    "cache prefix rewritten in place (system/tools/history changed); \
+                     expect a prefix-cache miss this turn"
+                );
+            }
+        }
 
         let client = tls::reqwest_client();
         let mut request = client
@@ -292,10 +411,63 @@ struct ToolCallBuffer {
     arguments: String,
 }
 
+/// Map a thinking level to a `reasoning_effort` value.
+///
+/// When a model `thinkingLevelMap` is present it wins: the returned value
+/// is the map's string for the requested level, falling back to the next
+/// supported level when the requested one maps to `null` (unsupported).
+/// Without a map, DeepSeek (thinking format `deepseek`, which only accepts
+/// `low`/`high`/`max`) clamps `medium` to `high`; other formats keep the
+/// pi-style mapping.
+fn reasoning_effort_for(
+    level: ThinkingLevel,
+    format: RabThinkingFormat,
+    thinking_map: Option<&HashMap<String, serde_json::Value>>,
+) -> Option<String> {
+    if level == ThinkingLevel::Off {
+        return None;
+    }
+    if let Some(map) = thinking_map {
+        // Preference order per requested level: exact level first, then
+        // progressively stronger/weaker supported neighbours.
+        let keys: &[&str] = match level {
+            ThinkingLevel::Minimal => &["minimal", "low", "medium", "high"],
+            ThinkingLevel::Low => &["low", "medium", "high", "minimal"],
+            ThinkingLevel::Medium => &["medium", "high", "low", "minimal"],
+            ThinkingLevel::High => &["high", "medium", "low", "minimal"],
+            ThinkingLevel::Off => unreachable!(),
+        };
+        for key in keys {
+            if let Some(serde_json::Value::String(s)) = map.get(*key)
+                && !s.is_empty()
+            {
+                return Some(s.clone());
+            }
+        }
+        return None;
+    }
+    Some(
+        match level {
+            ThinkingLevel::Off => unreachable!(),
+            ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => {
+                if format == RabThinkingFormat::DeepSeek {
+                    "high"
+                } else {
+                    "medium"
+                }
+            }
+            ThinkingLevel::High => "high",
+        }
+        .to_string(),
+    )
+}
+
 fn build_request_body(
     config: &StreamConfig,
     model_config: &ModelConfig,
     rab_compat: &RabOpenAiCompat,
+    thinking_map: Option<&HashMap<String, serde_json::Value>>,
 ) -> serde_json::Value {
     let mut messages: Vec<serde_json::Value> = Vec::new();
 
@@ -454,13 +626,13 @@ fn build_request_body(
     }
 
     // reasoning_effort — only if the provider supports it
-    if config.thinking_level != ThinkingLevel::Off && rab_compat.supports_reasoning_effort {
-        let effort = match config.thinking_level {
-            ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
-            ThinkingLevel::Medium => "medium",
-            ThinkingLevel::High => "high",
-            ThinkingLevel::Off => unreachable!(),
-        };
+    if rab_compat.supports_reasoning_effort
+        && let Some(effort) = reasoning_effort_for(
+            config.thinking_level,
+            rab_compat.thinking_format,
+            thinking_map,
+        )
+    {
         body["reasoning_effort"] = serde_json::json!(effort);
     }
 
@@ -579,4 +751,245 @@ struct OpenAiUsage {
 struct PromptTokensDetails {
     #[serde(default)]
     cached_tokens: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deepseek_effort_clamps_medium_to_high() {
+        assert_eq!(
+            reasoning_effort_for(ThinkingLevel::Medium, RabThinkingFormat::DeepSeek, None),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            reasoning_effort_for(ThinkingLevel::Low, RabThinkingFormat::DeepSeek, None),
+            Some("low".to_string())
+        );
+        assert_eq!(
+            reasoning_effort_for(ThinkingLevel::High, RabThinkingFormat::DeepSeek, None),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            reasoning_effort_for(ThinkingLevel::Off, RabThinkingFormat::DeepSeek, None),
+            None
+        );
+    }
+
+    #[test]
+    fn openai_effort_keeps_medium() {
+        assert_eq!(
+            reasoning_effort_for(ThinkingLevel::Medium, RabThinkingFormat::OpenAi, None),
+            Some("medium".to_string())
+        );
+    }
+
+    #[test]
+    fn thinking_map_fallback_skips_null_levels() {
+        // DeepSeek v4 map shape: only high/max are supported.
+        let map: HashMap<String, serde_json::Value> = [
+            ("minimal", serde_json::Value::Null),
+            ("low", serde_json::Value::Null),
+            ("medium", serde_json::Value::Null),
+            ("high", serde_json::json!("high")),
+            ("max", serde_json::json!("max")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        assert_eq!(
+            reasoning_effort_for(
+                ThinkingLevel::Medium,
+                RabThinkingFormat::DeepSeek,
+                Some(&map)
+            ),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            reasoning_effort_for(ThinkingLevel::Low, RabThinkingFormat::DeepSeek, Some(&map)),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            reasoning_effort_for(ThinkingLevel::Off, RabThinkingFormat::DeepSeek, Some(&map)),
+            None
+        );
+    }
+
+    #[test]
+    fn thinking_map_string_value_passes_through() {
+        let map: HashMap<String, serde_json::Value> = [("high", serde_json::json!("max"))]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        assert_eq!(
+            reasoning_effort_for(ThinkingLevel::High, RabThinkingFormat::DeepSeek, Some(&map)),
+            Some("max".to_string())
+        );
+    }
+
+    // ── build_request_body replay / effort behaviour ──────────────
+
+    fn deepseek_compat() -> RabOpenAiCompat {
+        RabOpenAiCompat {
+            supports_developer_role: false,
+            supports_thinking_control: true,
+            supports_reasoning_effort: true,
+            max_tokens_field: RabMaxTokensField::MaxTokens,
+            requires_reasoning_content_on_assistant_messages: true,
+            thinking_format: RabThinkingFormat::DeepSeek,
+            ..Default::default()
+        }
+    }
+
+    fn test_config() -> (StreamConfig, ModelConfig) {
+        let mc = crate::agent::base_model_config("deepseek-flash");
+        let mut config = StreamConfig::new("deepseek-flash", "test-key");
+        config.system_prompt = "sys".into();
+        config.model_config = Some(mc.clone());
+        (config, mc)
+    }
+
+    fn replay_messages() -> Vec<Message> {
+        vec![
+            Message::User {
+                content: vec![Content::Text { text: "hi".into() }],
+                timestamp: 0,
+            },
+            Message::assistant(
+                vec![
+                    Content::thinking("reasoning here"),
+                    Content::Text {
+                        text: "answer".into(),
+                    },
+                    Content::tool_call("call_1", "read", serde_json::json!({"path": "a.rs"})),
+                ],
+                StopReason::ToolUse,
+                "deepseek-flash",
+                "deepseek",
+                Usage::default(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn replay_includes_reasoning_content_and_tool_calls() {
+        let (mut config, mc) = test_config();
+        config.messages = replay_messages();
+        let body = build_request_body(&config, &mc, &deepseek_compat(), None);
+        let assistant = &body["messages"][2];
+        assert_eq!(assistant["role"], "assistant");
+        assert_eq!(assistant["reasoning_content"], "reasoning here");
+        // Thinking must not also appear as a text part.
+        let parts = assistant["content"].as_array().expect("content parts");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["text"], "answer");
+        let tool_calls = assistant["tool_calls"].as_array().expect("tool_calls");
+        assert_eq!(tool_calls[0]["function"]["name"], "read");
+        assert!(
+            tool_calls[0]["function"]["arguments"]
+                .as_str()
+                .expect("arguments string")
+                .contains("a.rs")
+        );
+    }
+
+    #[test]
+    fn replay_without_reasoning_flag_turns_thinking_into_text() {
+        let (mut config, mc) = test_config();
+        config.messages = replay_messages();
+        let mut compat = deepseek_compat();
+        compat.requires_reasoning_content_on_assistant_messages = false;
+        let body = build_request_body(&config, &mc, &compat, None);
+        let assistant = &body["messages"][2];
+        assert!(assistant.get("reasoning_content").is_none());
+        let parts = assistant["content"].as_array().expect("content parts");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["text"], "reasoning here");
+    }
+
+    #[test]
+    fn body_effort_uses_thinking_map_with_null_fallback() {
+        let (mut config, mc) = test_config();
+        config.thinking_level = ThinkingLevel::Medium;
+        let map: HashMap<String, serde_json::Value> = [
+            ("medium", serde_json::Value::Null),
+            ("high", serde_json::json!("high")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let body = build_request_body(&config, &mc, &deepseek_compat(), Some(&map));
+        assert_eq!(body["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn body_off_sends_thinking_disabled_and_no_effort() {
+        let (config, mc) = test_config();
+        let body = build_request_body(&config, &mc, &deepseek_compat(), None);
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn prefix_guard_classifies_append_same_rewrite_return() {
+        let tools = serde_json::json!([]);
+        let msgs = |items: &[&str]| -> Vec<serde_json::Value> {
+            items.iter().map(|s| serde_json::json!({"t": s})).collect()
+        };
+        let mut guard = PrefixGuard::default();
+        assert_eq!(guard.observe(&msgs(&["a"]), &tools), PrefixOutcome::First);
+        assert_eq!(
+            guard.observe(&msgs(&["a", "b"]), &tools),
+            PrefixOutcome::Append
+        );
+        assert_eq!(
+            guard.observe(&msgs(&["a", "b"]), &tools),
+            PrefixOutcome::Same
+        );
+        // In-place change to an earlier message is a rewrite.
+        assert_eq!(
+            guard.observe(&msgs(&["a", "X"]), &tools),
+            PrefixOutcome::Rewrite
+        );
+        // Rolling back to a previously seen prefix is a return, not a rewrite.
+        assert_eq!(
+            guard.observe(&msgs(&["a", "b"]), &tools),
+            PrefixOutcome::Return
+        );
+        // Shrinking to a never-seen prefix is a rewrite.
+        assert_eq!(guard.observe(&msgs(&["z"]), &tools), PrefixOutcome::Rewrite);
+        // A tools change counts as a rewrite even with identical messages.
+        let other_tools = serde_json::json!([{"name": "t2"}]);
+        assert_eq!(
+            guard.observe(&msgs(&["z"]), &other_tools),
+            PrefixOutcome::Rewrite
+        );
+        // After the guard adopts the new tool list, appends classify
+        // normally again.
+        assert_eq!(
+            guard.observe(&msgs(&["z", "b"]), &other_tools),
+            PrefixOutcome::Append
+        );
+    }
+
+    #[test]
+    fn body_preserves_tool_order() {
+        let (mut config, mc) = test_config();
+        config.tools = vec![
+            ToolDefinition {
+                name: "read".into(),
+                description: "read files".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+            ToolDefinition {
+                name: "bash".into(),
+                description: "run shell".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        ];
+        let body = build_request_body(&config, &mc, &deepseek_compat(), None);
+        assert_eq!(body["tools"][0]["function"]["name"], "read");
+        assert_eq!(body["tools"][1]["function"]["name"], "bash");
+    }
 }

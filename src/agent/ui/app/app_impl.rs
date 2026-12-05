@@ -258,12 +258,14 @@ impl App {
             .unwrap_or_else(|| crate::agent::base_model_config(&config.model));
         let context_window = model_config.context_window;
         let rab_compat = resolved.as_ref().map(|r| r.rab_compat.clone());
+        let thinking_map = resolved.as_ref().and_then(|r| r.thinking_map.clone());
         agent_session.set_compaction_config(
             config.api_key.clone(),
             &config.model,
             context_window as u64,
             Some(model_config),
             rab_compat,
+            thinking_map,
         );
         agent_session.set_registry(config.registry.clone());
         agent_session.set_auto_compact(config.settings.get_auto_compact());

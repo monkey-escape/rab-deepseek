@@ -14,20 +14,24 @@ use yoagent::types::AgentTool;
 ///
 /// Dispatches to the appropriate yoagent provider based on the model's
 /// API protocol, streams text to stdout and thinking/progress to stderr.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_print_mode(
     message: String,
     api_key: String,
     mc: yoagent::provider::model::ModelConfig,
     rab_compat: RabOpenAiCompat,
+    thinking_map: Option<std::collections::HashMap<String, serde_json::Value>>,
     system_prompt: String,
     agent_tools: Vec<Box<dyn AgentTool>>,
+    messages: Vec<yoagent::types::AgentMessage>,
     agent_session: &mut crate::agent::AgentSession,
 ) -> anyhow::Result<()> {
     use yoagent::provider::model::ApiProtocol;
 
     let agent = match mc.api {
         ApiProtocol::OpenAiCompletions => yoagent::agent::Agent::from_provider(
-            crate::provider::openai_compat::RabOpenAiCompatProvider::new(rab_compat),
+            crate::provider::openai_compat::RabOpenAiCompatProvider::new(rab_compat)
+                .with_thinking_map(thinking_map),
             mc.clone(),
         ),
         ApiProtocol::OpenAiResponses => yoagent::agent::Agent::from_config(mc.clone()),
@@ -38,6 +42,7 @@ pub async fn run_print_mode(
         .with_api_key(&api_key)
         .with_system_prompt(&system_prompt)
         .with_thinking(yoagent::types::ThinkingLevel::High)
+        .with_messages(messages)
         .with_tools(agent_tools)
         .with_context_config(yoagent::context::ContextConfig::from_context_window(
             mc.context_window,

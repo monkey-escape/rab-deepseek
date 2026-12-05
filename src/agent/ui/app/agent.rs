@@ -119,7 +119,7 @@ pub fn build_fresh_agent(
     let preferred = if !app.current_provider.is_empty() {
         Some(app.current_provider.as_str())
     } else {
-        app.settings.default_provider.as_deref()
+        Some(app.settings.provider())
     };
 
     let resolved = app.registry.resolve(&app.model, preferred).ok();
@@ -146,6 +146,7 @@ pub fn build_fresh_agent(
         .as_ref()
         .map(|r| r.rab_compat.clone())
         .unwrap_or_default();
+    let thinking_map = resolved.as_ref().and_then(|r| r.thinking_map.clone());
 
     let tools: Vec<Box<dyn yoagent::types::AgentTool>> = app
         .extensions
@@ -157,7 +158,8 @@ pub fn build_fresh_agent(
 
     let agent = match mc.api {
         ApiProtocol::OpenAiCompletions => yoagent::agent::Agent::from_provider(
-            crate::provider::openai_compat::RabOpenAiCompatProvider::new(rab_compat),
+            crate::provider::openai_compat::RabOpenAiCompatProvider::new(rab_compat)
+                .with_thinking_map(thinking_map),
             mc.clone(),
         ),
         ApiProtocol::OpenAiResponses => yoagent::agent::Agent::from_config(mc.clone()),
@@ -280,6 +282,9 @@ pub async fn start_agent_loop(
             if let Some(ref key) = fresh_oauth_key {
                 existing.api_key = key.clone();
             }
+            // Thinking level may have changed (cycle/settings) since this
+            // agent was built; the wire level comes from the agent, not app.
+            existing.thinking_level = map_thinking_level(app.thinking_level.as_deref());
             existing
         }
         None => {

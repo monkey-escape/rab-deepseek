@@ -358,7 +358,7 @@ pub async fn run_interactive(
     let api_key = resolved
         .as_ref()
         .map(|r| r.api_key.clone())
-        .or_else(|| auth.api_key("opencode-go"))
+        .or_else(|| auth.api_key("deepseek"))
         .unwrap_or_default();
     let provider = resolved
         .as_ref()
@@ -406,7 +406,7 @@ pub async fn run_print(
     let mut api_key = resolved
         .as_ref()
         .map(|r| r.api_key.clone())
-        .or_else(|| auth.api_key("opencode-go"))
+        .or_else(|| auth.api_key("deepseek"))
         .unwrap_or_default();
 
     // Refresh OAuth token if expired
@@ -428,6 +428,7 @@ pub async fn run_print(
         .as_ref()
         .map(|r| r.rab_compat.clone())
         .unwrap_or_default();
+    let thinking_map = resolved.as_ref().and_then(|r| r.thinking_map.clone());
 
     // Inject provider attribution/session headers
     let session_id = Some(agent_session.session_id());
@@ -444,18 +445,25 @@ pub async fn run_print(
         mc.context_window as u64,
         Some(mc.clone()),
         Some(rab_compat.clone()),
+        thinking_map.clone(),
     );
     if let Some(ref cc) = settings.compaction {
         agent_session.apply_compaction_config(cc);
     }
+
+    // Replay continued-session history (error-filtered, compaction-aware)
+    // so `-c` print runs see prior turns, matching interactive mode.
+    let messages = agent_session.session().build_context().messages;
 
     crate::cli::print_mode::run_print_mode(
         message,
         api_key,
         mc,
         rab_compat,
+        thinking_map,
         system_prompt,
         agent_tools,
+        messages,
         &mut agent_session,
     )
     .await

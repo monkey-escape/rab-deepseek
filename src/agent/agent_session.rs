@@ -74,6 +74,8 @@ pub struct AgentSession {
     model_config: Option<yoagent::provider::model::ModelConfig>,
     /// Rab compat flags for compaction LLM calls.
     rab_compat: Option<crate::provider::compat::RabOpenAiCompat>,
+    /// Model thinkingLevelMap for compaction LLM calls.
+    thinking_map: Option<std::collections::HashMap<String, serde_json::Value>>,
     /// Current thinking level from the session (for compaction summarization).
     thinking_level: yoagent::types::ThinkingLevel,
     /// Lifecycle event listeners.
@@ -113,6 +115,7 @@ impl AgentSession {
             compaction_api_key: None,
             model_config: None,
             rab_compat: None,
+            thinking_map: None,
             thinking_level: yoagent::types::ThinkingLevel::Off,
             event_listeners: Vec::new(),
             overflow_recovery_attempted: false,
@@ -192,6 +195,7 @@ impl AgentSession {
         context_window: u64,
         model_config: Option<yoagent::provider::model::ModelConfig>,
         rab_compat: Option<crate::provider::compat::RabOpenAiCompat>,
+        thinking_map: Option<std::collections::HashMap<String, serde_json::Value>>,
     ) {
         self.compaction_api_key = Some(api_key);
         self.model_name = model_name.to_string();
@@ -201,6 +205,7 @@ impl AgentSession {
             .map_or(context_window, |mc| mc.context_window as u64);
         self.model_config = model_config;
         self.rab_compat = rab_compat;
+        self.thinking_map = thinking_map;
     }
 
     /// Apply compaction settings from the user's settings config.
@@ -519,20 +524,43 @@ impl AgentSession {
         use yoagent::provider::model::ApiProtocol;
         use yoagent::types::*;
 
-        let api_key = self.compaction_api_key.as_ref().ok_or("No API key")?;
+        let mut api_key = self
+            .compaction_api_key
+            .as_ref()
+            .ok_or("No API key")?
+            .clone();
         let model_name = &self.model_name;
 
-        let mc = self.model_config.clone().unwrap_or_else(|| {
+        let mut mc = self.model_config.clone().unwrap_or_else(|| {
             let mut mc = crate::agent::base_model_config(model_name);
             mc.context_window = 200_000;
             mc
         });
 
-        let rab_compat = self.rab_compat.clone().unwrap_or_default();
+        let mut rab_compat = self.rab_compat.clone().unwrap_or_default();
+        let mut thinking_map = self.thinking_map.clone();
+
+        // Summaries don't need the pro tier: when the session model is a
+        // pro model, prefer the flash model of the same provider for
+        // compaction calls (falls back silently to the session model).
+        let model_lower = model_name.to_lowercase();
+        if model_lower.contains("pro")
+            && !model_lower.contains("flash")
+            && let Some(ref registry) = self.registry
+            && let Ok(resolved) = registry.resolve("deepseek-flash", Some(&mc.provider))
+        {
+            if !resolved.api_key.is_empty() {
+                api_key = resolved.api_key;
+            }
+            rab_compat = resolved.rab_compat;
+            thinking_map = resolved.thinking_map;
+            mc = resolved.model_config;
+        }
 
         let agent = match mc.api {
             ApiProtocol::OpenAiCompletions => yoagent::agent::Agent::from_provider(
-                crate::provider::openai_compat::RabOpenAiCompatProvider::new(rab_compat),
+                crate::provider::openai_compat::RabOpenAiCompatProvider::new(rab_compat)
+                    .with_thinking_map(thinking_map),
                 mc.clone(),
             ),
             _ => yoagent::agent::Agent::from_config(mc.clone()),
@@ -649,15 +677,15 @@ impl AgentSession {
             let prefix_prompt = format!(
                 "<conversation>\n{}\n</conversation>\n\n{}",
                 prefix_conversation,
-                "This is the PREFIX of a turn that was too large to keep. The SUFFIX (recent work) is retained.\n\n\
-                 Summarize the prefix to provide context for the retained suffix:\n\n\
-                 ## Original Request\n\
-                 [What did the user ask for in this turn?]\n\n\
-                 ## Early Progress\n\
-                 - [Key decisions and work done in the prefix]\n\n\
-                 ## Context for Suffix\n\
-                 - [Information needed to understand the retained recent work]\n\n\
-                 Be concise. Focus on what's needed to understand the kept suffix."
+                "以下是一个过大而无法完整保留的轮次的 PREFIX（前缀部分）。SUFFIX（最近的工作）会被保留。\n\n\
+                 请摘要该前缀，为保留的后缀部分提供上下文：\n\n\
+                 ## 原始请求\n\
+                 [用户在本轮要求了什么？]\n\n\
+                 ## 早期进展\n\
+                 - [前缀中的关键决策和已完成的工作]\n\n\
+                 ## 后缀所需的上下文\n\
+                 - [理解保留的最近工作所需的信息]\n\n\
+                 保持简洁。聚焦于理解保留的后缀所必需的内容。"
             );
             let (prefix_text, _prefix_usage) = self
                 .call_provider_for_summary(
@@ -667,7 +695,7 @@ impl AgentSession {
                 .await?;
 
             format!(
-                "{}\n\n---\n\n**Turn Context (split turn):**\n\n{}",
+                "{}\n\n---\n\n**轮次上下文（拆分轮次）：**\n\n{}",
                 history_text, prefix_text
             )
         } else {
@@ -769,8 +797,8 @@ impl AgentSession {
             .call_provider_for_summary(compaction_mod::SUMMARIZATION_SYSTEM_PROMPT, &prompt)
             .await?;
 
-        const BRANCH_SUMMARY_PREAMBLE: &str = "The user explored a different conversation branch before returning here.\n\
-             Summary of that exploration:\n\n";
+        const BRANCH_SUMMARY_PREAMBLE: &str = "用户此前探索过另一个对话分支，现已返回当前分支。\n\
+             以下为该分支探索的摘要：\n\n";
 
         let mut full_summary = format!("{}{}", BRANCH_SUMMARY_PREAMBLE, summary_text);
         full_summary += &compaction_mod::format_file_operations(&read_files, &modified_files);

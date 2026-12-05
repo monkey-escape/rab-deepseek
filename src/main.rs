@@ -10,6 +10,22 @@ use rab::tui::keybindings::init_keybindings;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Opt-in logging: set RAB_LOG=debug|info|warn|rab=debug to enable.
+    // Silent by default; diagnostics (e.g. cache-prefix rewrites) go to stderr.
+    if let Ok(filter) = std::env::var("RAB_LOG") {
+        let filter = if filter.is_empty() {
+            "info".to_string()
+        } else {
+            filter
+        };
+        let env_filter = tracing_subscriber::EnvFilter::try_new(filter)
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
+
     let raw_args: Vec<String> = std::env::args().collect();
 
     // Subcommand: rab generate-models
@@ -36,9 +52,7 @@ async fn main() -> anyhow::Result<()> {
     // Load provider registry
     let agent_dir = get_agent_dir();
     let registry = rab::provider::ProviderRegistry::load(&agent_dir)?;
-    let resolved = registry
-        .resolve(&model, settings.default_provider.as_deref())
-        .ok();
+    let resolved = registry.resolve(&model, Some(settings.provider())).ok();
 
     // Available models from registry
     let available_models: Vec<String> = registry.list_models();
@@ -116,9 +130,12 @@ async fn main() -> anyhow::Result<()> {
     // Load prompt templates
     let (prompt_template_dirs, prompt_templates) = run::load_prompt_templates(&agent_dir, &cwd);
 
-    // Build system prompt
+    // Build system prompt. Freeze the session creation timestamp verbatim
+    // so resumed sessions keep a byte-stable prefix.
+    let prompt_started_at = Some(session.session().created_at().to_string());
     let has_read_tool = tool_snippets.iter().any(|t| t.name == "read");
     let system_prompt = rab::agent::SystemPromptBuilder::new()
+        .started_at(prompt_started_at)
         .tool_snippets(tool_snippets)
         .guidelines(tool_guidelines)
         .context_files(context_files)
