@@ -2089,10 +2089,8 @@ mod tests {
             match current_line {
                 Some(text) => {
                     let before = &text[..cursor_col.min(text.len())];
-                    if before.starts_with('/') && !before.contains(' ') {
-                        return false;
-                    }
-                    true
+                    // 以 / 开头且无空格的文本是斜杠命令，不触发文件补全
+                    !(before.starts_with('/') && !before.contains(' '))
                 }
                 None => false,
             }

@@ -3,7 +3,7 @@
 ///
 /// Create via builder methods and apply with `apply()`:
 /// ```
-/// let styled = rab::tui::Style::new().bg("\x1b[48;2;52;53;65m".to_string()).bold().apply("hello");
+/// let styled = rab_tui::Style::new().bg("\x1b[48;2;52;53;65m".to_string()).bold().apply("hello");
 /// assert!(styled.starts_with("\x1b[48"));
 /// assert!(styled.contains("hello"));
 /// ```
