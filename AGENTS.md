@@ -15,5 +15,5 @@
 - This is a personal agent: Simplified Chinese for model/user-visible text and summaries, DeepSeek Flash-first provider defaults (direct `deepseek` provider), Linux + zsh only. Do not preserve Windows/macOS or non-DeepSeek fallbacks unless explicitly asked. The built-in model catalog contains only the direct `deepseek` provider; do not re-add other providers or third-party DeepSeek serving.
 - Chinese specialization: translate prompt/summary-visible text only. Never rename or translate existing code identifiers, API paths, JSON/config fields, or database fields.
 - Keep changes minimal and targeted; no unrelated refactors or drive-by reformatting.
-- Authentication is API-key only (`auth.json` `api_key` entries, currently the `deepseek` provider). Do not build, use, or test OAuth/login flows for this fork; leave the dormant OAuth code untouched.
+- Authentication is API-key only (`auth.json` `api_key` entries, currently the `deepseek` provider). There is no OAuth/login flow in this fork; do not re-add one unless explicitly asked.
 - A non-official endpoint, if ever needed, is a later, config-only change: point `baseUrl` at the same-format OpenAI-compatible endpoint via user `models.json` (same provider id or a new one with `defaultProvider` set). No code change unless explicitly asked.
