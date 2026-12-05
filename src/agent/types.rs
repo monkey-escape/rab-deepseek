@@ -245,6 +245,76 @@ pub fn extension_message(
     ))
 }
 
+// ── Thinking levels ─────────────────────────────────────────────────
+
+/// Thinking level names rab understands, strongest first.
+///
+/// yoagent's `ThinkingLevel` enum only has Off/Minimal/Low/Medium/High; the
+/// stronger DeepSeek `max` effort is carried separately as an explicit
+/// `reasoning_effort` override (see [`effort_override_for`]).
+pub const THINKING_LEVELS: &[&str] = &["max", "high", "medium", "low", "off"];
+
+/// Parse a thinking level name into yoagent's enum.
+///
+/// Unknown names (including DeepSeek `max`) fall back to `High`: thinking is
+/// still enabled and the exact effort arrives via [`effort_override_for`].
+pub fn parse_thinking_level(level: Option<&str>) -> yoagent::types::ThinkingLevel {
+    use yoagent::types::ThinkingLevel;
+    match level {
+        Some("off") => ThinkingLevel::Off,
+        Some("minimal") => ThinkingLevel::Minimal,
+        Some("low") => ThinkingLevel::Low,
+        Some("medium") => ThinkingLevel::Medium,
+        _ => ThinkingLevel::High,
+    }
+}
+
+/// Explicit `reasoning_effort` for levels the yoagent enum cannot express.
+///
+/// Standard levels (`off`/`low`/`medium`/`high`) are already mapped by the
+/// provider through the model's `thinkingLevelMap`; only non-standard names
+/// (currently `max`) need an override. Returns the effort string declared by
+/// the model map, or `None` when the model does not support that level.
+pub fn effort_override_for(
+    level: Option<&str>,
+    thinking_map: Option<&std::collections::HashMap<String, serde_json::Value>>,
+) -> Option<String> {
+    let level = level?;
+    const STANDARD: &[&str] = &["off", "minimal", "low", "medium", "high"];
+    if STANDARD.contains(&level) {
+        return None;
+    }
+    thinking_map?
+        .get(level)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Thinking levels supported by a model, strongest first.
+///
+/// Mirrors pi's `getSupportedThinkingLevels`: a level mapped to `null` is
+/// unsupported, and `max` additionally requires an explicit map entry.
+/// Models without a map advertise every level.
+pub fn supported_thinking_levels(
+    thinking_map: Option<&std::collections::HashMap<String, serde_json::Value>>,
+) -> Vec<&'static str> {
+    let Some(map) = thinking_map else {
+        return THINKING_LEVELS.to_vec();
+    };
+    THINKING_LEVELS
+        .iter()
+        .copied()
+        .filter(|level| {
+            let mapped = map.get(*level);
+            if matches!(mapped, Some(v) if v.is_null()) {
+                return false;
+            }
+            *level != "max" || mapped.is_some()
+        })
+        .collect()
+}
+
 /// Create a base ModelConfig for the direct DeepSeek provider.
 /// Sets the standard context_window (1M) and max_tokens (393216)
 /// for DeepSeek v4 models. Callers override if needed.
@@ -258,4 +328,79 @@ pub fn base_model_config(model: &str) -> yoagent::provider::model::ModelConfig {
     mc.context_window = 1_000_000;
     mc.max_tokens = 393_216;
     mc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// DeepSeek's official level map: low/high/max supported, medium/minimal
+    /// unsupported (null).
+    fn deepseek_map() -> HashMap<String, serde_json::Value> {
+        [
+            ("max", serde_json::json!("max")),
+            ("high", serde_json::json!("high")),
+            ("low", serde_json::json!("low")),
+            ("medium", serde_json::Value::Null),
+            ("minimal", serde_json::Value::Null),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
+    }
+
+    #[test]
+    fn parse_thinking_level_maps_known_names() {
+        use yoagent::types::ThinkingLevel;
+        assert_eq!(parse_thinking_level(Some("off")), ThinkingLevel::Off);
+        assert_eq!(parse_thinking_level(Some("low")), ThinkingLevel::Low);
+        assert_eq!(parse_thinking_level(Some("medium")), ThinkingLevel::Medium);
+        assert_eq!(parse_thinking_level(Some("high")), ThinkingLevel::High);
+        // "max" is not expressible; it runs at High with an effort override.
+        assert_eq!(parse_thinking_level(Some("max")), ThinkingLevel::High);
+        assert_eq!(parse_thinking_level(None), ThinkingLevel::High);
+    }
+
+    #[test]
+    fn effort_override_only_for_non_standard_levels() {
+        let map = deepseek_map();
+        assert_eq!(
+            effort_override_for(Some("max"), Some(&map)),
+            Some("max".to_string())
+        );
+        // Standard levels are already covered by the map-based enum mapping.
+        assert_eq!(effort_override_for(Some("high"), Some(&map)), None);
+        assert_eq!(effort_override_for(Some("low"), Some(&map)), None);
+        assert_eq!(effort_override_for(Some("off"), Some(&map)), None);
+        assert_eq!(effort_override_for(None, Some(&map)), None);
+        // No map entry for the level means the model cannot express it.
+        assert_eq!(effort_override_for(Some("max"), None), None);
+    }
+
+    #[test]
+    fn supported_levels_filter_null_and_require_max_entry() {
+        let map = deepseek_map();
+        assert_eq!(
+            supported_thinking_levels(Some(&map)),
+            vec!["max", "high", "low", "off"]
+        );
+        assert_eq!(supported_thinking_levels(None), THINKING_LEVELS.to_vec());
+    }
+
+    #[test]
+    fn supported_levels_hide_max_without_entry() {
+        let map: HashMap<String, serde_json::Value> = [
+            ("high", serde_json::json!("high")),
+            ("medium", serde_json::json!("medium")),
+            ("low", serde_json::json!("low")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        assert_eq!(
+            supported_thinking_levels(Some(&map)),
+            vec!["high", "medium", "low", "off"]
+        );
+    }
 }

@@ -33,6 +33,33 @@ async fn main() -> anyhow::Result<()> {
         return rab::provider::generate_models::run_generate_models().await;
     }
 
+    // Subcommand: rab sync-models
+    if raw_args.get(1).map(|s| s.as_str()) == Some("sync-models") {
+        let mut opts = rab::provider::sync_models::SyncOptions::default();
+        let mut i = 2;
+        while i < raw_args.len() {
+            match raw_args[i].as_str() {
+                "--provider" => {
+                    i += 1;
+                    if i < raw_args.len() {
+                        opts.provider = Some(raw_args[i].clone());
+                    }
+                }
+                "--path" => {
+                    i += 1;
+                    if i < raw_args.len() {
+                        opts.path = Some(raw_args[i].clone());
+                    }
+                }
+                "--add-new" => opts.add_new = true,
+                "--dry-run" => opts.dry_run = true,
+                other => eprintln!("sync-models: ignoring unknown argument '{other}'"),
+            }
+            i += 1;
+        }
+        return rab::provider::sync_models::run_sync_models(opts).await;
+    }
+
     // Parse CLI arguments
     let args = rab::cli::args::parse_args(&raw_args[1..]);
 
@@ -40,6 +67,10 @@ async fn main() -> anyhow::Result<()> {
 
     // Validate flag conflicts
     run::validate_flag_conflicts(&args);
+
+    if args.json_output && args.message_parts.is_empty() {
+        anyhow::bail!("--json requires a message (it only applies to print mode)");
+    }
 
     // Load settings and auth
     let settings = Settings::load(&cwd)?;
@@ -52,7 +83,18 @@ async fn main() -> anyhow::Result<()> {
     // Load provider registry
     let agent_dir = get_agent_dir();
     let registry = std::sync::Arc::new(rab::provider::ProviderRegistry::load(&agent_dir)?);
-    let resolved = registry.resolve(&model, Some(settings.provider())).ok();
+    // Explicit `--model` values must resolve: fail fast instead of silently
+    // sending an unknown model name to the DeepSeek default endpoint. The
+    // settings default keeps the base_model_config fallback for resilience.
+    let resolved = match registry.resolve(&model, Some(settings.provider())) {
+        Ok(resolved) => Some(resolved),
+        Err(err) if args.model_override.is_some() => return Err(err),
+        Err(err) => {
+            eprintln!("warning: {err}");
+            eprintln!("warning: falling back to the default DeepSeek endpoint.");
+            None
+        }
+    };
 
     // Available models from registry
     let available_models: Vec<String> = registry.list_models();
@@ -146,17 +188,34 @@ async fn main() -> anyhow::Result<()> {
         .cwd(&cwd)
         .build();
 
-    // Determine initial thinking level
+    // Determine initial thinking level. Priority: --thinking > session record
+    // > settings > model default (DeepSeek's official default is "high").
     let has_thinking_entries = !session
         .session()
         .find_entries("thinking_level_change")
         .is_empty();
-    let thinking_level = if has_thinking_entries {
-        Some(context.thinking_level.clone())
-    } else {
-        settings.default_thinking_level.clone()
-    };
-    let thinking_level_str = thinking_level.as_deref().or(Some("max"));
+    let thinking_level = args
+        .thinking_override
+        .clone()
+        .or_else(|| has_thinking_entries.then(|| context.thinking_level.clone()))
+        .or_else(|| settings.default_thinking_level.clone())
+        .unwrap_or_else(|| "high".to_string());
+
+    // Validate an explicit --thinking against the target model's levels.
+    if args.thinking_override.is_some() {
+        let supported = rab::agent::types::supported_thinking_levels(
+            resolved.as_ref().and_then(|r| r.thinking_map.as_ref()),
+        );
+        if !supported.contains(&thinking_level.as_str()) {
+            anyhow::bail!(
+                "Thinking level '{}' is not supported by model '{}'. Supported: {}",
+                thinking_level,
+                model,
+                supported.join(", ")
+            );
+        }
+    }
+    let thinking_level_str = Some(thinking_level.as_str());
 
     // Dispatch to interactive or print mode
     if args.message_parts.is_empty() {
@@ -191,9 +250,10 @@ async fn main() -> anyhow::Result<()> {
             agent_tools,
             resolved,
             auth,
-            thinking_level_str.map(str::to_string),
             registry.clone(),
             session,
+            thinking_level_str,
+            args.json_output,
         )
         .await
     }

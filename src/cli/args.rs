@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Default)]
 pub struct CliArgs {
     pub model_override: Option<String>,
+    /// Explicit thinking level from `--thinking` (e.g. "low", "high", "max").
+    pub thinking_override: Option<String>,
     pub message_parts: Vec<String>,
     pub continue_session: bool,
     pub resume_session: bool,
@@ -23,6 +25,9 @@ pub struct CliArgs {
     pub no_context_files: bool,
     pub system_prompt_override: Option<String>,
     pub append_system_prompt_override: Option<String>,
+    /// Print mode: emit one JSON result object on stdout instead of
+    /// streaming plain text.
+    pub json_output: bool,
 }
 
 /// Parse CLI flags from raw argument strings.
@@ -36,6 +41,15 @@ pub fn parse_args(args: &[String]) -> CliArgs {
                 if i < args.len() {
                     result.model_override = Some(args[i].clone());
                 }
+            }
+            "--thinking" => {
+                i += 1;
+                if i < args.len() {
+                    result.thinking_override = Some(args[i].clone());
+                }
+            }
+            "--json" => {
+                result.json_output = true;
             }
             "--help" | "-h" => {
                 print_help();
@@ -124,9 +138,15 @@ pub fn print_help() {
 Usage:
   rab [options] [<message>...]
   rab generate-models
+  rab sync-models [--provider <id>] [--path <file>] [--add-new] [--dry-run]
 
 Options:
-  --model <model>              Model override (e.g. "anthropic/claude-sonnet-4-20250514")
+  --model <model>              Model override: bare id ("deepseek-v4-pro") or
+                               provider-qualified ("deepseek/deepseek-v4-pro")
+  --thinking <level>           Thinking effort: max, high, medium, low, or off
+                               (validated against the model's supported levels)
+  --json                       Print mode: emit one JSON result object on stdout
+                               (text, thinking, usage, tool calls, stop reason)
   -c, --continue               Continue most recent session
   -r, --resume                 Select a session to resume
   --session <path|id>          Use specific session file or partial UUID
@@ -147,7 +167,11 @@ Examples:
   rab "List all .rs files"      Interactive mode with initial prompt
   rab -c "What did we discuss?" Continue previous session
   rab -n "Refactor" "Fix this"  Named session with messages
+  rab --model deepseek-v4-pro "Fix this"  Use a specific model
+  rab --thinking low "Fix this" Cheapest DeepSeek effort for quick tasks
+  rab --json "Summarize README" Structured result for scripts/CI
   rab generate-models           Generate model definitions
+  rab sync-models --provider deepseek --dry-run  Preview live metadata drift
 "#;
     print!("{help}");
 }
@@ -321,6 +345,26 @@ mod tests {
         ]);
         assert_eq!(args.model_override.unwrap(), "claude-4");
         assert_eq!(args.message_parts, vec!["list", "files"]);
+    }
+
+    #[test]
+    fn parse_args_thinking_flag() {
+        let args = parse_args(&["--thinking".into(), "max".into(), "hi".into()]);
+        assert_eq!(args.thinking_override.as_deref(), Some("max"));
+        assert_eq!(args.message_parts, vec!["hi"]);
+    }
+
+    #[test]
+    fn parse_args_thinking_without_value_is_ignored() {
+        let args = parse_args(&["--thinking".into()]);
+        assert_eq!(args.thinking_override, None);
+    }
+
+    #[test]
+    fn parse_args_json_flag() {
+        let args = parse_args(&["--json".into(), "hi".into()]);
+        assert!(args.json_output);
+        assert_eq!(args.message_parts, vec!["hi"]);
     }
 
     #[test]

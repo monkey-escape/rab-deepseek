@@ -5,15 +5,101 @@
 //!
 //! Matches pi's `packages/coding-agent/src/modes/print-mode.ts`.
 
+use std::collections::HashMap;
 use std::io::Write;
+use std::time::Instant;
 
 use crate::provider::compat::RabOpenAiCompat;
-use yoagent::types::AgentTool;
+use yoagent::types::{AgentMessage, AgentTool, Message, Usage};
+
+/// Collected results for `--json` output.
+///
+/// Text streaming is suppressed on stdout in this mode so the single JSON
+/// object stays parseable; thinking and tool progress still go to stderr.
+#[derive(Default)]
+struct JsonReport {
+    text: String,
+    thinking: String,
+    tools: Vec<ToolRecord>,
+    usage: Usage,
+    model: String,
+    provider: String,
+    stop_reason: Option<serde_json::Value>,
+    error: Option<String>,
+    rejected: Vec<String>,
+}
+
+/// One tool invocation, as reported in the JSON result.
+struct ToolRecord {
+    id: String,
+    name: String,
+    ok: Option<bool>,
+    error: Option<String>,
+    duration_ms: Option<u64>,
+}
+
+impl JsonReport {
+    fn add_usage(&mut self, usage: &Usage) {
+        self.usage.input += usage.input;
+        self.usage.output += usage.output;
+        self.usage.cache_read += usage.cache_read;
+        self.usage.cache_write += usage.cache_write;
+        self.usage.total_tokens += usage.total_tokens;
+    }
+
+    fn to_json(&self, duration_ms: u64) -> serde_json::Value {
+        serde_json::json!({
+            "ok": self.error.is_none(),
+            "model": self.model,
+            "provider": self.provider,
+            "text": self.text,
+            "thinking": self.thinking,
+            "usage": {
+                "input": self.usage.input,
+                "output": self.usage.output,
+                "cacheRead": self.usage.cache_read,
+                "cacheWrite": self.usage.cache_write,
+                "totalTokens": self.usage.total_tokens,
+            },
+            "tools": self
+                .tools
+                .iter()
+                .map(|t| serde_json::json!({
+                    "id": t.id,
+                    "name": t.name,
+                    "ok": t.ok,
+                    "durationMs": t.duration_ms,
+                    "error": t.error,
+                }))
+                .collect::<Vec<_>>(),
+            "stopReason": self.stop_reason,
+            "durationMs": duration_ms,
+            "error": self.error,
+            "rejected": self.rejected,
+        })
+    }
+}
+
+/// Emit a minimal JSON result for local (non-LLM) print commands such as
+/// `/cache-stats` and `/session`, preserving the `--json` stdout contract of
+/// exactly one object in the standard shape.
+pub fn emit_local_json_result(model: &str, provider: &str, text: &str) -> anyhow::Result<()> {
+    let report = JsonReport {
+        text: text.to_string(),
+        model: model.to_string(),
+        provider: provider.to_string(),
+        ..JsonReport::default()
+    };
+    println!("{}", serde_json::to_string(&report.to_json(0))?);
+    Ok(())
+}
 
 /// Run a single-turn agent session in print mode.
 ///
 /// Dispatches to the appropriate yoagent provider based on the model's
 /// API protocol, streams text to stdout and thinking/progress to stderr.
+/// With `json_output`, stdout instead carries one JSON result object at the
+/// end (thinking/tool progress remain on stderr).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_print_mode(
     message: String,
@@ -21,18 +107,25 @@ pub async fn run_print_mode(
     mc: yoagent::provider::model::ModelConfig,
     rab_compat: RabOpenAiCompat,
     thinking_map: Option<std::collections::HashMap<String, serde_json::Value>>,
-    thinking_level: Option<String>,
     system_prompt: String,
     agent_tools: Vec<Box<dyn AgentTool>>,
     messages: Vec<yoagent::types::AgentMessage>,
     agent_session: &mut crate::agent::AgentSession,
+    thinking_level: Option<&str>,
+    json_output: bool,
 ) -> anyhow::Result<()> {
     use yoagent::provider::model::ApiProtocol;
+
+    // Levels yoagent's enum cannot express (DeepSeek "max") travel as an
+    // explicit effort override on the shared cell.
+    let effort_override =
+        crate::agent::types::effort_override_for(thinking_level, thinking_map.as_ref());
 
     let agent = match mc.api {
         ApiProtocol::OpenAiCompletions => yoagent::agent::Agent::from_provider(
             crate::provider::openai_compat::RabOpenAiCompatProvider::new(rab_compat)
-                .with_thinking_map(thinking_map),
+                .with_thinking_map(thinking_map)
+                .with_effort_override(std::sync::Arc::new(std::sync::Mutex::new(effort_override))),
             mc.clone(),
         ),
         ApiProtocol::OpenAiResponses => yoagent::agent::Agent::from_config(mc.clone()),
@@ -42,9 +135,7 @@ pub async fn run_print_mode(
     let mut agent = agent
         .with_api_key(&api_key)
         .with_system_prompt(&system_prompt)
-        .with_thinking(crate::agent::ui::app::agent::map_thinking_level(
-            thinking_level.as_deref(),
-        ))
+        .with_thinking(crate::agent::types::parse_thinking_level(thinking_level))
         .with_messages(messages)
         .with_tools(agent_tools)
         .with_context_config(yoagent::context::ContextConfig::from_context_window(
@@ -71,6 +162,14 @@ pub async fn run_print_mode(
     let mut thinking_prefix_printed = false;
     const PRINT_MODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+    let started = Instant::now();
+    let mut report = JsonReport {
+        model: mc.id.clone(),
+        provider: mc.provider.clone(),
+        ..JsonReport::default()
+    };
+    let mut tool_starts: HashMap<String, Instant> = HashMap::new();
+
     // Process events from yoagent with a timeout.
     loop {
         let event = tokio::time::timeout(PRINT_MODE_TIMEOUT, yo_rx.recv()).await;
@@ -80,11 +179,13 @@ pub async fn run_print_mode(
             Ok(None) => break,
             Err(_) => {
                 agent_handle.abort();
+                let timeout_msg = "print 模式超时（120 秒）——供应商可能已无响应。";
                 eprintln!(
                     "{}{}",
                     colored::Colorize::red("✗ "),
-                    colored::Colorize::red("print 模式超时（120 秒）——供应商可能已无响应。")
+                    colored::Colorize::red(timeout_msg)
                 );
+                report.error = Some(timeout_msg.to_string());
                 break;
             }
         };
@@ -96,8 +197,12 @@ pub async fn run_print_mode(
                 use yoagent::types::StreamDelta;
                 match delta {
                     StreamDelta::Text { delta } => {
-                        print!("{}", delta);
-                        let _ = std::io::stdout().flush();
+                        if json_output {
+                            report.text.push_str(delta);
+                        } else {
+                            print!("{}", delta);
+                            let _ = std::io::stdout().flush();
+                        }
                     }
                     StreamDelta::Thinking { delta } => {
                         if !thinking_prefix_printed {
@@ -106,12 +211,17 @@ pub async fn run_print_mode(
                         }
                         eprint!("{}", colored::Colorize::dimmed(delta.as_str()));
                         let _ = std::io::stderr().flush();
+                        if json_output {
+                            report.thinking.push_str(delta);
+                        }
                     }
                     _ => {}
                 }
             }
             yoagent::types::AgentEvent::ToolExecutionStart {
-                tool_name, args, ..
+                tool_call_id,
+                tool_name,
+                args,
             } => {
                 eprintln!(
                     "\n{} {} {}",
@@ -122,9 +232,22 @@ pub async fn run_print_mode(
                     )
                 );
                 thinking_prefix_printed = false;
+                if json_output {
+                    tool_starts.insert(tool_call_id.clone(), Instant::now());
+                    report.tools.push(ToolRecord {
+                        id: tool_call_id.clone(),
+                        name: tool_name.clone(),
+                        ok: None,
+                        error: None,
+                        duration_ms: None,
+                    });
+                }
             }
             yoagent::types::AgentEvent::ToolExecutionEnd {
-                result, is_error, ..
+                tool_call_id,
+                result,
+                is_error,
+                ..
             } => {
                 let content: String = result
                     .content
@@ -155,16 +278,34 @@ pub async fn run_print_mode(
                         eprintln!("{}", colored::Colorize::dimmed("…（已截断）"));
                     }
                 }
+                if json_output
+                    && let Some(start) = tool_starts.remove(tool_call_id)
+                    && let Some(record) = report
+                        .tools
+                        .iter_mut()
+                        .rev()
+                        .find(|t| t.id == *tool_call_id)
+                {
+                    record.ok = Some(!*is_error);
+                    record.duration_ms = Some(start.elapsed().as_millis() as u64);
+                    if *is_error {
+                        record.error = Some(content.clone());
+                    }
+                }
             }
             yoagent::types::AgentEvent::ProgressMessage {
                 text, tool_name, ..
             } => {
                 if tool_name.is_empty() {
                     eprint!("{}", text);
+                    let _ = std::io::stderr().flush();
+                } else if json_output {
+                    // Keep stdout clean for the JSON result object.
+                    eprintln!("{}", text);
                 } else {
                     print!("{}", text);
+                    let _ = std::io::stdout().flush();
                 }
-                let _ = std::io::stdout().flush();
             }
             yoagent::types::AgentEvent::AgentEnd { .. } => {
                 eprintln!();
@@ -181,6 +322,9 @@ pub async fn run_print_mode(
                         colored::Colorize::red("✗ "),
                         colored::Colorize::red(msg)
                     );
+                    if json_output {
+                        report.error = Some(msg.to_string());
+                    }
                 } else if crate::agent::types::message_is_system_stop(message) {
                     let text = crate::agent::types::message_text(message);
                     eprintln!(
@@ -188,12 +332,30 @@ pub async fn run_print_mode(
                         colored::Colorize::red("✗ "),
                         colored::Colorize::red(text.as_str())
                     );
+                    if json_output {
+                        report.error = Some(text);
+                    }
                 } else if let Some(text) = crate::agent::types::message_extension_text(message) {
                     eprintln!(
                         "{}{}",
                         colored::Colorize::dimmed("· "),
                         colored::Colorize::dimmed(text.as_str())
                     );
+                }
+                // Roll up usage and the final stop reason across turns.
+                if json_output
+                    && let AgentMessage::Llm(Message::Assistant {
+                        usage,
+                        model,
+                        provider,
+                        stop_reason,
+                        ..
+                    }) = message
+                {
+                    report.add_usage(usage);
+                    report.model = model.clone();
+                    report.provider = provider.clone();
+                    report.stop_reason = serde_json::to_value(stop_reason).ok();
                 }
             }
             yoagent::types::AgentEvent::InputRejected { reason } => {
@@ -202,6 +364,9 @@ pub async fn run_print_mode(
                     colored::Colorize::yellow("! "),
                     colored::Colorize::yellow(reason.as_str())
                 );
+                if json_output {
+                    report.rejected.push(reason.clone());
+                }
             }
             _ => {}
         }
@@ -215,6 +380,17 @@ pub async fn run_print_mode(
             "{}",
             colored::Colorize::yellow(format!("自动压缩已跳过：{}", e).as_str())
         ),
+    }
+
+    if json_output {
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let value = report.to_json(duration_ms);
+        println!("{}", serde_json::to_string(&value)?);
+        // Signal failure through the exit code as well; the JSON object above
+        // already carries the same message in `error`.
+        if let Some(err) = report.error {
+            return Err(anyhow::anyhow!(err));
+        }
     }
 
     Ok(())

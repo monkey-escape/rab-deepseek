@@ -5,5 +5,6 @@ pub mod models;
 pub mod oauth;
 pub mod openai_compat;
 pub mod registry;
+pub mod sync_models;
 
 pub use registry::*;

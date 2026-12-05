@@ -90,6 +90,10 @@ pub struct App {
     pub model: String,
     pub current_provider: String,
     pub thinking_level: Option<String>,
+    /// Shared explicit `reasoning_effort` for levels yoagent's enum cannot
+    /// express (e.g. DeepSeek "max"); read by the provider on every request.
+    /// Kept in sync by `start_agent_loop` when the thinking level changes.
+    pub thinking_effort: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pub system_prompt: String,
     /// Frozen creation timestamp of the active session, embedded in the
     /// system prompt tail. Refreshed on session switch/new so resumed
@@ -264,6 +268,15 @@ impl App {
         let context_window = model_config.context_window;
         let rab_compat = resolved.as_ref().map(|r| r.rab_compat.clone());
         let thinking_map = resolved.as_ref().and_then(|r| r.thinking_map.clone());
+        // Shared explicit-effort cell: levels like DeepSeek "max" are not
+        // expressible as a yoagent ThinkingLevel, so the provider reads the
+        // effort from this cell on each request. Refreshed per turn.
+        let thinking_effort = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::agent::types::effort_override_for(
+                config.thinking_level.as_deref(),
+                thinking_map.as_ref(),
+            ),
+        ));
         agent_session.set_compaction_config(
             config.api_key.clone(),
             &config.model,
@@ -463,6 +476,7 @@ impl App {
             model: config.model,
             current_provider: config.provider,
             thinking_level: config.thinking_level,
+            thinking_effort,
             system_prompt: config.system_prompt,
             prompt_started_at,
             theme,

@@ -159,7 +159,8 @@ pub fn build_fresh_agent(
     let agent = match mc.api {
         ApiProtocol::OpenAiCompletions => yoagent::agent::Agent::from_provider(
             crate::provider::openai_compat::RabOpenAiCompatProvider::new(rab_compat)
-                .with_thinking_map(thinking_map),
+                .with_thinking_map(thinking_map)
+                .with_effort_override(app.thinking_effort.clone()),
             mc.clone(),
         ),
         ApiProtocol::OpenAiResponses => yoagent::agent::Agent::from_config(mc.clone()),
@@ -168,7 +169,7 @@ pub fn build_fresh_agent(
     };
 
     let retry_config = retry_config_from_settings(&app.settings);
-    let thinking_level = map_thinking_level(app.thinking_level.as_deref());
+    let thinking_level = crate::agent::types::parse_thinking_level(app.thinking_level.as_deref());
 
     let context_window = mc.context_window;
     let execution_limits = yoagent::context::ExecutionLimits {
@@ -191,17 +192,6 @@ pub fn build_fresh_agent(
             let stop_flag = app.stop_requested.clone();
             move |_, _| !stop_flag.load(Ordering::Relaxed)
         })
-}
-
-/// Map rab's thinking level string to yoagent's ThinkingLevel enum.
-pub fn map_thinking_level(level: Option<&str>) -> yoagent::types::ThinkingLevel {
-    match level {
-        Some("off") => yoagent::types::ThinkingLevel::Off,
-        Some("low") => yoagent::types::ThinkingLevel::Low,
-        Some("medium") => yoagent::types::ThinkingLevel::Medium,
-        Some("high") | Some("max") | Some("xhigh") => yoagent::types::ThinkingLevel::High,
-        _ => yoagent::types::ThinkingLevel::High,
-    }
 }
 
 /// Start an agent turn asynchronously. Called from the main loop only when
@@ -261,6 +251,21 @@ pub async fn start_agent_loop(
         session.on_thinking_level_change(app.thinking_level.as_deref().unwrap_or("off"));
     }
 
+    // Keep the provider's explicit effort in sync with the current thinking
+    // level: levels like DeepSeek "max" are not expressible as a yoagent
+    // ThinkingLevel, so the reused provider must read the fresh value.
+    let current_thinking_map = app
+        .registry
+        .resolve(&app.model, Some(&app.current_provider))
+        .ok()
+        .and_then(|r| r.thinking_map);
+    if let Ok(mut slot) = app.thinking_effort.lock() {
+        *slot = crate::agent::types::effort_override_for(
+            app.thinking_level.as_deref(),
+            current_thinking_map.as_ref(),
+        );
+    }
+
     // Refresh OAuth token if expired (e.g. GitHub Copilot tokens live ~15 min).
     // This covers both the first turn (token expired before rab started) and
     // subsequent turns (token expired mid-session).
@@ -284,7 +289,8 @@ pub async fn start_agent_loop(
             }
             // Thinking level may have changed (cycle/settings) since this
             // agent was built; the wire level comes from the agent, not app.
-            existing.thinking_level = map_thinking_level(app.thinking_level.as_deref());
+            existing.thinking_level =
+                crate::agent::types::parse_thinking_level(app.thinking_level.as_deref());
             existing
         }
         None => {

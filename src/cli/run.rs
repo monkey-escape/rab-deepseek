@@ -401,9 +401,10 @@ pub async fn run_print(
     agent_tools: Vec<Box<dyn yoagent::types::AgentTool>>,
     resolved: Option<crate::provider::ResolvedModel>,
     auth: crate::provider::auth::AuthStorage,
-    thinking_level: Option<String>,
     registry: Arc<crate::provider::ProviderRegistry>,
     mut agent_session: crate::agent::AgentSession,
+    thinking_level: Option<&str>,
+    json_output: bool,
 ) -> anyhow::Result<()> {
     let mut api_key = resolved
         .as_ref()
@@ -433,18 +434,23 @@ pub async fn run_print(
     let thinking_map = resolved.as_ref().and_then(|r| r.thinking_map.clone());
 
     // Print-mode equivalents of the TUI info commands (no LLM call).
-    if message.trim() == "/cache-stats" {
-        println!(
-            "{}",
-            crate::agent::session::format_cache_stats(agent_session.session(), Some(&registry))
-        );
-        return Ok(());
-    }
-    if message.trim() == "/session" {
-        println!(
-            "{}",
-            crate::agent::session::format_session_info(agent_session.session())
-        );
+    let local_command = match message.trim() {
+        "/cache-stats" => Some(crate::agent::session::format_cache_stats(
+            agent_session.session(),
+            Some(&registry),
+        )),
+        "/session" => Some(crate::agent::session::format_session_info(
+            agent_session.session(),
+        )),
+        _ => None,
+    };
+    if let Some(output) = local_command {
+        if json_output {
+            // Keep the `--json` contract: one object in the standard shape.
+            crate::cli::print_mode::emit_local_json_result(&model, provider, &output)?;
+        } else {
+            println!("{}", output);
+        }
         return Ok(());
     }
 
@@ -488,11 +494,12 @@ pub async fn run_print(
         mc,
         rab_compat,
         thinking_map,
-        thinking_level,
         system_prompt,
         agent_tools,
         messages,
         &mut agent_session,
+        thinking_level,
+        json_output,
     )
     .await
 }

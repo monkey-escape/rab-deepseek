@@ -76,6 +76,10 @@ impl ProviderRegistry {
     /// Scans all providers for a matching model ID. If `preferred_provider` is
     /// set, that provider is checked first; otherwise returns the first match.
     /// Also resolves the API key for that provider.
+    ///
+    /// Accepts both bare ids (`deepseek-flash`) and pi-style provider-qualified
+    /// ids (`deepseek/deepseek-flash`). Bare ids win first so real model ids
+    /// containing `/` (e.g. `deepseek-ai/DeepSeek-R1`) are never split.
     pub fn resolve(
         &self,
         model_id: &str,
@@ -88,58 +92,19 @@ impl ProviderRegistry {
             return Ok(result);
         }
 
-        for entry in &self.entries {
-            if let Some(model_config) = entry.models.iter().find(|m| m.id == model_id) {
-                let api_key = self
-                    .auth_storage
-                    .api_key(&entry.id)
-                    .or_else(|| {
-                        // Check for valid OAuth access token
-                        self.auth_storage.oauth_token(&entry.id)
-                    })
-                    .or_else(|| {
-                        // Even if past the 5-minute buffer, still use the token
-                        // as long as it's not truly expired.
-                        self.auth_storage.oauth_token_past_buffer(&entry.id)
-                    })
-                    .or_else(|| {
-                        // Fallback: check environment variable
-                        let env_var = entry.env_var_name();
-                        std::env::var(env_var).ok()
-                    })
-                    .unwrap_or_default();
+        // Bare model id match across all providers (canonical form).
+        if let Some(result) = self.resolve_across_providers(model_id) {
+            return Ok(result);
+        }
 
-                let mut model_config = model_config.clone();
-
-                // For GitHub Copilot, derive the API base URL from the OAuth
-                // token's proxy-ep field (pi-compatible dynamic endpoint).
-                if entry.id == "github-copilot" {
-                    let enterprise_domain =
-                        self.auth_storage
-                            .oauth_credential(&entry.id)
-                            .and_then(|c| match c {
-                                crate::provider::auth::AuthCredential::Oauth {
-                                    enterprise_url,
-                                    ..
-                                } => enterprise_url,
-                                _ => None,
-                            });
-                    let derived = crate::provider::oauth::github_copilot::get_copilot_base_url(
-                        Some(&api_key),
-                        enterprise_domain.as_deref(),
-                    );
-                    model_config.base_url = derived;
-
-                    // Inject Copilot OAuth headers for proxy-ep tokens.
-                    inject_github_copilot_headers(&mut model_config, &api_key);
-                }
-
-                return Ok(ResolvedModel {
-                    model_config,
-                    api_key,
-                    rab_compat: entry.compats.get(model_id).cloned().unwrap_or_default(),
-                    thinking_map: entry.thinking_maps.get(model_id).cloned(),
-                });
+        // Accept `provider/model` qualified ids when no bare id matches.
+        if let Some((provider_id, bare_model)) = model_id.split_once('/') {
+            if let Some(result) = self.resolve_from_provider(bare_model, provider_id) {
+                return Ok(result);
+            }
+            // The named provider may lack the model; fall back to any provider.
+            if let Some(result) = self.resolve_across_providers(bare_model) {
+                return Ok(result);
             }
         }
 
@@ -147,27 +112,46 @@ impl ProviderRegistry {
             "Unknown model '{}'. Available models: {}",
             model_id,
             self.list_models().join(", ")
-        );
+        )
+    }
+
+    /// Resolve a bare model id against every provider, first match wins.
+    fn resolve_across_providers(&self, model_id: &str) -> Option<ResolvedModel> {
+        self.entries
+            .iter()
+            .find_map(|entry| self.resolved_from_entry(entry, model_id))
     }
 
     /// Resolve from a specific provider. Returns `None` if the provider doesn't
     /// exist or doesn't have the given model.
     fn resolve_from_provider(&self, model_id: &str, provider_id: &str) -> Option<ResolvedModel> {
         let entry = self.entries.iter().find(|e| e.id == provider_id)?;
+        self.resolved_from_entry(entry, model_id)
+    }
+
+    /// Build a resolved model from one provider entry: locate the model,
+    /// resolve its API key, and apply provider-specific endpoint overrides
+    /// (currently GitHub Copilot's dynamic proxy-ep URL).
+    fn resolved_from_entry(
+        &self,
+        entry: &models::ProviderEntry,
+        model_id: &str,
+    ) -> Option<ResolvedModel> {
         let mut model_config = entry.models.iter().find(|m| m.id == model_id)?.clone();
         let api_key = self
             .auth_storage
-            .api_key(provider_id)
+            .api_key(&entry.id)
             .or_else(|| {
                 // Check for valid OAuth access token
-                self.auth_storage.oauth_token(provider_id)
+                self.auth_storage.oauth_token(&entry.id)
             })
             .or_else(|| {
                 // Even if past the 5-minute buffer, still use the token
                 // as long as it's not truly expired.
-                self.auth_storage.oauth_token_past_buffer(provider_id)
+                self.auth_storage.oauth_token_past_buffer(&entry.id)
             })
             .or_else(|| {
+                // Fallback: check environment variable
                 let env_var = entry.env_var_name();
                 std::env::var(env_var).ok()
             })
@@ -175,16 +159,16 @@ impl ProviderRegistry {
 
         // For GitHub Copilot, derive the API base URL from the OAuth
         // token's proxy-ep field (pi-compatible dynamic endpoint).
-        if provider_id == "github-copilot" {
-            let enterprise_domain = self
-                .auth_storage
-                .oauth_credential(provider_id)
-                .and_then(|c| match c {
-                    crate::provider::auth::AuthCredential::Oauth { enterprise_url, .. } => {
-                        enterprise_url
-                    }
-                    _ => None,
-                });
+        if entry.id == "github-copilot" {
+            let enterprise_domain =
+                self.auth_storage
+                    .oauth_credential(&entry.id)
+                    .and_then(|c| match c {
+                        crate::provider::auth::AuthCredential::Oauth { enterprise_url, .. } => {
+                            enterprise_url
+                        }
+                        _ => None,
+                    });
             let derived = crate::provider::oauth::github_copilot::get_copilot_base_url(
                 Some(&api_key),
                 enterprise_domain.as_deref(),
@@ -484,4 +468,56 @@ pub fn get_agent_dir() -> std::path::PathBuf {
     directories::BaseDirs::new()
         .map(|d| d.home_dir().join(".rab").join("agent"))
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp/.rab/agent"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a registry from the built-in catalog only (no user overrides).
+    fn registry() -> ProviderRegistry {
+        let dir = std::env::temp_dir().join("rab_registry_test_agent_dir");
+        std::fs::create_dir_all(&dir).expect("create temp agent dir");
+        ProviderRegistry::load(&dir).expect("load builtin models")
+    }
+
+    #[test]
+    fn resolve_bare_model_id() {
+        let r = registry();
+        let resolved = r.resolve("deepseek-flash", Some("deepseek")).unwrap();
+        assert_eq!(resolved.model_config.id, "deepseek-flash");
+        assert_eq!(resolved.model_config.provider, "deepseek");
+    }
+
+    #[test]
+    fn resolve_provider_qualified_model_id() {
+        let r = registry();
+        let resolved = r.resolve("deepseek/deepseek-flash", None).unwrap();
+        assert_eq!(resolved.model_config.id, "deepseek-flash");
+        assert_eq!(resolved.model_config.provider, "deepseek");
+    }
+
+    #[test]
+    fn resolve_keeps_slash_bearing_bare_ids() {
+        // A real model id containing '/' must match verbatim, not be split
+        // into "provider/rest". Pick one from the live catalog so the test
+        // survives catalog regeneration.
+        let r = registry();
+        let slash_id = r
+            .list_models()
+            .into_iter()
+            .find(|id| id.contains('/'))
+            .expect("catalog should contain a slash-bearing model id");
+        let resolved = r.resolve(&slash_id, None).unwrap();
+        assert_eq!(resolved.model_config.id, slash_id);
+    }
+
+    #[test]
+    fn resolve_unknown_model_lists_available() {
+        let r = registry();
+        let err = r.resolve("no-such-model", None).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Unknown model 'no-such-model'"));
+        assert!(msg.contains("deepseek-flash"));
+    }
 }

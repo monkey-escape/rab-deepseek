@@ -16,39 +16,21 @@ use crate::agent::ui::theme::color;
 use crate::extension::CommandResult;
 use crate::tui::Component;
 
-/// Thinking level cycle order (matching pi's thinking level enum). Cycles from
-/// highest to lowest so the first press from the default (max) goes to "high"
-/// (a step down), not to "off".
-const ALL_THINKING_LEVELS: &[&str] = &["max", "high", "medium", "low", "off"];
-
 /// Get the available thinking levels for the current model, filtered by
 /// the model's `thinkingLevelMap`. Matches pi's `getSupportedThinkingLevels`.
 /// Levels mapped to `null` are unsupported. "max" requires explicit presence
 /// in the map (other levels are available unless nulled).
+///
+/// The cycle order and filter live in
+/// [`crate::agent::types::supported_thinking_levels`] so CLI `--thinking`
+/// validation stays in sync with the UI.
 pub fn available_thinking_levels(app: &App) -> Vec<&'static str> {
     let thinking_map: Option<std::collections::HashMap<String, serde_json::Value>> = app
         .registry
         .resolve(&app.model, Some(&app.current_provider))
         .ok()
         .and_then(|r| r.thinking_map);
-
-    match thinking_map {
-        Some(map) => ALL_THINKING_LEVELS
-            .iter()
-            .filter(|level| {
-                let mapped = map.get(**level);
-                if matches!(mapped, Some(v) if v.is_null()) {
-                    return false;
-                }
-                if **level == "max" {
-                    return mapped.is_some();
-                }
-                true
-            })
-            .copied()
-            .collect(),
-        None => ALL_THINKING_LEVELS.to_vec(),
-    }
+    crate::agent::types::supported_thinking_levels(thinking_map.as_ref())
 }
 
 /// Update UI section components from app state.

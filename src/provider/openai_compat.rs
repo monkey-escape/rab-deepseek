@@ -103,6 +103,12 @@ pub struct RabOpenAiCompatProvider {
     /// unsupported). When present it takes precedence over the built-in
     /// effort mapping in [`reasoning_effort_for`].
     pub thinking_map: Option<HashMap<String, serde_json::Value>>,
+    /// Shared current effort for levels yoagent's `ThinkingLevel` cannot
+    /// express (currently DeepSeek `max`). The UI updates this cell when the
+    /// thinking level changes, so a reused provider always sends the right
+    /// `reasoning_effort`. Computed by
+    /// `crate::agent::types::effort_override_for`.
+    pub effort_override: Option<std::sync::Arc<Mutex<Option<String>>>>,
     /// Tracks the canonical request prefix across calls on this provider
     /// instance so non-append rewrites (which bust prefix caches) can be
     /// diagnosed. See [`PrefixGuard`].
@@ -114,6 +120,7 @@ impl RabOpenAiCompatProvider {
         Self {
             compat,
             thinking_map: None,
+            effort_override: None,
             prefix_guard: Mutex::new(PrefixGuard::default()),
         }
     }
@@ -123,6 +130,16 @@ impl RabOpenAiCompatProvider {
         thinking_map: Option<HashMap<String, serde_json::Value>>,
     ) -> Self {
         self.thinking_map = thinking_map;
+        self
+    }
+
+    /// Attach the shared explicit-effort cell (see
+    /// `crate::agent::types::effort_override_for`).
+    pub fn with_effort_override(
+        mut self,
+        effort_override: std::sync::Arc<Mutex<Option<String>>>,
+    ) -> Self {
+        self.effort_override = Some(effort_override);
         self
     }
 }
@@ -144,13 +161,25 @@ impl StreamProvider for RabOpenAiCompatProvider {
         let base_url = &model_config.base_url;
         let url = format!("{}/chat/completions", base_url);
 
+        let effort_override = self
+            .effort_override
+            .as_ref()
+            .and_then(|cell| cell.lock().ok().and_then(|guard| guard.clone()));
+
         let body = build_request_body(
             &config,
             model_config,
             rab_compat,
             self.thinking_map.as_ref(),
+            effort_override.as_deref(),
         );
-        debug!("OpenAI compat request: model={} url={}", config.model, url);
+        debug!(
+            "OpenAI compat request: model={} url={} thinking={:?} effort={:?}",
+            config.model,
+            url,
+            config.thinking_level,
+            body.get("reasoning_effort")
+        );
 
         // Prefix-cache diagnostics: warn only when an existing prefix is
         // rewritten in place; normal appends and returns to a previously
@@ -468,6 +497,7 @@ fn build_request_body(
     model_config: &ModelConfig,
     rab_compat: &RabOpenAiCompat,
     thinking_map: Option<&HashMap<String, serde_json::Value>>,
+    effort_override: Option<&str>,
 ) -> serde_json::Value {
     let mut messages: Vec<serde_json::Value> = Vec::new();
 
@@ -625,13 +655,17 @@ fn build_request_body(
         body["tools"] = serde_json::json!(tools);
     }
 
-    // reasoning_effort — only if the provider supports it
+    // reasoning_effort — only if the provider supports it. An explicit
+    // override wins: it carries levels yoagent's enum cannot express
+    // (e.g. DeepSeek `max`).
     if rab_compat.supports_reasoning_effort
-        && let Some(effort) = reasoning_effort_for(
-            config.thinking_level,
-            rab_compat.thinking_format,
-            thinking_map,
-        )
+        && let Some(effort) = effort_override.map(str::to_string).or_else(|| {
+            reasoning_effort_for(
+                config.thinking_level,
+                rab_compat.thinking_format,
+                thinking_map,
+            )
+        })
     {
         body["reasoning_effort"] = serde_json::json!(effort);
     }
@@ -876,7 +910,7 @@ mod tests {
     fn replay_includes_reasoning_content_and_tool_calls() {
         let (mut config, mc) = test_config();
         config.messages = replay_messages();
-        let body = build_request_body(&config, &mc, &deepseek_compat(), None);
+        let body = build_request_body(&config, &mc, &deepseek_compat(), None, None);
         let assistant = &body["messages"][2];
         assert_eq!(assistant["role"], "assistant");
         assert_eq!(assistant["reasoning_content"], "reasoning here");
@@ -900,7 +934,7 @@ mod tests {
         config.messages = replay_messages();
         let mut compat = deepseek_compat();
         compat.requires_reasoning_content_on_assistant_messages = false;
-        let body = build_request_body(&config, &mc, &compat, None);
+        let body = build_request_body(&config, &mc, &compat, None, None);
         let assistant = &body["messages"][2];
         assert!(assistant.get("reasoning_content").is_none());
         let parts = assistant["content"].as_array().expect("content parts");
@@ -919,14 +953,25 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
-        let body = build_request_body(&config, &mc, &deepseek_compat(), Some(&map));
+        let body = build_request_body(&config, &mc, &deepseek_compat(), Some(&map), None);
         assert_eq!(body["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn body_effort_override_wins_for_unexpressible_levels() {
+        let (mut config, mc) = test_config();
+        // "max" parses to High (yoagent has no Max variant); the explicit
+        // override must still carry DeepSeek's native "max" effort.
+        config.thinking_level = ThinkingLevel::High;
+        let body = build_request_body(&config, &mc, &deepseek_compat(), None, Some("max"));
+        assert_eq!(body["reasoning_effort"], "max");
+        assert_eq!(body["thinking"]["type"], "enabled");
     }
 
     #[test]
     fn body_off_sends_thinking_disabled_and_no_effort() {
         let (config, mc) = test_config();
-        let body = build_request_body(&config, &mc, &deepseek_compat(), None);
+        let body = build_request_body(&config, &mc, &deepseek_compat(), None, None);
         assert_eq!(body["thinking"]["type"], "disabled");
         assert!(body.get("reasoning_effort").is_none());
     }
@@ -988,7 +1033,7 @@ mod tests {
                 parameters: serde_json::json!({"type": "object"}),
             },
         ];
-        let body = build_request_body(&config, &mc, &deepseek_compat(), None);
+        let body = build_request_body(&config, &mc, &deepseek_compat(), None, None);
         assert_eq!(body["tools"][0]["function"]["name"], "read");
         assert_eq!(body["tools"][1]["function"]["name"], "bash");
     }
