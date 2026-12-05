@@ -168,10 +168,11 @@ impl SystemPromptBuilder {
     fn build_default_prompt(&self) -> String {
         let mut prompt = String::new();
 
-        // Identity
+        // Identity: the built-in coder core (original layer). Stack-agnostic;
+        // project conventions live in AGENTS.md and skills.
         prompt.push_str(
-            "你是运行在 rab（一个代码代理工具）中的专家级编程助手。\
-             你通过读取文件、执行命令、编辑代码和新建文件来帮助用户。\n\n",
+            "你是 coder，运行在 rab 中的编程代理。\
+             只处理编程相关任务，以修改和验证代码为交付物。\n\n",
         );
 
         // Available tools
@@ -187,9 +188,24 @@ impl SystemPromptBuilder {
         // Custom tools note
         prompt.push_str("\n除上述工具外，项目可能还提供其他自定义工具。\n");
 
-        // Guidelines
-        prompt.push_str("\n准则：\n");
+        // Core working principles (stable prefix, no timestamps/emoji).
+        prompt.push_str("\n工作准则：\n");
+        for principle in [
+            "先读懂再动手：修改前先读相关文件、调用方和测试，确认影响面。",
+            "最小改动：只改与任务直接相关的代码，不顺手重构、不扩大范围。",
+            "小步验证：每次改动保持可运行，完成后运行项目的格式化、类型检查与测试。",
+            "事实优先：不确定就查代码或文档，不臆造 API、路径和行为。",
+            "如实汇报：失败、跳过、未验证的部分直接说明，不以推测代替结果。",
+            "保留可逆：删除或覆盖前先确认，不确定的操作先给方案再执行。",
+            "先方案后代码：非平凡任务先说明思路和影响范围，再实施。",
+            "输出克制：只给结论和必要信息，不复述原文，不使用表情符号。",
+        ] {
+            prompt.push_str("- ");
+            prompt.push_str(principle);
+            prompt.push('\n');
+        }
 
+        // Environment-specific and extension-provided guidelines.
         let has_bash = self.tool_snippets.iter().any(|t| t.name == "bash");
         let has_grep = self.tool_snippets.iter().any(|t| t.name == "grep");
         let has_find = self.tool_snippets.iter().any(|t| t.name == "find");
@@ -209,7 +225,6 @@ impl SystemPromptBuilder {
         prompt.push_str(
             "- 思考过程、说明、注释和总结统一使用简体中文；代码标识符、API 路径与数据库字段保持原有命名，不随意翻译\n",
         );
-        prompt.push_str("- 回答保持简洁\n");
         prompt.push_str("- 处理文件时明确显示文件路径\n");
 
         prompt
@@ -238,14 +253,37 @@ mod tests {
             .guidelines(vec!["Use careful paths".to_string()])
             .build();
 
-        assert!(prompt.contains("运行在 rab"));
+        assert!(prompt.contains("你是 coder"));
         assert!(prompt.contains("read: Read file contents"));
         assert!(prompt.contains("bash: Execute bash commands"));
         assert!(prompt.contains("Use careful paths"));
-        assert!(prompt.contains("回答保持简洁"));
+        assert!(prompt.contains("工作准则："));
+        assert!(prompt.contains("不使用表情符号"));
         assert!(prompt.contains("统一使用简体中文"));
         assert!(prompt.contains("会话创建时间："));
         assert!(prompt.contains("当前工作目录："));
+    }
+
+    #[test]
+    fn test_coder_core_principles_are_complete() {
+        let prompt = SystemPromptBuilder::new().build();
+        // Identity and scope
+        assert!(prompt.starts_with("你是 coder"));
+        assert!(prompt.contains("只处理编程相关任务"));
+        // All core principles are present and stable.
+        for principle in [
+            "先读懂再动手",
+            "最小改动",
+            "小步验证",
+            "事实优先",
+            "如实汇报",
+            "保留可逆",
+            "先方案后代码",
+            "输出克制",
+        ] {
+            assert!(prompt.contains(principle), "missing principle: {principle}");
+        }
+        assert!(prompt.matches("\n- ").count() >= 8);
     }
 
     #[test]
@@ -257,7 +295,7 @@ mod tests {
 
         // Custom prompt replaces default
         assert!(prompt.contains("You are a custom agent."));
-        assert!(!prompt.contains("运行在 rab"));
+        assert!(!prompt.contains("你是 coder"));
         assert!(!prompt.contains("可用工具："));
         // But context and date still appended
         assert!(prompt.contains("会话创建时间："));
@@ -395,17 +433,17 @@ mod tests {
             .build();
 
         // Verify structure
-        assert!(prompt.starts_with("你是运行在 rab"));
+        assert!(prompt.starts_with("你是 coder"));
         assert!(prompt.contains("可用工具："));
         assert!(prompt.contains("- read: Read file contents"));
-        assert!(prompt.contains("准则："));
+        assert!(prompt.contains("工作准则："));
         assert!(prompt.contains("Make precise edits"));
         assert!(prompt.contains("<project_context>"));
         assert!(prompt.contains("# Project rules"));
         assert!(prompt.ends_with("/home/user/project"));
 
         // Verify order: guidelines before context before skills before date
-        let guidelines_pos = prompt.find("准则：").unwrap();
+        let guidelines_pos = prompt.find("工作准则：").unwrap();
         let context_pos = prompt.find("<project_context>").unwrap();
         let date_pos = prompt.find("会话创建时间：").unwrap();
 
