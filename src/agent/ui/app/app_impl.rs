@@ -858,6 +858,42 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                             } else {
                                 app.status_text = Some(format!("模型：{}", full_id));
                             }
+
+                            // Re-validate the thinking level for the new model,
+                            // then offer a depth choice when there is one.
+                            let adjusted =
+                                crate::agent::ui::app::handlers::sanitize_thinking_level(&mut app);
+                            if let Some(level) = adjusted {
+                                app.status_text =
+                                    Some(format!("模型：{}（思考档位调整为 {}）", full_id, level));
+                            }
+                            if crate::agent::ui::app::handlers::available_thinking_levels(&app)
+                                .len()
+                                > 1
+                            {
+                                crate::agent::ui::app::overlays::open_thinking_selector(
+                                    &mut app, &mut tui,
+                                );
+                            }
+                        }
+                    }
+                    OverlayResult::ThinkingLevelSelected(level) => {
+                        app.thinking_level = Some(level.clone());
+                        app.editor.borrow_mut().update_border_color(
+                            Some(level.as_str()),
+                            &app.theme as &dyn crate::tui::Theme,
+                        );
+                        app.footer
+                            .borrow_mut()
+                            .set_thinking_level(Some(level.clone()));
+                        app.settings.set_default_thinking_level(Some(level.clone()));
+                        if let Err(e) = app.settings.save() {
+                            app.status_text = Some(format!("保存思考档位失败：{}", e));
+                        } else {
+                            app.status_text = Some(format!("思考档位：{}", level));
+                        }
+                        if let Some(ref mut session) = app.session {
+                            session.on_thinking_level_change(&level);
                         }
                     }
                     OverlayResult::ScopedModelsAccepted(ids) => match ids {

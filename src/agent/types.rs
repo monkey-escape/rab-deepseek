@@ -291,6 +291,30 @@ pub fn effort_override_for(
         .map(str::to_string)
 }
 
+/// Full ordering used when clamping a level after a model switch,
+/// strongest first (includes `minimal`, which is not in the UI cycle).
+const THINKING_LEVEL_ORDER: &[&str] = &["max", "high", "medium", "low", "minimal", "off"];
+
+/// Pick the supported level closest to `current` in strength order.
+///
+/// Used when a model switch invalidates the current level: the nearest
+/// supported neighbour is chosen (ties prefer the stronger level because the
+/// order list is scanned strongest first). Returns `None` when no level is
+/// supported at all; returns `current` itself when it is supported.
+pub fn nearest_supported_level(supported: &[&'static str], current: &str) -> Option<&'static str> {
+    let Some(ci) = THINKING_LEVEL_ORDER.iter().position(|l| *l == current) else {
+        // Unknown level name: fall back to the weakest supported level.
+        return supported.last().copied();
+    };
+    supported.iter().copied().min_by_key(|s| {
+        THINKING_LEVEL_ORDER
+            .iter()
+            .position(|l| l == s)
+            .map(|si| si.abs_diff(ci))
+            .unwrap_or(usize::MAX)
+    })
+}
+
 /// Thinking levels supported by a model, strongest first.
 ///
 /// Mirrors pi's `getSupportedThinkingLevels`: a level mapped to `null` is
@@ -386,6 +410,25 @@ mod tests {
             vec!["max", "high", "low", "off"]
         );
         assert_eq!(supported_thinking_levels(None), THINKING_LEVELS.to_vec());
+    }
+
+    #[test]
+    fn nearest_supported_level_clamps_to_closest() {
+        // DeepSeek after clamping: max/high/low/off supported.
+        let supported = ["max", "high", "low", "off"];
+        // Already supported -> unchanged.
+        assert_eq!(nearest_supported_level(&supported, "high"), Some("high"));
+        // Unsupported middle level -> closer to high than to max/low.
+        assert_eq!(nearest_supported_level(&supported, "medium"), Some("high"));
+        // Unsupported strongest -> next supported weaker.
+        assert_eq!(
+            nearest_supported_level(&["high", "low", "off"], "max"),
+            Some("high")
+        );
+        // Unknown name -> weakest supported.
+        assert_eq!(nearest_supported_level(&supported, "bogus"), Some("off"));
+        // Nothing supported -> None.
+        assert_eq!(nearest_supported_level(&[], "high"), None);
     }
 
     #[test]

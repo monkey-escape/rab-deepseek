@@ -50,17 +50,44 @@ pub fn open_model_selector(app: &mut App, tui: &mut TUI) {
     tui.show_positioned_overlay(Box::new(selector), crate::tui::OverlayPosition::Bottom);
 }
 
+/// Open the thinking-depth selector (after a model switch).
+///
+/// Only meaningful when the model supports more than one level; callers
+/// should check `available_thinking_levels` first.
+pub fn open_thinking_selector(app: &mut App, tui: &mut TUI) {
+    use crate::agent::ui::components::thinking_selector::{
+        ThinkingSelector, ThinkingSelectorCallbacks,
+    };
+
+    let levels = super::handlers::available_thinking_levels(app);
+    if levels.len() <= 1 {
+        return;
+    }
+
+    let signal = app.overlay_result_signal.clone();
+    let callbacks = ThinkingSelectorCallbacks {
+        on_select: Box::new(move |level: String| {
+            *signal.borrow_mut() = Some(OverlayResult::ThinkingLevelSelected(level));
+        }),
+        on_cancel: Box::new(|| {}),
+    };
+    let selector = ThinkingSelector::new(levels, app.thinking_level.clone(), callbacks);
+    tui.show_positioned_overlay(Box::new(selector), crate::tui::OverlayPosition::Bottom);
+}
+
 /// Open the settings overlay.
 pub fn open_settings(app: &mut App, tui: &mut TUI) {
     use crate::agent::ui::components::settings_selector::{SettingsCallbacks, SettingsSelector};
 
     let available_themes = theme::get_available_themes();
+    let thinking_levels = super::handlers::available_thinking_levels(app);
 
     let items = SettingsSelector::build_items(
         app.auto_compact,
         app.hide_thinking,
         app.collapse_tool_output,
         &app.thinking_level,
+        &thinking_levels,
         &app.theme.name,
         &available_themes,
         &app.settings.default_provider,

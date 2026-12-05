@@ -15,6 +15,8 @@ pub type PendingLabelChanges = Rc<RefCell<Vec<(String, Option<String>)>>>;
 pub enum OverlayResult {
     /// User selected a model (provider/id string).
     ModelSelected(String),
+    /// User chose a thinking depth (level name, e.g. "high").
+    ThinkingLevelSelected(String),
     /// User accepted scoped model changes — persist to settings.
     ScopedModelsAccepted(Option<Vec<String>>),
     /// User cancelled — close overlay, no persist.

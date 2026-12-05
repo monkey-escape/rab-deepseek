@@ -27,6 +27,7 @@ impl SettingsSelector {
         hide_thinking: bool,
         collapse_tool_output: bool,
         thinking_level: &Option<String>,
+        thinking_levels: &[&str],
         theme_name: &str,
         available_themes: &[String],
         default_provider: &Option<String>,
@@ -101,20 +102,16 @@ impl SettingsSelector {
         });
 
         // ── Thinking ──────────────────────────────────────────────
+        // Only offer levels the current model supports; keep the saved
+        // value visible even if it is stale so the UI never lies.
         let current_thinking = thinking_level.as_deref().unwrap_or("off").to_string();
+        let thinking_values = thinking_level_values(&current_thinking, thinking_levels);
         items.push(SettingItem {
             id: "thinking-level".into(),
             label: "Thinking level".into(),
             description: Some("Reasoning depth for thinking-capable models".into()),
             current_value: current_thinking,
-            values: Some(vec![
-                "off".into(),
-                "minimal".into(),
-                "low".into(),
-                "medium".into(),
-                "high".into(),
-                "max".into(),
-            ]),
+            values: Some(thinking_values),
         });
 
         // ── Theme ─────────────────────────────────────────────────
@@ -416,5 +413,45 @@ fn opt_bool_str(v: &Option<bool>) -> String {
         Some(true) => "true".into(),
         Some(false) => "false".into(),
         None => "(n/a)".into(),
+    }
+}
+
+/// Values offered for the "Thinking level" setting: the current model's
+/// supported levels. A stale saved value (from another model) is kept at
+/// the front so the displayed value is always truthful.
+fn thinking_level_values(current: &str, levels: &[&str]) -> Vec<String> {
+    let mut values: Vec<String> = levels.iter().map(|level| level.to_string()).collect();
+    if values.is_empty() {
+        values.push("off".into());
+    }
+    if !values.iter().any(|v| v == current) {
+        values.insert(0, current.to_string());
+    }
+    values
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_values_use_model_levels() {
+        // DeepSeek: max/high/low/off supported, minimal/medium hidden.
+        let values = thinking_level_values("high", &["max", "high", "low", "off"]);
+        assert_eq!(values, vec!["max", "high", "low", "off"]);
+    }
+
+    #[test]
+    fn thinking_values_keep_stale_saved_value() {
+        // A level saved for another model stays visible at the front.
+        let values = thinking_level_values("minimal", &["max", "high", "off"]);
+        assert_eq!(values[0], "minimal");
+        assert!(values.contains(&"high".to_string()));
+    }
+
+    #[test]
+    fn thinking_values_fall_back_to_off() {
+        let values = thinking_level_values("off", &[]);
+        assert_eq!(values, vec!["off"]);
     }
 }

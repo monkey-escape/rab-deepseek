@@ -307,6 +307,37 @@ pub fn handle_thinking_cycle(app: &mut App) {
     show_status(app, format!("思考档位：{}", next));
 }
 
+/// Re-validate the thinking level for the current model after a model switch.
+///
+/// Keeps the level when the new model supports it; otherwise falls back to the
+/// nearest supported neighbour and persists it. Returns the adjusted level
+/// when a change happened, `None` when the level was already valid.
+pub fn sanitize_thinking_level(app: &mut App) -> Option<String> {
+    let levels = available_thinking_levels(app);
+    let current = app.thinking_level.as_deref().unwrap_or("off");
+    if levels.is_empty() || levels.contains(&current) {
+        return None;
+    }
+    let next = crate::agent::types::nearest_supported_level(&levels, current)?;
+
+    app.thinking_level = Some(next.to_string());
+    app.editor
+        .borrow_mut()
+        .update_border_color(Some(next), &app.theme as &dyn crate::tui::Theme);
+    app.footer
+        .borrow_mut()
+        .set_thinking_level(Some(next.to_string()));
+    app.settings
+        .set_default_thinking_level(Some(next.to_string()));
+    if let Err(e) = app.settings.save() {
+        app.status_text = Some(format!("保存思考档位失败：{}", e));
+    }
+    if let Some(ref mut agent_session) = app.session {
+        agent_session.on_thinking_level_change(next);
+    }
+    Some(next.to_string())
+}
+
 /// Cycle model forward (dir=1) or backward (dir=-1).
 pub fn handle_model_cycle(app: &mut App, dir: isize) {
     let authenticated_models = app.registry.list_authenticated_model_ids();
@@ -357,7 +388,14 @@ pub fn handle_model_cycle(app: &mut App, dir: isize) {
     if let Err(e) = app.settings.save() {
         eprintln!("Warning: failed to save default model: {}", e);
     }
-    show_status(app, format!("模型：{}", app.model));
+    // The new model may not support the current thinking level.
+    match sanitize_thinking_level(app) {
+        Some(level) => show_status(
+            app,
+            format!("模型：{}（思考档位调整为 {}）", app.model, level),
+        ),
+        None => show_status(app, format!("模型：{}", app.model)),
+    }
 }
 
 /// Toggle all tool output expansion (Ctrl+O).
