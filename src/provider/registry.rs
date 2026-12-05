@@ -45,9 +45,6 @@ pub struct ProviderRegistry {
 impl ProviderRegistry {
     /// Load the provider registry from built-in + user models.json.
     pub fn load(agent_dir: &Path) -> anyhow::Result<Self> {
-        // Register built-in OAuth providers once
-        crate::provider::oauth::register_builtins();
-
         let builtin_json = include_str!("models.json");
         let builtin = models::load_builtin(builtin_json)?;
 
@@ -129,55 +126,20 @@ impl ProviderRegistry {
         self.resolved_from_entry(entry, model_id)
     }
 
-    /// Build a resolved model from one provider entry: locate the model,
-    /// resolve its API key, and apply provider-specific endpoint overrides
-    /// (currently GitHub Copilot's dynamic proxy-ep URL).
+    /// Build a resolved model from one provider entry: locate the model
+    /// and resolve its API key (stored key, then environment variable).
     fn resolved_from_entry(
         &self,
         entry: &models::ProviderEntry,
         model_id: &str,
     ) -> Option<ResolvedModel> {
-        let mut model_config = entry.models.iter().find(|m| m.id == model_id)?.clone();
+        let model_config = entry.models.iter().find(|m| m.id == model_id)?.clone();
+        let env_var = entry.env_var_name();
         let api_key = self
             .auth_storage
             .api_key(&entry.id)
-            .or_else(|| {
-                // Check for valid OAuth access token
-                self.auth_storage.oauth_token(&entry.id)
-            })
-            .or_else(|| {
-                // Even if past the 5-minute buffer, still use the token
-                // as long as it's not truly expired.
-                self.auth_storage.oauth_token_past_buffer(&entry.id)
-            })
-            .or_else(|| {
-                // Fallback: check environment variable
-                let env_var = entry.env_var_name();
-                std::env::var(env_var).ok()
-            })
+            .or_else(|| std::env::var(env_var).ok())
             .unwrap_or_default();
-
-        // For GitHub Copilot, derive the API base URL from the OAuth
-        // token's proxy-ep field (pi-compatible dynamic endpoint).
-        if entry.id == "github-copilot" {
-            let enterprise_domain =
-                self.auth_storage
-                    .oauth_credential(&entry.id)
-                    .and_then(|c| match c {
-                        crate::provider::auth::AuthCredential::Oauth { enterprise_url, .. } => {
-                            enterprise_url
-                        }
-                        _ => None,
-                    });
-            let derived = crate::provider::oauth::github_copilot::get_copilot_base_url(
-                Some(&api_key),
-                enterprise_domain.as_deref(),
-            );
-            model_config.base_url = derived;
-
-            // Inject Copilot OAuth headers for proxy-ep tokens.
-            inject_github_copilot_headers(&mut model_config, &api_key);
-        }
 
         Some(ResolvedModel {
             model_config,
@@ -288,14 +250,8 @@ impl ProviderRegistry {
 
     /// Check whether a provider has valid authentication (stored credential or env var).
     pub fn provider_has_auth(&self, provider_id: &str) -> bool {
-        if self.auth_storage.api_key(provider_id).is_some()
-            || self.auth_storage.oauth_token(provider_id).is_some()
-        {
+        if self.auth_storage.api_key(provider_id).is_some() {
             return true;
-        }
-        // Check if this is an OAuth provider that could be logged in
-        if crate::provider::oauth::is_built_in(provider_id) {
-            return self.auth_storage.oauth_token(provider_id).is_some();
         }
         // Check env var
         self.entries
@@ -314,8 +270,7 @@ impl ProviderRegistry {
 
     /// Get auth status for a provider (for UI display).
     pub fn auth_status_for_provider(&self, provider_id: &str) -> ProviderAuthStatus {
-        let has_stored = self.auth_storage.api_key(provider_id).is_some()
-            || self.auth_storage.oauth_token(provider_id).is_some();
+        let has_stored = self.auth_storage.api_key(provider_id).is_some();
 
         // Check env var
         let env_var = self
@@ -373,38 +328,6 @@ pub fn calculate_cost(cost_config: &CostConfig, usage: &Usage) -> (f64, f64, f64
 }
 
 /// Get the agent config directory (~/.rab/agent).
-/// Inject GitHub Copilot OAuth headers into a model config when using
-/// a `proxy-ep=` token (Claude Code OAuth).
-fn inject_github_copilot_headers(model_config: &mut ModelConfig, api_key: &str) {
-    if !api_key.contains("proxy-ep=") {
-        return;
-    }
-    model_config
-        .headers
-        .entry("authorization".into())
-        .or_insert_with(|| format!("Bearer {api_key}"));
-    model_config
-        .headers
-        .entry("anthropic-beta".into())
-        .or_insert_with(|| {
-            "claude-code-20250219,oauth-2025-04-20,\
-             fine-grained-tool-streaming-2025-05-14"
-                .into()
-        });
-    model_config
-        .headers
-        .entry("anthropic-dangerous-direct-browser-access".into())
-        .or_insert_with(|| "true".into());
-    model_config
-        .headers
-        .entry("user-agent".into())
-        .or_insert_with(|| "claude-cli/2.1.2 (external, cli)".into());
-    model_config
-        .headers
-        .entry("x-app".into())
-        .or_insert_with(|| "cli".into());
-}
-
 pub fn get_agent_dir() -> std::path::PathBuf {
     directories::BaseDirs::new()
         .map(|d| d.home_dir().join(".rab").join("agent"))

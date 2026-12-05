@@ -1,6 +1,6 @@
 //! Auth storage — read/write `~/.rab/agent/auth.json`.
 //!
-//! Pi-compatible credential store with file locking and OAuth auto-refresh.
+//! Pi-compatible credential store with file locking.
 //! Inspired by pi's `AuthStorage` + `AuthStorageBackend` pattern.
 //!
 //! Format (pi-compatible):
@@ -23,14 +23,6 @@ use std::time::Duration;
 pub enum AuthCredential {
     #[serde(rename = "api_key")]
     ApiKey { key: String },
-    #[serde(rename = "oauth")]
-    Oauth {
-        access: String,
-        refresh: Option<String>,
-        expires: Option<i64>,
-        #[serde(rename = "enterpriseUrl")]
-        enterprise_url: Option<String>,
-    },
 }
 
 // ── Backend enum (pi's AuthStorageBackend pattern) ────────────
@@ -273,78 +265,14 @@ impl AuthStorage {
 
     // ── Read operations (from cache) ───────────────────────────
 
-    /// Get the API key for a provider. Returns None if not configured or if OAuth.
+    /// Get the API key for a provider. Returns None if not configured.
     pub fn api_key(&self, provider: &str) -> Option<String> {
         self.cache
             .lock()
             .unwrap()
             .get(provider)
-            .and_then(|cred| match cred {
-                AuthCredential::ApiKey { key } => Some(key.clone()),
-                AuthCredential::Oauth { .. } => None,
-            })
-    }
-
-    /// Get the OAuth access token for a provider.
-    /// Returns None if not configured, if API key, or if the token is expired
-    /// (past the buffered expiration).
-    pub fn oauth_token(&self, provider: &str) -> Option<String> {
-        self.cache
-            .lock()
-            .unwrap()
-            .get(provider)
-            .and_then(|cred| match cred {
-                AuthCredential::Oauth {
-                    access, expires, ..
-                } => {
-                    if is_expired(*expires) {
-                        return None;
-                    }
-                    Some(access.clone())
-                }
-                AuthCredential::ApiKey { .. } => None,
-            })
-    }
-
-    /// Get the OAuth access token even if past the buffer, as long as it's
-    /// not truly expired (past the actual `expires_at`).
-    ///
-    /// The stored `expires` already has a 5-minute buffer subtracted, so this
-    /// adds the buffer back before checking: token is accepted until the real
-    /// expiry. Returns None if the token is fully expired, not configured, or
-    /// if the credential is an API key.
-    pub fn oauth_token_past_buffer(&self, provider: &str) -> Option<String> {
-        self.cache
-            .lock()
-            .unwrap()
-            .get(provider)
-            .and_then(|cred| match cred {
-                AuthCredential::Oauth {
-                    access, expires, ..
-                } => {
-                    // The stored expires already has the 5-min buffer subtracted.
-                    // Restore it to get the actual API-side expiration.
-                    let actual = expires.map(|e| e + 300_000);
-                    if is_expired(actual) {
-                        return None;
-                    }
-                    Some(access.clone())
-                }
-                AuthCredential::ApiKey { .. } => None,
-            })
-    }
-
-    /// Get the stored credential for a provider, if it's an OAuth credential.
-    /// Returns None for API key credentials or missing entries.
-    pub fn oauth_credential(&self, provider: &str) -> Option<AuthCredential> {
-        self.cache
-            .lock()
-            .unwrap()
-            .get(provider)
-            .cloned()
-            .and_then(|cred| match cred {
-                AuthCredential::Oauth { .. } => Some(cred),
-                AuthCredential::ApiKey { .. } => None,
+            .map(|cred| match cred {
+                AuthCredential::ApiKey { key } => key.clone(),
             })
     }
 
@@ -353,7 +281,7 @@ impl AuthStorage {
         self.cache.lock().unwrap().clone()
     }
 
-    /// Get raw credential for a provider (both API key and OAuth).
+    /// Get raw credential for a provider.
     pub fn get(&self, provider: &str) -> Option<AuthCredential> {
         self.cache.lock().unwrap().get(provider).cloned()
     }
@@ -372,17 +300,6 @@ impl AuthStorage {
         self.modify_all(move |auth| {
             let mut map = auth;
             map.insert(p, AuthCredential::ApiKey { key: k });
-            map
-        })
-    }
-
-    /// Set an OAuth credential for a provider.
-    pub fn set_oauth(&self, provider: &str, cred: &AuthCredential) -> anyhow::Result<()> {
-        let p = provider.to_string();
-        let c = cred.clone();
-        self.modify_all(move |auth| {
-            let mut map = auth;
-            map.insert(p, c);
             map
         })
     }
@@ -484,7 +401,7 @@ impl AuthStorage {
 
     // ── Internal helpers ───────────────────────────────────────
 
-    /// Internal: replace all credentials (used by `set_api_key`, `set_oauth`).
+    /// Internal: replace all credentials (used by `set_api_key`).
     fn modify_all(
         &self,
         f: impl FnOnce(HashMap<String, AuthCredential>) -> HashMap<String, AuthCredential>,
@@ -507,21 +424,6 @@ impl AuthStorage {
     }
 }
 
-// ── Helpers ────────────────────────────────────────────────────
-
-fn is_expired(expires: Option<i64>) -> bool {
-    match expires {
-        Some(exp) => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64;
-            now >= exp
-        }
-        None => false, // No expiry = treat as not expired
-    }
-}
-
 // ── Free functions (backward-compatible thin wrappers) ──────────
 
 use std::sync::OnceLock;
@@ -534,11 +436,6 @@ fn default_storage() -> &'static AuthStorage {
 /// Login a provider by storing its API key in auth.json.
 pub fn login(provider: &str, api_key: &str) -> anyhow::Result<()> {
     default_storage().set_api_key(provider, api_key)
-}
-
-/// Login a provider by storing its OAuth credentials in auth.json.
-pub fn login_oauth(provider: &str, cred: &AuthCredential) -> anyhow::Result<()> {
-    default_storage().set_oauth(provider, cred)
 }
 
 /// Logout a provider by removing its credential from auth.json.
@@ -567,71 +464,4 @@ pub fn modify_credential(
     f: impl FnOnce(Option<AuthCredential>) -> Option<AuthCredential>,
 ) -> anyhow::Result<()> {
     default_storage().modify(provider, f)
-}
-
-/// Refresh an expired OAuth token using the registered OAuth provider.
-/// Returns the new access token string, or None if refresh fails.
-/// Matching pi's `AuthStorage.refreshOAuthTokenWithLock()` pattern.
-pub async fn refresh_oauth_token(provider: &str) -> Option<String> {
-    let credential = read_credential(provider).ok()??;
-    let oauth_cred = match &credential {
-        AuthCredential::Oauth { .. } => credential,
-        _ => return None,
-    };
-    let expires = match &oauth_cred {
-        AuthCredential::Oauth { expires, .. } => *expires,
-        _ => return None,
-    };
-
-    // If token is still valid for more than 5 minutes, return current access token
-    if !is_expired(Some(expires.unwrap_or(i64::MAX))) {
-        let buffer_ms = 300_000;
-        if let AuthCredential::Oauth { access, .. } = &oauth_cred {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64;
-            if now < expires.unwrap_or(i64::MAX) - buffer_ms {
-                return Some(access.clone());
-            }
-        }
-    }
-
-    let oauth_provider = crate::provider::oauth::get(provider)?;
-
-    // Build OAuthCredentials for the refresh call
-    let oauth_creds = match &oauth_cred {
-        AuthCredential::Oauth {
-            access,
-            refresh,
-            expires,
-            enterprise_url,
-            ..
-        } => crate::provider::oauth::OAuthCredentials {
-            access: access.clone(),
-            refresh: refresh.clone().unwrap_or_default(),
-            expires: expires.unwrap_or(0),
-            enterprise_url: enterprise_url.clone(),
-            extra: std::collections::HashMap::new(),
-        },
-        _ => return None,
-    };
-
-    let new_creds = oauth_provider.refresh_token(&oauth_creds).await.ok()?;
-    let new_access = new_creds.access.clone();
-
-    // Store updated credentials under file lock
-    let result = modify_credential(provider, |_| {
-        Some(AuthCredential::Oauth {
-            access: new_creds.access.clone(),
-            refresh: Some(new_creds.refresh),
-            expires: Some(new_creds.expires),
-            enterprise_url: new_creds.enterprise_url,
-        })
-    });
-
-    match result {
-        Ok(_) => Some(new_access),
-        Err(_) => None,
-    }
 }

@@ -257,27 +257,11 @@ pub async fn start_agent_loop(
         );
     }
 
-    // Refresh OAuth token if expired (e.g. GitHub Copilot tokens live ~15 min).
-    // This covers both the first turn (token expired before rab started) and
-    // subsequent turns (token expired mid-session).
-    let fresh_oauth_key = {
-        let provider = app.current_provider.clone();
-        if crate::provider::oauth::is_built_in(&provider) {
-            crate::provider::auth::refresh_oauth_token(&provider).await
-        } else {
-            None
-        }
-    };
-
     let agent: &mut yoagent::agent::Agent = match &mut app.agent {
         Some(existing) => {
             // Reuse existing agent — messages are already correct from
             // agent.finish(). Compaction sync is handled separately by
             // handle_auto_compact / handle_compact_command.
-            // Update api_key in case the OAuth token was just refreshed.
-            if let Some(ref key) = fresh_oauth_key {
-                existing.api_key = key.clone();
-            }
             // Thinking level may have changed (cycle/settings) since this
             // agent was built; the wire level comes from the agent, not app.
             existing.thinking_level =
@@ -285,8 +269,7 @@ pub async fn start_agent_loop(
             existing
         }
         None => {
-            let fallback_key = fresh_oauth_key.as_deref().unwrap_or(&app.api_key);
-            app.agent = Some(build_fresh_agent(app, fallback_key, msgs));
+            app.agent = Some(build_fresh_agent(app, &app.api_key, msgs));
             // SAFETY: we just set app.agent to Some(...)
             app.agent.as_mut().unwrap()
         }

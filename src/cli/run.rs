@@ -406,22 +406,11 @@ pub async fn run_print(
     thinking_level: Option<&str>,
     json_output: bool,
 ) -> anyhow::Result<()> {
-    let mut api_key = resolved
+    let api_key = resolved
         .as_ref()
         .map(|r| r.api_key.clone())
         .or_else(|| auth.api_key("deepseek"))
         .unwrap_or_default();
-
-    // Refresh OAuth token if expired
-    let provider = resolved
-        .as_ref()
-        .map(|r| r.model_config.provider.as_str())
-        .unwrap_or("");
-    if api_key.is_empty() && crate::provider::oauth::is_built_in(provider) {
-        api_key = crate::provider::auth::refresh_oauth_token(provider)
-            .await
-            .unwrap_or(api_key);
-    }
 
     let mc = resolved
         .as_ref()
@@ -432,6 +421,10 @@ pub async fn run_print(
         .map(|r| r.rab_compat.clone())
         .unwrap_or_default();
     let thinking_map = resolved.as_ref().and_then(|r| r.thinking_map.clone());
+    let provider = resolved
+        .as_ref()
+        .map(|r| r.model_config.provider.as_str())
+        .unwrap_or("");
 
     // Print-mode equivalents of the TUI info commands (no LLM call).
     let local_command = match message.trim() {
