@@ -271,6 +271,22 @@ impl StreamProvider for RabOpenAiCompatProvider {
             debug!("memory recall: injected {count} entries");
         }
 
+        // 发送前守卫：read / MCP 等工具结果里的图片也计入上下文预算，
+        // 超限时拒绝本轮请求而不是静默丢弃。
+        let image_count: usize = config
+            .messages
+            .iter()
+            .map(|message| match message {
+                Message::User { content, .. } | Message::ToolResult { content, .. } => {
+                    crate::util::image::count_images(content)
+                }
+                _ => 0,
+            })
+            .sum();
+        if let Err(msg) = crate::util::image::check_context_image_budget(image_count) {
+            return Err(ProviderError::Other(msg));
+        }
+
         let model_config = config.model_config.as_ref().ok_or_else(|| {
             ProviderError::Other("ModelConfig required for OpenAI provider".into())
         })?;
@@ -1082,6 +1098,32 @@ mod tests {
                 Usage::default(),
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn stream_rejects_over_budget_tool_images_before_network() {
+        let (mut config, _mc) = test_config();
+        let images = (0..=crate::util::image::DEFAULT_MAX_IMAGES_PER_SESSION)
+            .map(|_| Content::Image {
+                data: "QUJD".into(),
+                mime_type: "image/png".into(),
+            })
+            .collect();
+        config.messages = vec![Message::ToolResult {
+            tool_call_id: "call_1".into(),
+            tool_name: "read".into(),
+            content: images,
+            is_error: false,
+            timestamp: 0,
+        }];
+
+        let provider = RabOpenAiCompatProvider::new(deepseek_compat());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let err = provider
+            .stream(config, tx, tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("超过上限"), "{err}");
     }
 
     #[test]

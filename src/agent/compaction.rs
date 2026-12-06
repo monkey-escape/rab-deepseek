@@ -638,7 +638,14 @@ fn serialize_conversation_inner(
         match msg {
             AgentMessage::Llm(m) => match m {
                 Message::User { content, .. } => {
-                    let text = content_text(content);
+                    let mut text = content_text(content);
+                    let images = crate::util::image::count_images(content);
+                    if images > 0 {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(&format!("[图片 {images} 张]"));
+                    }
                     if !text.is_empty() {
                         parts.push(format!("[User]: {}", text));
                     }
@@ -693,7 +700,14 @@ fn serialize_conversation_inner(
                 Message::ToolResult {
                     content, tool_name, ..
                 } => {
-                    let text = content_text(content);
+                    let mut text = content_text(content);
+                    let images = crate::util::image::count_images(content);
+                    if images > 0 {
+                        if !text.is_empty() {
+                            text.push(' ');
+                        }
+                        text.push_str(&format!("[图片 {images} 张]"));
+                    }
                     if !text.is_empty() {
                         let text = match tool_result_limit {
                             Some(limit) => truncate_for_summary(&text, limit),
@@ -1061,6 +1075,26 @@ mod tests {
         assert!(result.starts_with(&"a".repeat(1999)));
         assert!(result.contains('中'));
         assert!(result.contains("[... 1 more characters truncated]"));
+    }
+
+    #[test]
+    fn serialization_marks_images_without_base64() {
+        let message = AgentMessage::Llm(Message::User {
+            content: vec![
+                Content::Text {
+                    text: "看图".to_string(),
+                },
+                Content::Image {
+                    data: "QUJD".to_string(),
+                    mime_type: "image/png".to_string(),
+                },
+            ],
+            timestamp: 0,
+        });
+        let text = serialize_conversation_verbatim(&[message]);
+        assert!(text.contains("[图片 1 张]"), "{text}");
+        // 归档/摘要只保留图片数量，不写入 base64。
+        assert!(!text.contains("QUJD"), "{text}");
     }
 
     #[test]

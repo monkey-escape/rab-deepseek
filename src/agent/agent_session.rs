@@ -82,8 +82,6 @@ pub struct AgentSession {
     event_listeners: Vec<CompactionEventCallback>,
     /// Whether overflow recovery has already been attempted (prevents loops).
     overflow_recovery_attempted: bool,
-    /// Cancellation token for in-progress compaction (pi-compatible abort).
-    compaction_cancel: crate::extension::Cancel,
     /// Provider registry for resolving model cost configs per message (pi-style).
     registry: Option<Arc<ProviderRegistry>>,
 }
@@ -119,7 +117,6 @@ impl AgentSession {
             prompt_overhead_tokens: 0,
             event_listeners: Vec::new(),
             overflow_recovery_attempted: false,
-            compaction_cancel: crate::extension::Cancel::new(),
             registry: None,
         }
     }
@@ -271,12 +268,6 @@ impl AgentSession {
         &self.compaction_settings
     }
 
-    /// Abort any in-progress compaction (matching pi's `abortCompaction()`).
-    /// The cancellation will be picked up on the next `cancel.is_cancelled()` check.
-    pub fn abort_compaction(&self) {
-        self.compaction_cancel.cancel();
-    }
-
     /// Register a compaction lifecycle event listener.
     pub fn on_compaction_event(&mut self, callback: CompactionEventCallback) {
         self.event_listeners.push(callback);
@@ -294,7 +285,6 @@ impl AgentSession {
     /// (matches pi's _overflowRecoveryAttempted reset in message_start for user role).
     pub fn reset_overflow_recovery(&mut self) {
         self.overflow_recovery_attempted = false;
-        self.compaction_cancel = crate::extension::Cancel::new();
     }
 
     /// Check if a provider error indicates context overflow.
@@ -327,6 +317,21 @@ impl AgentSession {
     /// Consume and return the inner Session.
     pub fn into_session(self) -> Session {
         self.inner
+    }
+
+    /// 当前请求上下文中的图片数量（压缩后按摘要边界计算）。
+    pub fn context_image_count(&self) -> usize {
+        self.inner
+            .build_context()
+            .messages
+            .iter()
+            .map(|msg| match msg {
+                AgentMessage::Llm(
+                    Message::User { content, .. } | Message::ToolResult { content, .. },
+                ) => crate::util::image::count_images(content),
+                _ => 0,
+            })
+            .sum()
     }
 
     /// Flush is handled automatically by `Session` on every `append_message`.
@@ -410,7 +415,6 @@ impl AgentSession {
         self.last_model = None;
         self.last_thinking_level = String::new();
         self.last_active_tools = None;
-        self.compaction_cancel = crate::extension::Cancel::new();
     }
 
     /// Append a user message to the session (pi-compatible: persists immediately).
@@ -645,16 +649,9 @@ impl AgentSession {
             return Ok(None);
         }
 
-        self.compaction_cancel = crate::extension::Cancel::new();
-        let cancel = self.compaction_cancel.clone();
-
         self.emit_compaction_event(&CompactionEvent::Start {
             reason: reason.clone(),
         });
-
-        if cancel.is_cancelled() {
-            return Ok(None);
-        }
 
         let entries = self.inner.get_entries();
 

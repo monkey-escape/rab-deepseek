@@ -16,6 +16,10 @@ pub const DEFAULT_MAX_DIMENSION: u32 = 2000;
 pub const DEFAULT_MAX_BASE64_BYTES: usize = 4_718_592; // 4.5 * 1024 * 1024
 /// 读取前的原始文件上限：超过后直接报错，避免无谓的内存峰值。
 pub const DEFAULT_MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+/// 单条消息最多携带的图片数。
+pub const DEFAULT_MAX_IMAGES_PER_MESSAGE: usize = 8;
+/// 单次上下文保留的图片总数上限；压缩旧消息会释放额度。
+pub const DEFAULT_MAX_IMAGES_PER_SESSION: usize = 16;
 
 /// 已处理、可直接放入用户消息的图片附件。
 #[derive(Debug, Clone)]
@@ -83,10 +87,54 @@ pub fn load_image_attachment(path: &Path) -> anyhow::Result<ImageAttachment> {
 
 /// 按参数顺序加载全部图片；任一失败即整体失败（fail fast）。
 pub fn load_image_attachments(paths: &[String]) -> anyhow::Result<Vec<ImageAttachment>> {
+    if paths.len() > DEFAULT_MAX_IMAGES_PER_MESSAGE {
+        anyhow::bail!(
+            "单条消息最多附加 {} 张图片（当前 {} 张）",
+            DEFAULT_MAX_IMAGES_PER_MESSAGE,
+            paths.len()
+        );
+    }
     paths
         .iter()
         .map(|p| load_image_attachment(Path::new(p)))
         .collect()
+}
+
+/// 统计一组内容块中的图片数量。
+pub fn count_images(content: &[Content]) -> usize {
+    content
+        .iter()
+        .filter(|c| matches!(c, Content::Image { .. }))
+        .count()
+}
+
+/// 校验本轮图片是否超出保留策略；返回可直接展示的中文错误。
+pub fn check_image_budget(existing_in_context: usize, pending: usize) -> Result<(), String> {
+    if pending > DEFAULT_MAX_IMAGES_PER_MESSAGE {
+        return Err(format!(
+            "单条消息最多附加 {} 张图片（当前 {} 张）",
+            DEFAULT_MAX_IMAGES_PER_MESSAGE, pending
+        ));
+    }
+    if existing_in_context + pending > DEFAULT_MAX_IMAGES_PER_SESSION {
+        return Err(format!(
+            "上下文已有 {existing_in_context} 张图片，再附加 {pending} 张会超过上限 {}；\
+             请先用 /compact 压缩会话或新开会话",
+            DEFAULT_MAX_IMAGES_PER_SESSION
+        ));
+    }
+    Ok(())
+}
+
+/// 发送前守卫：工具结果（read / MCP）追加的图片同样计入上下文上限。
+pub fn check_context_image_budget(count: usize) -> Result<(), String> {
+    if count <= DEFAULT_MAX_IMAGES_PER_SESSION {
+        return Ok(());
+    }
+    Err(format!(
+        "上下文已有 {count} 张图片，超过上限 {}；请先 /compact 压缩会话或新开会话后再继续",
+        DEFAULT_MAX_IMAGES_PER_SESSION
+    ))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -351,5 +399,42 @@ mod tests {
     fn load_image_attachment_reports_missing_file() {
         let err = load_image_attachment(Path::new("/nonexistent/shot.png")).unwrap_err();
         assert!(err.to_string().contains("无法读取图片"));
+    }
+
+    #[test]
+    fn count_images_only_counts_image_blocks() {
+        let content = vec![
+            Content::Text {
+                text: "看图".into(),
+            },
+            Content::Image {
+                data: "QQ==".into(),
+                mime_type: "image/png".into(),
+            },
+            Content::Image {
+                data: "Qg==".into(),
+                mime_type: "image/jpeg".into(),
+            },
+        ];
+        assert_eq!(count_images(&content), 2);
+        assert_eq!(count_images(&[]), 0);
+    }
+
+    #[test]
+    fn image_budget_enforces_message_and_session_caps() {
+        assert!(check_image_budget(0, DEFAULT_MAX_IMAGES_PER_MESSAGE).is_ok());
+        assert!(check_image_budget(0, DEFAULT_MAX_IMAGES_PER_MESSAGE + 1).is_err());
+        assert!(check_image_budget(DEFAULT_MAX_IMAGES_PER_SESSION - 1, 1).is_ok());
+        let err = check_image_budget(DEFAULT_MAX_IMAGES_PER_SESSION, 1).unwrap_err();
+        assert!(err.contains("超过上限"));
+    }
+
+    #[test]
+    fn context_budget_rejects_only_above_session_cap() {
+        assert!(check_context_image_budget(0).is_ok());
+        assert!(check_context_image_budget(DEFAULT_MAX_IMAGES_PER_SESSION).is_ok());
+        let err = check_context_image_budget(DEFAULT_MAX_IMAGES_PER_SESSION + 1).unwrap_err();
+        assert!(err.contains("超过上限"), "{err}");
+        assert!(err.contains("compact"), "{err}");
     }
 }
