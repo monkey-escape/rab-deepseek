@@ -11,6 +11,11 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
+/// 过期判定的默认天数（0 表示禁用）。
+pub const DEFAULT_STALE_AFTER_DAYS: u64 = 90;
+
 /// 记忆作用域。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryScope {
@@ -50,7 +55,85 @@ pub struct MemoryEntry {
     pub updated_at: String,
     /// 可选正文，P1 不注入。
     pub body: String,
+    /// 可选过期时间（RFC3339）；过期后不再进入 active/recall/pinned。
+    pub expires_at: Option<String>,
+    /// 可选稳定性："stable" / "volatile"；volatile 召回时降权。
+    pub volatility: Option<String>,
     pub path: PathBuf,
+}
+
+impl MemoryEntry {
+    pub fn is_expired(&self) -> bool {
+        expires_at_in_past(self.expires_at.as_deref())
+    }
+
+    pub fn is_volatile(&self) -> bool {
+        self.volatility.as_deref() == Some("volatile")
+    }
+}
+
+fn expires_at_in_past(value: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|time| time.with_timezone(&chrono::Local) <= chrono::Local::now())
+        .unwrap_or(false)
+}
+
+/// 新增/更新条目时可选的 freshness 元数据。
+#[derive(Debug, Clone, Default)]
+pub struct MemoryMeta {
+    /// `None` 表示保留原值；`Some` 表示覆盖。
+    pub expires_at: Option<String>,
+    /// `None` 表示保留原值；`Some` 表示覆盖（stable / volatile）。
+    pub volatility: Option<String>,
+}
+
+/// 修订快照（不包含文件路径）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySnapshot {
+    pub description: String,
+    pub pinned: bool,
+    pub updated_at: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volatility: Option<String>,
+}
+
+impl From<&MemoryEntry> for MemorySnapshot {
+    fn from(entry: &MemoryEntry) -> Self {
+        Self {
+            description: entry.description.clone(),
+            pinned: entry.pinned,
+            updated_at: entry.updated_at.clone(),
+            body: entry.body.clone(),
+            expires_at: entry.expires_at.clone(),
+            volatility: entry.volatility.clone(),
+        }
+    }
+}
+
+/// 一条记忆修订记录（append-only JSONL）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRevision {
+    pub at: String,
+    /// create / update / pin / unpin / remove / prune
+    pub op: String,
+    /// global / project
+    pub scope: String,
+    /// 项目作用域对应的仓库路径。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub subject_key: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<MemorySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<MemorySnapshot>,
 }
 
 /// 全局 + 项目两个记忆目录。
@@ -58,6 +141,7 @@ pub struct MemoryEntry {
 pub struct MemoryStore {
     global_dir: PathBuf,
     project_dir: PathBuf,
+    project_root: PathBuf,
 }
 
 impl MemoryStore {
@@ -65,7 +149,13 @@ impl MemoryStore {
         Self {
             global_dir: agent_dir.join("memory"),
             project_dir: project_root.join(".rab").join("memory"),
+            project_root: project_root.to_path_buf(),
         }
+    }
+
+    /// 追加式修订日志；放在全局目录，避免进入项目 git。
+    pub fn history_path(&self) -> PathBuf {
+        self.global_dir.join("history.jsonl")
     }
 
     pub fn global_dir(&self) -> &Path {
@@ -113,6 +203,23 @@ impl MemoryStore {
         description: &str,
         pinned: bool,
     ) -> anyhow::Result<MemoryEntry> {
+        self.upsert_with_meta(
+            scope,
+            subject_key,
+            description,
+            pinned,
+            MemoryMeta::default(),
+        )
+    }
+
+    pub fn upsert_with_meta(
+        &self,
+        scope: MemoryScope,
+        subject_key: &str,
+        description: &str,
+        pinned: bool,
+        meta: MemoryMeta,
+    ) -> anyhow::Result<MemoryEntry> {
         let subject_key = subject_key.trim();
         let description = description.trim();
         if subject_key.is_empty() {
@@ -121,6 +228,16 @@ impl MemoryStore {
         if description.is_empty() {
             anyhow::bail!("描述不能为空");
         }
+        if let Some(ref value) = meta.expires_at
+            && chrono::DateTime::parse_from_rfc3339(value).is_err()
+        {
+            anyhow::bail!("expires_at 必须是 RFC3339 时间：{value}");
+        }
+        if let Some(ref value) = meta.volatility
+            && !matches!(value.as_str(), "stable" | "volatile")
+        {
+            anyhow::bail!("volatility 只能是 stable 或 volatile：{value}");
+        }
 
         let dir = scope.dir(self);
         fs::create_dir_all(dir)?;
@@ -128,6 +245,7 @@ impl MemoryStore {
         let existing = entries
             .iter()
             .find(|e| e.scope == scope && e.subject_key == subject_key);
+        let before = existing.cloned();
 
         let (name, path) = match existing {
             Some(e) => (e.name.clone(), e.path.clone()),
@@ -136,6 +254,16 @@ impl MemoryStore {
                 (slug.clone(), dir.join(format!("{slug}.md")))
             }
         };
+        // 显式元数据优先；否则保留未过期条目的设置。已过期条目更新内容时
+        // 默认清除过期时间，避免刚写入就再次不可见。
+        let expires_at = meta.expires_at.or_else(|| {
+            existing
+                .filter(|entry| !entry.is_expired())
+                .and_then(|entry| entry.expires_at.clone())
+        });
+        let volatility = meta
+            .volatility
+            .or_else(|| existing.and_then(|entry| entry.volatility.clone()));
         let entry = MemoryEntry {
             scope,
             name,
@@ -144,9 +272,16 @@ impl MemoryStore {
             pinned,
             updated_at: chrono::Local::now().to_rfc3339(),
             body: existing.map(|e| e.body.clone()).unwrap_or_default(),
+            expires_at,
+            volatility,
             path,
         };
         write_entry(&entry)?;
+        self.record_revision(
+            if before.is_some() { "update" } else { "create" },
+            before.as_ref(),
+            Some(&entry),
+        );
         Ok(entry)
     }
 
@@ -191,25 +326,164 @@ impl MemoryStore {
 
     /// 固定或取消固定一条记忆。
     pub fn set_pinned(&self, target: &str, pinned: bool) -> anyhow::Result<MemoryEntry> {
-        let mut entry = self.find(target)?;
+        let before = self.find(target)?;
+        let mut entry = before.clone();
         entry.pinned = pinned;
         entry.updated_at = chrono::Local::now().to_rfc3339();
         write_entry(&entry)?;
+        self.record_revision(
+            if pinned { "pin" } else { "unpin" },
+            Some(&before),
+            Some(&entry),
+        );
         Ok(entry)
     }
 
     /// 删除一条记忆，返回被删除的条目。
     pub fn remove(&self, target: &str) -> anyhow::Result<MemoryEntry> {
         let entry = self.find(target)?;
-        fs::remove_file(&entry.path)?;
+        self.remove_entry(&entry)?;
         Ok(entry)
     }
+
+    /// 删除指定条目文件（不做名称解析，供 prune 处理被覆盖条目）。
+    pub fn remove_entry(&self, entry: &MemoryEntry) -> anyhow::Result<()> {
+        self.remove_entry_with_op(entry, "remove")
+    }
+
+    /// 删除并指定修订操作名（`remove` 或 `prune`）。
+    pub fn remove_entry_with_op(&self, entry: &MemoryEntry, op: &str) -> anyhow::Result<()> {
+        fs::remove_file(&entry.path)?;
+        self.record_revision(op, Some(entry), None);
+        Ok(())
+    }
+
+    /// 列出修订记录（新到旧）。默认只看当前项目 + 全局。
+    pub fn revisions(
+        &self,
+        target: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<MemoryRevision>> {
+        let path = self.history_path();
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
+        let needle = target.map(|t| {
+            t.trim()
+                .trim_start_matches("global:")
+                .trim_start_matches("project:")
+                .to_lowercase()
+        });
+        let project = self.project_root.to_string_lossy();
+        let mut revisions: Vec<MemoryRevision> = content
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|revision: &MemoryRevision| {
+                revision.scope == "global" || revision.project.as_deref() == Some(project.as_ref())
+            })
+            .filter(|revision| {
+                needle.as_deref().is_none_or(|needle| {
+                    revision.name.to_lowercase() == needle
+                        || revision.subject_key.to_lowercase() == needle
+                })
+            })
+            .collect();
+        revisions.reverse();
+        revisions.truncate(limit.clamp(1, 100));
+        Ok(revisions)
+    }
+
+    /// 超过 `days` 天未更新的条目（`days = 0` 表示禁用）。
+    pub fn stale_entries(&self, days: u64, entries: &[MemoryEntry]) -> Vec<MemoryEntry> {
+        let now = chrono::Local::now();
+        entries
+            .iter()
+            .filter(|entry| {
+                // expires_at 与全局天数无关：已过期条目始终可被列出/清理。
+                if entry.is_expired() {
+                    return true;
+                }
+                if days == 0 {
+                    return false;
+                }
+                let Ok(updated) = chrono::DateTime::parse_from_rfc3339(&entry.updated_at) else {
+                    return false;
+                };
+                let age = now.signed_duration_since(updated.with_timezone(&chrono::Local));
+                age.num_days() >= days as i64
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn record_revision(&self, op: &str, before: Option<&MemoryEntry>, after: Option<&MemoryEntry>) {
+        let Some(reference) = after.or(before) else {
+            return;
+        };
+        let revision = MemoryRevision {
+            at: chrono::Local::now().to_rfc3339(),
+            op: op.to_string(),
+            scope: match reference.scope {
+                MemoryScope::Global => "global",
+                MemoryScope::Project => "project",
+            }
+            .to_string(),
+            project: match reference.scope {
+                MemoryScope::Project => Some(self.project_root.to_string_lossy().to_string()),
+                MemoryScope::Global => None,
+            },
+            subject_key: reference.subject_key.clone(),
+            name: reference.name.clone(),
+            before: before.map(MemorySnapshot::from),
+            after: after.map(MemorySnapshot::from),
+        };
+        if let Err(err) = self.append_revision(&revision) {
+            tracing::warn!(error = %err, "写入记忆修订记录失败");
+        }
+    }
+
+    fn append_revision(&self, revision: &MemoryRevision) -> anyhow::Result<()> {
+        const MAX_HISTORY_BYTES: u64 = 2 * 1024 * 1024;
+        fs::create_dir_all(&self.global_dir)?;
+        let path = self.history_path();
+        if fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_HISTORY_BYTES) {
+            let rotated = self.global_dir.join(format!(
+                "history.{}.jsonl",
+                chrono::Local::now().format("%Y%m%d%H%M%S")
+            ));
+            let _ = fs::rename(&path, rotated);
+        }
+        let mut line = serde_json::to_string(revision)?;
+        line.push('\n');
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        file.write_all(line.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// 条目距今天数；解析失败返回 None。
+pub fn age_days(entry: &MemoryEntry) -> Option<i64> {
+    let updated = chrono::DateTime::parse_from_rfc3339(&entry.updated_at).ok()?;
+    Some(
+        chrono::Local::now()
+            .signed_duration_since(updated.with_timezone(&chrono::Local))
+            .num_days(),
+    )
 }
 
 /// 按冲突规则挑选有效条目：项目覆盖全局，同层取最新，名称兜底排序。
 pub fn active_entries(entries: &[MemoryEntry]) -> Vec<MemoryEntry> {
     let mut best: HashMap<&str, &MemoryEntry> = HashMap::new();
     for entry in entries {
+        if entry.is_expired() {
+            continue;
+        }
         match best.get(entry.subject_key.as_str()) {
             None => {
                 best.insert(entry.subject_key.as_str(), entry);
@@ -239,6 +513,9 @@ pub struct RecallConfig {
     pub limit: usize,
     /// 注入内容的最大字符数；0 表示不限制。
     pub max_chars: usize,
+    /// 当前模型上下文窗口（token）；0 表示未知。
+    /// 用于把召回预算限制在上下文的约 10%。
+    pub context_window_tokens: usize,
 }
 
 impl Default for RecallConfig {
@@ -246,14 +523,40 @@ impl Default for RecallConfig {
         Self {
             limit: 4,
             max_chars: 2400,
+            context_window_tokens: 0,
         }
     }
 }
 
+impl RecallConfig {
+    /// 动态预算：`max_chars` 与上下文窗口约 10% 取较小值。
+    ///
+    /// token 与字符按 1:2 粗略换算，并保证至少 256 字符，避免小窗口下召回失效。
+    /// `max_chars = 0` 仍表示显式不限制。
+    pub fn effective_max_chars(&self) -> usize {
+        if self.max_chars == 0 {
+            return 0;
+        }
+        if self.context_window_tokens == 0 {
+            return self.max_chars;
+        }
+        let dynamic = (self.context_window_tokens / 10).saturating_mul(2).max(256);
+        self.max_chars.min(dynamic)
+    }
+
+    pub fn with_context_tokens(mut self, tokens: usize) -> Self {
+        self.context_window_tokens = tokens;
+        self
+    }
+}
+
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
+
 /// 从有效记忆中召回与查询相关的非 pinned 条目。
 ///
-/// DeepSeek 不提供 embeddings 接口，这里使用轻量关键词评分：
-/// ASCII 词（长度 ≥ 2）与中文二字组；同分时较新条目优先。
+/// DeepSeek 不提供 embeddings 接口，这里使用本地 BM25（ASCII 词 + 中文二字组），
+/// 零索引、零网络；同分时较新条目优先。快照由调用方固定。
 pub fn recall(entries: &[MemoryEntry], query: &str, config: &RecallConfig) -> Vec<MemoryEntry> {
     if config.limit == 0 {
         return Vec::new();
@@ -263,18 +566,88 @@ pub fn recall(entries: &[MemoryEntry], query: &str, config: &RecallConfig) -> Ve
         return Vec::new();
     }
 
-    let mut scored: Vec<(usize, &MemoryEntry)> = entries
+    struct Document<'a> {
+        entry: &'a MemoryEntry,
+        haystack: String,
+        term_freq: HashMap<String, usize>,
+        length: usize,
+    }
+
+    let documents: Vec<Document<'_>> = entries
         .iter()
         .filter(|entry| !entry.pinned && !entry.description.is_empty())
-        .map(|entry| (score_entry(entry, &query_tokens), entry))
-        .filter(|(score, _)| *score > 0)
+        .map(|entry| {
+            let haystack = format!(
+                "{} {} {} {}",
+                entry.description, entry.subject_key, entry.name, entry.body
+            )
+            .to_lowercase();
+            let tokens = tokenize(&haystack);
+            let mut term_freq: HashMap<String, usize> = HashMap::new();
+            for token in &tokens {
+                *term_freq.entry(token.clone()).or_insert(0) += 1;
+            }
+            Document {
+                entry,
+                haystack,
+                length: tokens.len(),
+                term_freq,
+            }
+        })
+        .collect();
+    if documents.is_empty() {
+        return Vec::new();
+    }
+
+    let total = documents.len() as f64;
+    let average_length =
+        documents.iter().map(|doc| doc.length as f64).sum::<f64>() / total.max(1.0);
+    let idf: HashMap<&str, f64> = query_tokens
+        .iter()
+        .map(|token| {
+            let df = documents
+                .iter()
+                .filter(|doc| doc.term_freq.contains_key(token))
+                .count() as f64;
+            let value = (1.0 + (total - df + 0.5) / (df + 0.5)).ln();
+            (token.as_str(), value)
+        })
+        .collect();
+    let phrase = query.trim().to_lowercase();
+
+    let mut scored: Vec<(f64, &MemoryEntry)> = documents
+        .iter()
+        .filter_map(|doc| {
+            let mut score = 0.0f64;
+            for token in &query_tokens {
+                let Some(&frequency) = doc.term_freq.get(token) else {
+                    continue;
+                };
+                let freq = frequency as f64;
+                let length_ratio = doc.length as f64 / average_length.max(1.0);
+                let denominator = freq + BM25_K1 * (1.0 - BM25_B + BM25_B * length_ratio);
+                score += idf[token.as_str()] * (freq * (BM25_K1 + 1.0)) / denominator;
+            }
+            if score <= 0.0 {
+                return None;
+            }
+            // 整句命中比零散词命中更可信。
+            if !phrase.is_empty() && doc.haystack.contains(&phrase) {
+                score += 1.0;
+            }
+            if doc.entry.is_volatile() {
+                score *= 0.75;
+            }
+            Some((score, doc.entry))
+        })
         .collect();
     scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
+        b.0.total_cmp(&a.0)
             .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
             .then_with(|| a.1.subject_key.cmp(&b.1.subject_key))
     });
 
+    let budget = config.effective_max_chars();
     let mut picked = Vec::new();
     let mut used = 0usize;
     for (_, entry) in scored {
@@ -282,7 +655,7 @@ pub fn recall(entries: &[MemoryEntry], query: &str, config: &RecallConfig) -> Ve
             break;
         }
         let cost = entry.description.chars().count() + 16;
-        if config.max_chars > 0 && used + cost > config.max_chars {
+        if budget > 0 && used + cost > budget {
             continue;
         }
         used += cost;
@@ -313,19 +686,6 @@ pub fn recall_block(
     }
     block.push_str("</memory-recall>");
     Some((block, picked.len()))
-}
-
-fn score_entry(entry: &MemoryEntry, query_tokens: &[String]) -> usize {
-    let haystack = format!(
-        "{} {} {} {}",
-        entry.description, entry.subject_key, entry.name, entry.body
-    )
-    .to_lowercase();
-    let hay_tokens = dedup_tokens(tokenize(&haystack));
-    query_tokens
-        .iter()
-        .filter(|token| hay_tokens.contains(*token))
-        .count()
 }
 
 /// 分词：ASCII 词（字母/数字/下划线/连字符，长度 ≥ 2）+ 中文二字组。
@@ -387,7 +747,7 @@ fn dedup_tokens(tokens: Vec<String>) -> Vec<String> {
 pub fn render_pinned(entries: &[MemoryEntry], budget_chars: usize) -> Option<String> {
     let pinned: Vec<&MemoryEntry> = entries
         .iter()
-        .filter(|e| e.pinned && !e.description.is_empty())
+        .filter(|e| e.pinned && !e.description.is_empty() && !e.is_expired())
         .collect();
     if pinned.is_empty() {
         return None;
@@ -441,10 +801,26 @@ pub fn format_list(entries: &[MemoryEntry]) -> String {
     for entry in entries {
         let scope = entry.scope.label();
         let pin = if entry.pinned { " [已固定]" } else { "" };
+        let expired = if entry.is_expired() {
+            " [已过期]"
+        } else {
+            ""
+        };
+        let volatile = if entry.is_volatile() {
+            " [volatile]"
+        } else {
+            ""
+        };
         text.push_str(&format!(
-            "- [{scope}] {}{pin}\n  键：{}\n  说明：{}\n",
+            "- [{scope}] {}{pin}{expired}{volatile}\n  键：{}\n  说明：{}\n",
             entry.name, entry.subject_key, entry.description
         ));
+        if let Some(ref expires_at) = entry.expires_at {
+            text.push_str(&format!("  过期时间：{expires_at}\n"));
+        }
+        if let Some(ref volatility) = entry.volatility {
+            text.push_str(&format!("  稳定性：{volatility}\n"));
+        }
     }
     text.trim_end().to_string()
 }
@@ -460,6 +836,8 @@ fn parse_entry(path: &Path, scope: MemoryScope) -> Result<MemoryEntry, String> {
     let mut subject_key: Option<String> = None;
     let mut pinned = false;
     let mut updated_at: Option<String> = None;
+    let mut expires_at: Option<String> = None;
+    let mut volatility: Option<String> = None;
 
     for line in frontmatter.lines() {
         let Some((key, value)) = line.split_once(':') else {
@@ -472,6 +850,8 @@ fn parse_entry(path: &Path, scope: MemoryScope) -> Result<MemoryEntry, String> {
             "subject_key" => subject_key = Some(value),
             "pinned" => pinned = matches!(value.as_str(), "true" | "yes" | "1"),
             "updated_at" => updated_at = Some(value),
+            "expires_at" => expires_at = Some(value).filter(|v| !v.trim().is_empty()),
+            "volatility" => volatility = Some(value).filter(|v| !v.trim().is_empty()),
             _ => {}
         }
     }
@@ -495,6 +875,8 @@ fn parse_entry(path: &Path, scope: MemoryScope) -> Result<MemoryEntry, String> {
         pinned,
         updated_at: updated_at.unwrap_or_default(),
         body: body.trim().to_string(),
+        expires_at,
+        volatility,
         path: path.to_path_buf(),
     })
 }
@@ -536,11 +918,23 @@ fn write_entry(entry: &MemoryEntry) -> anyhow::Result<()> {
     }
     let mut content = String::new();
     content.push_str("---\n");
-    content.push_str(&format!("name: {}\n", entry.name));
-    content.push_str(&format!("description: {}\n", entry.description));
-    content.push_str(&format!("subject_key: {}\n", entry.subject_key));
+    content.push_str(&format!("name: {}\n", frontmatter_scalar(&entry.name)));
+    content.push_str(&format!(
+        "description: {}\n",
+        frontmatter_scalar(&entry.description)
+    ));
+    content.push_str(&format!(
+        "subject_key: {}\n",
+        frontmatter_scalar(&entry.subject_key)
+    ));
     content.push_str(&format!("pinned: {}\n", entry.pinned));
     content.push_str(&format!("updated_at: {}\n", entry.updated_at));
+    if let Some(ref expires_at) = entry.expires_at {
+        content.push_str(&format!("expires_at: {}\n", frontmatter_scalar(expires_at)));
+    }
+    if let Some(ref volatility) = entry.volatility {
+        content.push_str(&format!("volatility: {}\n", frontmatter_scalar(volatility)));
+    }
     content.push_str("---\n");
     if !entry.body.is_empty() {
         content.push('\n');
@@ -549,6 +943,27 @@ fn write_entry(entry: &MemoryEntry) -> anyhow::Result<()> {
     }
     fs::write(&entry.path, content)?;
     Ok(())
+}
+
+/// 把 frontmatter 标量压成单行：换行/控制字符折叠为空格。
+///
+/// frontmatter 按行解析，值里出现 `\n` 会让下一条字段错位；
+/// 描述性文本不需要保留原始换行，因此写入前统一折叠。
+fn frontmatter_scalar(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut pending_space = false;
+    for ch in value.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// 仅保留文件名安全字符的 slug。
@@ -597,6 +1012,70 @@ mod tests {
     }
 
     #[test]
+    fn freshness_roundtrip_and_expiry_filtering() {
+        let (_root, _agent, store) = store();
+        let past = (chrono::Local::now() - chrono::Duration::days(1)).to_rfc3339();
+        store
+            .upsert_with_meta(
+                MemoryScope::Project,
+                "temp.fact",
+                "这是一条临时事实",
+                true,
+                MemoryMeta {
+                    expires_at: Some(past.clone()),
+                    volatility: Some("volatile".to_string()),
+                },
+            )
+            .unwrap();
+
+        let (all, _) = store.load_all();
+        let entry = all.iter().find(|e| e.subject_key == "temp.fact").unwrap();
+        assert_eq!(entry.expires_at.as_deref(), Some(past.as_str()));
+        assert_eq!(entry.volatility.as_deref(), Some("volatile"));
+        assert!(entry.is_expired());
+        assert!(store.active().is_empty(), "过期条目不应进入 active");
+        assert!(render_pinned(&all, 0).is_none(), "过期 pinned 也不应注入");
+        assert_eq!(
+            store.stale_entries(0, &all).len(),
+            1,
+            "过期条目必须能被 stale 列出"
+        );
+    }
+
+    #[test]
+    fn volatile_entries_rank_below_stable() {
+        let (_root, _agent, store) = store();
+        store
+            .upsert_with_meta(
+                MemoryScope::Project,
+                "deploy.stable",
+                "部署区域说明",
+                false,
+                MemoryMeta {
+                    volatility: Some("stable".to_string()),
+                    ..MemoryMeta::default()
+                },
+            )
+            .unwrap();
+        store
+            .upsert_with_meta(
+                MemoryScope::Project,
+                "deploy.volatile",
+                "部署区域说明",
+                false,
+                MemoryMeta {
+                    volatility: Some("volatile".to_string()),
+                    ..MemoryMeta::default()
+                },
+            )
+            .unwrap();
+
+        let hits = recall(&store.active(), "部署区域", &RecallConfig::default());
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].subject_key, "deploy.stable");
+    }
+
+    #[test]
     fn write_and_parse_roundtrip() {
         let (_root, _agent, store) = store();
         let entry = store
@@ -616,6 +1095,24 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].description, "本项目部署到 eu-central-1");
         assert!(entries[0].pinned);
+    }
+
+    #[test]
+    fn multiline_description_is_flattened_and_still_parses() {
+        let (_root, _agent, store) = store();
+        store
+            .upsert(
+                MemoryScope::Project,
+                "project.deploy_region",
+                "第一行\n第二行\r\n第三行",
+                false,
+            )
+            .unwrap();
+
+        let (entries, warnings) = store.load_all();
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].description, "第一行 第二行 第三行");
     }
 
     #[test]
@@ -803,6 +1300,60 @@ mod tests {
     }
 
     #[test]
+    fn bm25_ranks_rarer_term_above_common_term() {
+        let (_root, _agent, store) = store();
+        store
+            .upsert(
+                MemoryScope::Project,
+                "deploy.generic",
+                "部署流程说明",
+                false,
+            )
+            .unwrap();
+        store
+            .upsert(
+                MemoryScope::Project,
+                "deploy.region",
+                "部署到 eu-central-1",
+                false,
+            )
+            .unwrap();
+        let hits = recall(
+            &store.active(),
+            "部署 eu-central-1",
+            &RecallConfig::default(),
+        );
+        assert_eq!(hits[0].subject_key, "deploy.region");
+    }
+
+    #[test]
+    fn recall_budget_scales_with_context_window() {
+        let base = RecallConfig::default();
+        assert_eq!(base.effective_max_chars(), 2400);
+        assert_eq!(
+            base.clone()
+                .with_context_tokens(8_000)
+                .effective_max_chars(),
+            1600
+        );
+        assert_eq!(
+            base.clone()
+                .with_context_tokens(1_000_000)
+                .effective_max_chars(),
+            2400
+        );
+        assert_eq!(
+            RecallConfig {
+                limit: 4,
+                max_chars: 0,
+                context_window_tokens: 8_000,
+            }
+            .effective_max_chars(),
+            0
+        );
+    }
+
+    #[test]
     fn recall_excludes_pinned_entries() {
         let (_root, _agent, store) = store();
         store
@@ -837,6 +1388,7 @@ mod tests {
             &RecallConfig {
                 limit: 2,
                 max_chars: 0,
+                context_window_tokens: 0,
             },
         );
         assert_eq!(hits.len(), 2);
@@ -847,6 +1399,7 @@ mod tests {
             &RecallConfig {
                 limit: 4,
                 max_chars: 20,
+                context_window_tokens: 0,
             },
         );
         assert!(tiny.len() <= 1, "预算过小时应只保留少量条目");

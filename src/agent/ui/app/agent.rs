@@ -156,13 +156,15 @@ pub fn build_fresh_agent(
         if limit == 0 {
             None
         } else {
-            Some(crate::provider::openai_compat::MemoryRecall {
-                store: crate::memory::MemoryStore::new(&app.cwd, &app.agent_dir),
-                config: crate::memory::RecallConfig {
+            let store = crate::memory::MemoryStore::new(&app.cwd, &app.agent_dir);
+            Some(crate::provider::openai_compat::MemoryRecall::new(
+                &store,
+                crate::memory::RecallConfig {
                     limit,
                     max_chars: app.settings.memory_recall_max_chars(),
+                    context_window_tokens: mc.context_window as usize,
                 },
-            })
+            ))
         }
     };
 

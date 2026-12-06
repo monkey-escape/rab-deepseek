@@ -7,6 +7,7 @@ pub mod file_mutation_queue;
 pub mod memory_cmd;
 pub mod read;
 pub mod remember;
+pub mod session_search;
 pub mod write;
 
 // Re-export centralized path utilities for backward compatibility.
@@ -16,13 +17,7 @@ use std::path::Path;
 
 /// Format a byte count into a human-readable string (e.g. "1.5KB", "2.0MB").
 pub(crate) fn format_size(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{}B", bytes)
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1}KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1}MB", bytes as f64 / (1024.0 * 1024.0))
-    }
+    crate::util::truncate::format_size(bytes)
 }
 
 /// Wrap a styled path string in an OSC 8 hyperlink if the terminal supports it.

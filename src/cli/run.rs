@@ -102,7 +102,7 @@ pub fn build_session(
                     let resolved_cwd = std::path::Path::new(session_cwd);
                     if resolved_cwd != cwd {
                         eprintln!("Warning: session from different project: {}", session_cwd);
-                        eprintln!("Use --fork to fork it into the current directory.");
+                        eprintln!("使用 --fork 将其 fork 到当前目录。");
                     }
                 }
                 let path = resolved.path().to_path_buf();
@@ -168,6 +168,7 @@ pub fn build_builtin_extension(
     builtin_ext
         .with_bash_options(bash_options)
         .with_memory_proactive(settings.memory_proactive().to_string())
+        .with_memory_stale_days(settings.memory_stale_after_days())
         .with_image_support(supports_images)
 }
 
@@ -175,12 +176,18 @@ pub fn build_builtin_extension(
 pub async fn build_extensions(
     cwd: &std::path::Path,
     agent_dir: &std::path::Path,
+    settings: &Settings,
 ) -> Vec<Box<dyn Extension>> {
     let mut extensions: Vec<Box<dyn Extension>> = Vec::new();
 
     let file_search_ext =
         crate::extensions::file_search::FileSearchExtension::new(cwd.to_path_buf());
     extensions.push(Box::new(file_search_ext));
+
+    match crate::extensions::web::WebExtension::new(settings) {
+        Ok(web_ext) => extensions.push(Box::new(web_ext)),
+        Err(err) => eprintln!("warning: web 工具未启用：{err}"),
+    }
 
     let mcp_ext = crate::extensions::mcp::McpExtension::from_cwd(cwd);
     mcp_ext.restore_cache().await;
@@ -228,7 +235,7 @@ pub fn rebuild_extensions(
 
     // Delegate to the async builder for all other extensions.
     let handle = tokio::runtime::Handle::current();
-    for ext in handle.block_on(build_extensions(cwd, agent_dir)) {
+    for ext in handle.block_on(build_extensions(cwd, agent_dir, settings)) {
         extensions.push(ext);
     }
 
@@ -426,22 +433,27 @@ pub async fn run_print(
             eprintln!("note: {}: {}", image.path.display(), hint);
         }
     }
-    // 每轮尾部召回：存储指向会话 cwd，预算来自 settings。
+    // 会话级召回快照：避免中途记忆变更改写历史消息前缀。
     let memory_recall = {
         let limit = settings.memory_recall_limit();
         if limit == 0 {
             None
         } else {
-            Some(crate::provider::openai_compat::MemoryRecall {
-                store: crate::memory::MemoryStore::new(
-                    agent_session.cwd(),
-                    &crate::cli::args::get_agent_dir(),
-                ),
-                config: crate::memory::RecallConfig {
+            let store = crate::memory::MemoryStore::new(
+                agent_session.cwd(),
+                &crate::cli::args::get_agent_dir(),
+            );
+            Some(crate::provider::openai_compat::MemoryRecall::new(
+                &store,
+                crate::memory::RecallConfig {
                     limit,
                     max_chars: settings.memory_recall_max_chars(),
+                    context_window_tokens: resolved
+                        .as_ref()
+                        .map(|r| r.model_config.context_window as usize)
+                        .unwrap_or(0),
                 },
-            })
+            ))
         }
     };
 
@@ -467,25 +479,41 @@ pub async fn run_print(
 
     // Print-mode equivalents of the TUI info commands (no LLM call).
     let trimmed_message = message.trim();
-    let local_command = if trimmed_message == "/cache-stats" {
-        Some(crate::agent::session::format_cache_stats(
+    let mut local_command: Option<String> = None;
+    let mut local_error: Option<String> = None;
+    if trimmed_message == "/cache-stats" {
+        local_command = Some(crate::agent::session::format_cache_stats(
             agent_session.session(),
             Some(&registry),
-        ))
+        ));
     } else if trimmed_message == "/session" {
-        Some(crate::agent::session::format_session_info(
+        local_command = Some(crate::agent::session::format_session_info(
             agent_session.session(),
-        ))
+        ));
     } else if trimmed_message == "/memory" || trimmed_message.starts_with("/memory ") {
         let cwd = std::env::current_dir().unwrap_or_default();
         let store = crate::memory::MemoryStore::new(&cwd, &crate::cli::args::get_agent_dir());
         let args = trimmed_message.strip_prefix("/memory").unwrap_or("").trim();
-        Some(crate::builtin::memory_cmd::execute(&store, args)?)
-    } else {
-        None
-    };
-    if local_command.is_some() && !images.is_empty() {
-        anyhow::bail!("本地命令不接受 --image；请把图片附加给模型消息。");
+        match crate::builtin::memory_cmd::execute(&store, args, settings.memory_stale_after_days())
+        {
+            Ok(output) => local_command = Some(output),
+            Err(e) => local_error = Some(e.to_string()),
+        }
+    }
+
+    let is_local = local_command.is_some() || local_error.is_some();
+    if is_local && !images.is_empty() {
+        let msg = "本地命令不接受 --image；请把图片附加给模型消息。";
+        if json_output {
+            crate::cli::print_mode::emit_local_json_error(&model, provider, msg)?;
+        }
+        anyhow::bail!(msg);
+    }
+    if let Some(err) = local_error {
+        if json_output {
+            crate::cli::print_mode::emit_local_json_error(&model, provider, &err)?;
+        }
+        return Err(anyhow::anyhow!(err));
     }
     if let Some(output) = local_command {
         if json_output {

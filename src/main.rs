@@ -43,17 +43,27 @@ async fn main() -> anyhow::Result<()> {
                     i += 1;
                     if i < raw_args.len() {
                         opts.provider = Some(raw_args[i].clone());
+                    } else {
+                        eprintln!("error: 参数 --provider 缺少取值");
+                        std::process::exit(2);
                     }
                 }
                 "--path" => {
                     i += 1;
                     if i < raw_args.len() {
                         opts.path = Some(raw_args[i].clone());
+                    } else {
+                        eprintln!("error: 参数 --path 缺少取值");
+                        std::process::exit(2);
                     }
                 }
                 "--add-new" => opts.add_new = true,
                 "--dry-run" => opts.dry_run = true,
-                other => eprintln!("sync-models: ignoring unknown argument '{other}'"),
+                other => {
+                    eprintln!("error: sync-models 未知参数：{other}");
+                    eprintln!("运行 `rab sync-models --dry-run` 或查看 README 了解可用参数。");
+                    std::process::exit(2);
+                }
             }
             i += 1;
         }
@@ -62,6 +72,14 @@ async fn main() -> anyhow::Result<()> {
 
     // Parse CLI arguments
     let args = rab::cli::args::parse_args(&raw_args[1..]);
+
+    if !args.cli_errors.is_empty() {
+        for err in &args.cli_errors {
+            eprintln!("error: {err}");
+        }
+        eprintln!("运行 `rab --help` 查看可用参数。");
+        std::process::exit(2);
+    }
 
     let cwd = std::env::current_dir()?;
 
@@ -154,7 +172,7 @@ async fn main() -> anyhow::Result<()> {
         &settings,
         supports_images,
     );
-    let mut extensions = run::build_extensions(&cwd, &agent_dir).await;
+    let mut extensions = run::build_extensions(&cwd, &agent_dir, &settings).await;
     extensions.insert(0, Box::new(builtin_ext));
 
     // Load context files

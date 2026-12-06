@@ -9,6 +9,7 @@ use crate::builtin::edit::{EditOperations, make_edit_tool};
 use crate::builtin::memory_cmd::MemoryCommand;
 use crate::builtin::read::{ReadOperations, make_read_tool};
 use crate::builtin::remember::make_remember_tool;
+use crate::builtin::session_search::make_session_search_tool;
 use crate::builtin::write::{WriteOperations, make_write_tool};
 use crate::extension::{Extension, SlashCommand, ToolDefinition};
 
@@ -47,6 +48,8 @@ pub struct BuiltinExtension {
     agent_dir: PathBuf,
     /// 模型自主记忆策略：ask / auto / off。
     memory_proactive: String,
+    /// 记忆过期判定天数（0 关闭）。
+    memory_stale_after_days: u64,
     /// 当前模型是否支持图片输入。
     supports_images: bool,
     read_operations: Arc<dyn ReadOperations>,
@@ -70,6 +73,7 @@ impl BuiltinExtension {
             cwd: options.cwd,
             agent_dir: crate::cli::args::get_agent_dir(),
             memory_proactive: "ask".to_string(),
+            memory_stale_after_days: crate::memory::DEFAULT_STALE_AFTER_DAYS,
             supports_images: options.supports_images,
             read_operations: options.read_operations,
             write_operations: options.write_operations,
@@ -83,6 +87,12 @@ impl BuiltinExtension {
     /// 设置模型自主记忆策略（ask / auto / off）。
     pub fn with_memory_proactive(mut self, proactive: impl Into<String>) -> Self {
         self.memory_proactive = proactive.into();
+        self
+    }
+
+    /// 设置记忆过期判定天数（0 关闭）。
+    pub fn with_memory_stale_days(mut self, days: u64) -> Self {
+        self.memory_stale_after_days = days;
         self
     }
 
@@ -160,6 +170,10 @@ impl Extension for BuiltinExtension {
         crate::extension::ExtensionDefault::Builtin
     }
 
+    fn set_image_support(&mut self, supports_images: bool) {
+        self.supports_images = supports_images;
+    }
+
     fn tools(&self) -> Vec<ToolDefinition> {
         let mut tools = vec![
             make_read_tool(
@@ -175,6 +189,7 @@ impl Extension for BuiltinExtension {
                 self.bash_options.command_prefix.clone(),
                 self.bash_options.operations.clone(),
             ),
+            make_session_search_tool(self.cwd.clone()),
         ];
         if let Some(remember) = make_remember_tool(
             self.cwd.clone(),
@@ -191,7 +206,11 @@ impl Extension for BuiltinExtension {
         commands.push(SlashCommand {
             name: "memory".to_string(),
             description: "管理长期记忆（列出/添加/固定/删除）".to_string(),
-            handler: Box::new(MemoryCommand::new(self.cwd.clone(), self.agent_dir.clone())),
+            handler: Box::new(MemoryCommand::new(
+                self.cwd.clone(),
+                self.agent_dir.clone(),
+                self.memory_stale_after_days,
+            )),
         });
         commands
     }

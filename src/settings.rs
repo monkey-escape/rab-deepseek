@@ -65,12 +65,38 @@ pub struct ProviderRetryConfig {
     pub max_retry_delay_ms: Option<u64>,
 }
 
-/// Warning toggles (pi's `warnings` block).
+/// Web tools configuration (fetch + search).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct WarningConfig {
+pub struct WebConfig {
+    /// Search backend: "searxng", "brave", "tavily" or "firecrawl".
+    /// Unset auto-detects from environment variables.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub anthropic_extra_usage: Option<bool>,
+    pub search_backend: Option<String>,
+
+    /// SearXNG base URL (JSON format must be enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_url: Option<String>,
+
+    /// Fetch engine: "local" (default) or "firecrawl".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_engine: Option<String>,
+
+    /// Firecrawl API base URL (cloud default: https://api.firecrawl.dev).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firecrawl_base_url: Option<String>,
+
+    /// Request timeout in seconds (default 20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+
+    /// Maximum downloaded bytes per page (default 5 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+
+    /// Allow fetching loopback/private addresses (default false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_private_hosts: Option<bool>,
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────
@@ -139,8 +165,14 @@ impl_deep_merge!(ProviderRetryConfig, {
     max_retry_delay_ms => merge_opt,
 });
 
-impl_deep_merge!(WarningConfig, {
-    anthropic_extra_usage => merge_opt,
+impl_deep_merge!(WebConfig, {
+    search_backend => merge_opt,
+    search_url => merge_opt,
+    fetch_engine => merge_opt,
+    firecrawl_base_url => merge_opt,
+    timeout_seconds => merge_opt,
+    max_bytes => merge_opt,
+    allow_private_hosts => merge_opt,
 });
 
 // ── Extensions Config ──────────────────────────────────────────
@@ -251,6 +283,19 @@ pub struct Settings {
     )]
     pub memory_recall_max_chars: Option<usize>,
 
+    /// 记忆过期判定天数（默认 90，0 关闭）。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "memoryStaleAfterDays"
+    )]
+    pub memory_stale_after_days: Option<u64>,
+
+    // ── Web tools ──────────────────────────────────────────────────
+    /// `web_fetch` / `web_search` configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<WebConfig>,
+
     // ── Model cycling ──────────────────────────────────────────────
     /// Model patterns for cycling (same format as --models CLI flag).
     #[serde(
@@ -309,9 +354,6 @@ pub struct Settings {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetryConfig>,
-
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub warnings: Option<WarningConfig>,
 
     // ── Extensions ─────────────────────────────────────────────────
     /// Extension enable/disable overrides (managed by /extensions command).
@@ -543,6 +585,8 @@ impl Settings {
             memory_pinned_budget_chars: m!(memory_pinned_budget_chars),
             memory_recall_limit: m!(memory_recall_limit),
             memory_recall_max_chars: m!(memory_recall_max_chars),
+            memory_stale_after_days: m!(memory_stale_after_days),
+            web: n!(web),
             enabled_models: m!(enabled_models),
             quiet_startup: m!(quiet_startup),
             collapse_changelog: m!(collapse_changelog),
@@ -559,7 +603,6 @@ impl Settings {
             default_project_trust: m!(default_project_trust),
             terminal: n!(terminal),
             retry: n!(retry),
-            warnings: n!(warnings),
             http_idle_timeout_ms: m!(http_idle_timeout_ms),
             modified_fields: HashSet::new(),
         }
@@ -664,6 +707,12 @@ impl Settings {
     /// 每轮召回注入的最大字符数（0 表示不限制）。
     pub fn memory_recall_max_chars(&self) -> usize {
         self.memory_recall_max_chars.unwrap_or(2400)
+    }
+
+    /// 记忆过期判定天数（默认 90，0 关闭）。
+    pub fn memory_stale_after_days(&self) -> u64 {
+        self.memory_stale_after_days
+            .unwrap_or(crate::memory::DEFAULT_STALE_AFTER_DAYS)
     }
 }
 
@@ -999,6 +1048,32 @@ mod tests {
         assert_eq!(c.enabled, Some(false)); // project wins
         assert_eq!(c.reserve_tokens, Some(16000)); // from global, preserved
         assert_eq!(c.keep_recent_tokens, Some(20000)); // from global, preserved
+    }
+
+    #[test]
+    fn test_merge_nested_web_field_by_field() {
+        let global = Settings {
+            web: Some(WebConfig {
+                search_backend: Some("searxng".into()),
+                search_url: Some("http://127.0.0.1:8080".into()),
+                timeout_seconds: Some(30),
+                ..WebConfig::default()
+            }),
+            ..Settings::default()
+        };
+        let project = Settings {
+            web: Some(WebConfig {
+                search_backend: Some("brave".into()),
+                ..WebConfig::default()
+            }),
+            ..Settings::default()
+        };
+
+        let merged = Settings::merge(global, project);
+        let web = merged.web.unwrap();
+        assert_eq!(web.search_backend.as_deref(), Some("brave"));
+        assert_eq!(web.search_url.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(web.timeout_seconds, Some(30));
     }
 
     #[test]
@@ -1456,18 +1531,6 @@ mod tests {
         let p = r.provider.unwrap();
         assert_eq!(p.timeout_ms, Some(60000));
         assert_eq!(p.max_retries, Some(2));
-    }
-
-    #[test]
-    fn test_deserialize_warnings_config() {
-        let json = serde_json::json!({
-            "warnings": {
-                "anthropicExtraUsage": false
-            }
-        });
-        let s: Settings = serde_json::from_value(json).unwrap();
-        let w = s.warnings.unwrap();
-        assert_eq!(w.anthropic_extra_usage, Some(false));
     }
 
     #[test]

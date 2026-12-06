@@ -36,6 +36,19 @@ enum PrefixOutcome {
     Rewrite,
 }
 
+/// Detailed observation for cache diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrefixObservation {
+    outcome: PrefixOutcome,
+    /// For `Rewrite`: first changed message/tools description.
+    change: Option<String>,
+    /// Short content hash of messages + tools.
+    hash_short: String,
+    message_count: usize,
+    message_bytes: usize,
+    tool_count: usize,
+}
+
 /// Tracks request prefixes (`messages` + `tools`) across calls on one
 /// provider instance and classifies each new prefix. Comparison is
 /// structural (whole message values, in order) rather than string-prefix
@@ -52,23 +65,30 @@ struct PrefixGuard {
 }
 
 impl PrefixGuard {
+    #[cfg(test)]
     fn observe(
         &mut self,
         messages: &[serde_json::Value],
         tools: &serde_json::Value,
     ) -> PrefixOutcome {
+        self.observe_detailed(messages, tools).outcome
+    }
+
+    fn observe_detailed(
+        &mut self,
+        messages: &[serde_json::Value],
+        tools: &serde_json::Value,
+    ) -> PrefixObservation {
         let tools_canon = serde_json::to_string(tools).unwrap_or_default();
+        let messages_canon = serde_json::to_string(messages).unwrap_or_default();
         let mut hasher = Sha256::new();
         hasher.update(tools_canon.as_bytes());
         hasher.update(b"\n");
-        hasher.update(
-            serde_json::to_string(messages)
-                .unwrap_or_default()
-                .as_bytes(),
-        );
+        hasher.update(messages_canon.as_bytes());
         let hash: [u8; 32] = hasher.finalize().into();
 
-        let tools_unchanged = self.last_tools.as_deref() == Some(tools_canon.as_str());
+        let tools_changed = self.last_tools.as_deref() != Some(tools_canon.as_str());
+        let tools_unchanged = !tools_changed;
         let outcome = match &self.last_messages {
             None => PrefixOutcome::First,
             Some(last) if tools_unchanged && messages == last.as_slice() => PrefixOutcome::Same,
@@ -82,13 +102,75 @@ impl PrefixGuard {
             _ if self.seen_hashes.contains(&hash) => PrefixOutcome::Return,
             _ => PrefixOutcome::Rewrite,
         };
+        let change = (outcome == PrefixOutcome::Rewrite)
+            .then(|| {
+                self.last_messages
+                    .as_ref()
+                    .and_then(|last| describe_prefix_change(last, messages, tools_changed))
+            })
+            .flatten();
+        let observation = PrefixObservation {
+            outcome,
+            change,
+            hash_short: short_hash(&hash),
+            message_count: messages.len(),
+            message_bytes: messages_canon.len(),
+            tool_count: tools.as_array().map(Vec::len).unwrap_or(0),
+        };
+
         if self.seen_hashes.len() >= 64 {
             self.seen_hashes.clear();
         }
         self.seen_hashes.insert(hash);
         self.last_messages = Some(messages.to_vec());
         self.last_tools = Some(tools_canon);
-        outcome
+        observation
+    }
+}
+
+/// First changed element between the previous and current request prefix.
+fn describe_prefix_change(
+    previous: &[serde_json::Value],
+    current: &[serde_json::Value],
+    tools_changed: bool,
+) -> Option<String> {
+    if tools_changed {
+        return Some("tools 变化".to_string());
+    }
+    for (index, (old, new)) in previous.iter().zip(current).enumerate() {
+        if old != new {
+            let role = new
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            let old_bytes = serde_json::to_string(old).map(|s| s.len()).unwrap_or(0);
+            let new_bytes = serde_json::to_string(new).map(|s| s.len()).unwrap_or(0);
+            return Some(format!(
+                "message[{index}] role={role} 变化（{old_bytes}→{new_bytes} 字节）"
+            ));
+        }
+    }
+    if current.len() < previous.len() {
+        return Some(format!(
+            "历史被截断（{}→{} 条消息）",
+            previous.len(),
+            current.len()
+        ));
+    }
+    None
+}
+
+fn short_hash(hash: &[u8; 32]) -> String {
+    hash[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// 缓存命中率（按 prompt token 计，0 表示没有可比较的输入）。
+fn cache_hit_ratio(cache_read: u64, cache_miss: u64) -> f64 {
+    let total = cache_read.saturating_add(cache_miss);
+    if total == 0 {
+        0.0
+    } else {
+        cache_read as f64 * 100.0 / total as f64
     }
 }
 
@@ -117,11 +199,24 @@ pub struct RabOpenAiCompatProvider {
     prefix_guard: Mutex<PrefixGuard>,
 }
 
-/// 自动召回配置：记忆存储 + 预算。
+/// 自动召回配置：会话开始时的记忆快照 + 预算。
+///
+/// 快照保证同一会话内历史召回结果不变，避免中途记忆变更改写旧消息前缀、
+/// 击穿 DeepSeek 前缀缓存；记忆改动按约定在下次会话生效。
 #[derive(Debug, Clone)]
 pub struct MemoryRecall {
-    pub store: crate::memory::MemoryStore,
+    pub entries: Vec<crate::memory::MemoryEntry>,
     pub config: crate::memory::RecallConfig,
+}
+
+impl MemoryRecall {
+    /// 从存储读取 active 记忆并固定为本次会话快照。
+    pub fn new(store: &crate::memory::MemoryStore, config: crate::memory::RecallConfig) -> Self {
+        Self {
+            entries: store.active(),
+            config,
+        }
+    }
 }
 
 impl RabOpenAiCompatProvider {
@@ -168,7 +263,8 @@ impl StreamProvider for RabOpenAiCompatProvider {
         tx: mpsc::UnboundedSender<StreamEvent>,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<Message, ProviderError> {
-        // 每轮尾部召回：只改请求体最后一条用户消息，不写入会话历史。
+        // 确定性重放召回：对请求体中的每条用户消息重算并按同样顺序拼接，
+        // 不写入会话历史（见 inject_memory_recall）。
         if let Some(ref recall) = self.memory_recall
             && let Some(count) = inject_memory_recall(&mut config.messages, recall)
         {
@@ -212,17 +308,25 @@ impl StreamProvider for RabOpenAiCompatProvider {
             .get("tools")
             .cloned()
             .unwrap_or_else(|| serde_json::json!([]));
-        {
+        let cache_observation = {
             let mut guard = self.prefix_guard.lock().unwrap_or_else(|e| e.into_inner());
-            let outcome = guard.observe(&messages_arr, &tools_val);
-            debug!("cache prefix: {:?}", outcome);
-            if outcome == PrefixOutcome::Rewrite {
+            let observation = guard.observe_detailed(&messages_arr, &tools_val);
+            debug!(
+                hash = %observation.hash_short,
+                messages = observation.message_count,
+                bytes = observation.message_bytes,
+                tools = observation.tool_count,
+                outcome = ?observation.outcome,
+                "cache shape"
+            );
+            if observation.outcome == PrefixOutcome::Rewrite {
                 warn!(
-                    "cache prefix rewritten in place (system/tools/history changed); \
-                     expect a prefix-cache miss this turn"
+                    change = %observation.change.as_deref().unwrap_or("未知变化"),
+                    "cache prefix rewritten in place; expect a prefix-cache miss this turn"
                 );
             }
-        }
+            observation
+        };
 
         let client = tls::reqwest_client();
         let mut request = client
@@ -440,6 +544,15 @@ impl StreamProvider for RabOpenAiCompatProvider {
             stop_reason = StopReason::ToolUse;
         }
 
+        debug!(
+            cache_hit = usage.cache_read,
+            cache_miss = usage.input,
+            cache_hit_ratio = format!("{:.1}%", cache_hit_ratio(usage.cache_read, usage.input)),
+            prefix = %cache_observation.hash_short,
+            messages = cache_observation.message_count,
+            "cache usage"
+        );
+
         let message = Message::assistant(
             content,
             stop_reason,
@@ -515,33 +628,42 @@ fn reasoning_effort_for(
     )
 }
 
-/// 把召回块合并到请求体最后一条用户消息的文本中。
+/// 把召回块确定性地重放到请求体中的每条用户消息。
 ///
-/// 只修改本次请求的副本：会话历史、磁盘会话文件都保持原样，
-/// 已经缓存的前缀不变（变化只发生在最后一条用户消息）。
+/// 只修改本次请求的副本：会话历史、磁盘会话文件都保持原样。
+///
+/// 为什么历史用户消息也要重放：上一轮发出的 `u1` 已带召回块；若本轮改发
+/// `u1` 原文，服务端前缀缓存会从 `u1` 起全部失效。只要记忆库不变，
+/// 重算结果与上一轮逐字节一致，历史前缀就能继续命中。
 fn inject_memory_recall(messages: &mut [Message], recall: &MemoryRecall) -> Option<usize> {
-    let index = messages
-        .iter()
-        .rposition(|message| matches!(message, Message::User { .. }))?;
-    let Message::User { content, .. } = &mut messages[index] else {
-        return None;
-    };
-    let query = crate::agent::types::content_text(content);
-    if query.trim().is_empty() {
-        return None;
+    let active = &recall.entries;
+    let mut hits = 0usize;
+    let mut total = 0usize;
+    for message in messages.iter_mut() {
+        let Message::User { content, .. } = message else {
+            continue;
+        };
+        let query = crate::agent::types::content_text(content);
+        if query.trim().is_empty() {
+            continue;
+        }
+        let Some((block, count)) = crate::memory::recall_block(active, &query, &recall.config)
+        else {
+            continue;
+        };
+        // 合并到第一条文本部分，保持单文本 content（DeepSeek 对字符串 content 最稳定）。
+        if let Some(Content::Text { text }) = content
+            .iter_mut()
+            .find(|part| matches!(part, Content::Text { .. }))
+        {
+            *text = format!("{block}\n\n{text}");
+        } else {
+            content.insert(0, Content::Text { text: block });
+        }
+        hits += 1;
+        total += count;
     }
-    let (block, count) =
-        crate::memory::recall_block(&recall.store.active(), &query, &recall.config)?;
-    // 合并到第一条文本部分，保持单文本 content（DeepSeek 对字符串 content 最稳定）。
-    if let Some(Content::Text { text }) = content
-        .iter_mut()
-        .find(|part| matches!(part, Content::Text { .. }))
-    {
-        *text = format!("{block}\n\n{text}");
-    } else {
-        content.insert(0, Content::Text { text: block });
-    }
-    Some(count)
+    (hits > 0).then_some(total)
 }
 
 fn build_request_body(
@@ -1071,6 +1193,39 @@ mod tests {
     }
 
     #[test]
+    fn prefix_guard_reports_first_changed_message() {
+        let tools = serde_json::json!([]);
+        let mut guard = PrefixGuard::default();
+        guard.observe(
+            &[
+                serde_json::json!({"role": "system", "content": "s"}),
+                serde_json::json!({"role": "user", "content": "a"}),
+            ],
+            &tools,
+        );
+        let observation = guard.observe_detailed(
+            &[
+                serde_json::json!({"role": "system", "content": "s"}),
+                serde_json::json!({"role": "user", "content": "b"}),
+            ],
+            &tools,
+        );
+        assert_eq!(observation.outcome, PrefixOutcome::Rewrite);
+        let change = observation.change.expect("rewrite must explain change");
+        assert!(change.contains("message[1]"), "{change}");
+        assert!(change.contains("user"), "{change}");
+        assert_eq!(observation.message_count, 2);
+        assert_eq!(observation.hash_short.len(), 16);
+    }
+
+    #[test]
+    fn cache_hit_ratio_handles_empty_and_mixed() {
+        assert_eq!(cache_hit_ratio(0, 0), 0.0);
+        assert_eq!(cache_hit_ratio(0, 100), 0.0);
+        assert!((cache_hit_ratio(75, 25) - 75.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn body_preserves_tool_order() {
         let (mut config, mc) = test_config();
         config.tools = vec![
@@ -1106,10 +1261,7 @@ mod tests {
         (
             project,
             agent,
-            MemoryRecall {
-                store,
-                config: RecallConfig::default(),
-            },
+            MemoryRecall::new(&store, RecallConfig::default()),
         )
     }
 
@@ -1137,6 +1289,88 @@ mod tests {
     }
 
     #[test]
+    fn recall_replays_history_so_prefix_stays_stable() {
+        let (_project, _agent, recall) = recall_fixture();
+        let user = |text: &str| Message::User {
+            content: vec![Content::Text {
+                text: text.to_string(),
+            }],
+            timestamp: 0,
+        };
+        let text_after = |messages: &[Message], index: usize| -> String {
+            let Message::User { content, .. } = &messages[index] else {
+                panic!("expected user message");
+            };
+            match &content[0] {
+                Content::Text { text } => text.clone(),
+                _ => panic!("expected text part"),
+            }
+        };
+
+        // 第 1 轮：只有 u1。
+        let mut round1 = vec![user("部署到哪个区域？")];
+        inject_memory_recall(&mut round1, &recall).expect("round 1 recall");
+        let u1_round1 = text_after(&round1, 0);
+        assert!(u1_round1.starts_with("<memory-recall"));
+
+        // 第 2 轮：历史 u1 + 新的 u2；u1 必须与上一轮逐字节一致。
+        let mut round2 = vec![user("部署到哪个区域？"), user("部署到哪个区域？再确认一下")];
+        inject_memory_recall(&mut round2, &recall).expect("round 2 recall");
+        let u1_round2 = text_after(&round2, 0);
+        assert_eq!(u1_round1, u1_round2, "历史用户消息必须确定性重放");
+        assert!(text_after(&round2, 1).starts_with("<memory-recall"));
+    }
+
+    #[test]
+    fn recall_snapshot_ignores_mid_session_memory_changes() {
+        use crate::memory::{MemoryScope, MemoryStore};
+        let (project, agent, recall) = recall_fixture();
+        let mut messages = vec![Message::User {
+            content: vec![Content::Text {
+                text: "部署到哪个区域？".into(),
+            }],
+            timestamp: 0,
+        }];
+        inject_memory_recall(&mut messages, &recall).expect("initial recall");
+        let Message::User { content, .. } = &messages[0] else {
+            panic!("expected user message");
+        };
+        let before = match &content[0] {
+            Content::Text { text } => text.clone(),
+            _ => panic!("expected text part"),
+        };
+
+        // 会话中途改写记忆：快照不应变化，否则旧消息前缀被重写。
+        let store = MemoryStore::new(project.path(), agent.path());
+        store
+            .upsert(
+                MemoryScope::Project,
+                "project.deploy_region",
+                "部署到 us-east-1",
+                false,
+            )
+            .unwrap();
+
+        let mut replay = vec![Message::User {
+            content: vec![Content::Text {
+                text: "部署到哪个区域？".into(),
+            }],
+            timestamp: 0,
+        }];
+        inject_memory_recall(&mut replay, &recall).expect("snapshot recall");
+        let Message::User { content, .. } = &replay[0] else {
+            panic!("expected user message");
+        };
+        let after = match &content[0] {
+            Content::Text { text } => text.clone(),
+            _ => panic!("expected text part"),
+        };
+        assert_eq!(before, after, "会话内召回必须使用固定快照");
+        assert!(after.contains("eu-central-1"));
+        assert!(!after.contains("us-east-1"));
+    }
+
+    #[test]
     fn memory_recall_without_match_keeps_messages_unchanged() {
         let (_project, _agent, recall) = recall_fixture();
         let mut messages = vec![Message::User {
@@ -1150,5 +1384,33 @@ mod tests {
             panic!("expected user message");
         };
         assert!(matches!(&content[0], Content::Text { text } if text == "今天天气怎么样"));
+    }
+
+    #[test]
+    fn tool_result_image_serializes_as_image_url_parts() {
+        let content = vec![
+            Content::Text {
+                text: "已读取图片文件".into(),
+            },
+            Content::Image {
+                data: "QUJD".into(),
+                mime_type: "image/png".into(),
+            },
+        ];
+        let value = content_to_openai(&content, &RabOpenAiCompat::default());
+        let parts = value.as_array().expect("multimodal parts");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,QUJD");
+    }
+
+    #[test]
+    fn lone_text_tool_result_stays_a_string() {
+        let content = vec![Content::Text {
+            text: "普通结果".into(),
+        }];
+        let value = content_to_openai(&content, &RabOpenAiCompat::default());
+        assert_eq!(value, serde_json::json!("普通结果"));
     }
 }

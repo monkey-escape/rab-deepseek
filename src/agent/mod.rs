@@ -5,6 +5,7 @@ pub mod default_renderer;
 pub mod footer_data_provider;
 pub mod prompt_templates;
 pub mod session;
+pub mod session_search;
 pub mod system_prompt;
 pub mod types;
 pub mod ui;
