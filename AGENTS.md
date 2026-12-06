@@ -115,6 +115,11 @@
 - Before a commit that touches many files, run `bash scripts/check-eol.sh`; it must print OK. `--fix` force-rewrites the index/worktree according to `.gitattributes` and refuses unless the tree is clean.
 - If WSL Git reports files as modified while Windows Git is clean, the worktree was checked out as CRLF. Run the check script instead of committing the noise; do not "fix" it with `core.autocrlf` changes in one shell only.
 
+## Updating the installed binary
+- There is no self-update command. Use `bash scripts/update.sh` (release, default) or `--debug`: it requires a clean tree, fast-forwards the current branch, normalizes line endings, builds into `$HOME/rab-target`, and points `/usr/local/bin/rab` at the result.
+- Build directories default to `$HOME/rab-target`; override with `RAB_TARGET_DIR` / `RAB_INSTALL_DIR` / `CARGO`. Do not use `cargo install` for this fork: it duplicates the binary under `~/.cargo/bin` and drifts from the built target.
+- Development keeps using `/root/rab-target/debug/rab` directly; the update script only switches the install symlink.
+
 ## Review and handover tracking
 - Review findings live only in `HANDOVER_REVIEW.md` (todo list, `[ ]` → `[x]`); decisions and contested claims live in `HANDOVER_DISPUTES.md`. Do not add one-off review reports.
 - Mark an item `[x]` only after the fix is implemented and the full fmt/check/clippy/test loop passes; record the date and verification. New findings get the next sequential ID and are appended to their severity section.
