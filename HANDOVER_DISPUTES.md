@@ -1,0 +1,73 @@
+# 争议与待定项交接清单
+
+> 用途：存放“结论有分歧、需要产品决策、或暂无验证条件”的条目。审查清单见 [`HANDOVER_REVIEW.md`](HANDOVER_REVIEW.md)。
+> 原则：不把未定的决策伪装成已修复；每条必须写明现状、可选方案、推荐项和阻塞原因。
+
+## 状态约定
+
+1. 每条登记为 `- [ ]`；核实后若原结论不成立，改为 `- [x]` 并写“已核实：不成立”及证据。
+2. 做出决策时写明日期、选择与理由；实现完成后回到审查清单勾选对应条目（`P*-*`），这里保留决策记录。
+3. 未决策的条目不得在审查清单中提前勾选。
+4. 新争议按 D 编号递增追加。
+
+---
+
+## 已核实（结论澄清）
+
+- [x] **D-1** `P1-8` 第 4 点“dry-run 的 `bytes_after` 直接取 `bytes_before`”不成立。
+  证据：`Session::prune_images` 在确有清理时按新 JSONL 长度估算 `bytes_after`；只有“无需清理”分支返回 `bytes_before`，该分支显示 `X → X` 语义正确。
+  残留：dry-run 的 `bytes_after` 是内存估算值，不是落盘实测值；如要精确报告，需要改为序列化后统计字节数（属 `P1-8` 其余项）。
+- [x] **D-2** `P3-19` 的“166 个 modified、其中 140 个纯行尾”数字已过时。
+  证据：复核时工作区为 34 个 modified 且全部有实质改动；但 `git ls-files --eol` 仍显示 144 个 CRLF 文件、仓库仍无 `.gitattributes`，底层问题存在。当前状态见 `D-8`。
+
+---
+
+## 待决策
+
+- [ ] **D-3** 记忆召回契约（对应 `P1-5` / `P1-6` / `P3-17`）。
+  现状：召回注入发生在 provider 层，对**每条历史 user 消息**重算；评分与过期判断使用墙钟（`freshness()` / `is_expired()`），快照按 agent 重建。历史前缀可能因条目跨过过期/年龄带而改写，且召回量不计入 compaction 预算。
+  方案 A（推荐）：只向最后一条 user 消息注入召回。前缀天然稳定、请求体积有界，顺带消除时间依赖；代价是模型看不到历史轮次的召回块，需同步 AGENTS。
+  方案 B：保留逐条注入，给 `MemoryRecall` 固定 `snapshot_at`，并把召回量计入 `prompt_overhead_tokens` / compaction 阈值。改动更大，跨时间仍可能 `Rewrite`。
+  决策记录：2026-12-06 用户选择“暂不做，继续记录”。
+  阻塞：需要先定契约；建议与 `P3-17`（索引里的新鲜度标记）一起改。
+
+- [ ] **D-4** `prune_images` 的保留策略与实现（对应 `P1-8` 第 1–3、5 点）。
+  现状：按文件插入顺序保留最新 N 张，不区分当前分支；整体 `serde_json::Value` 化后 join；图片占位符是独立 text 块；`seek(head)` 失败被忽略。
+  方案 A：以 `path_ids()`（当前分支）为基准决定保留集合，其他分支不动；逐行流式改写；把占位符合并进相邻 `Text`；seek 失败在写盘前中止。
+  方案 B：维持全局顺序，只修性能与文本块合并，并在 AGENTS 明确“按文件顺序”。
+  推荐：A，语义正确但需要分支测试（主分支 2 图 + 后建分支 3 图 + 回到主分支）。
+  阻塞：产品语义选择 + 测试成本。
+
+- [ ] **D-5** 记忆路径与 `--session` 跨项目语义（对应 `P2-13`）。
+  现状：print 模式用 `agent_session.cwd()`，TUI 的 `MemoryCommand` / `remember` / `memory` 工具与召回 store 仍用进程 cwd。
+  方案 A：统一以会话 cwd 为准，`Extension` 增加 `set_cwd` 或在构造时传入会话 cwd。
+  方案 B：明确“会话目录 = 进程 cwd”，移除跨项目 `--session` 支持。
+  推荐：A（与 `--session` 能力一致），但需要同步 `BuiltinExtension` 的构造与切换路径。
+
+- [ ] **D-6** `verify` / `upsert` 的记忆语义（对应 `P3-18`）。
+  现状：`verify` 只刷 `last_verified_at`，已过期条目仍显示 `已过期`；`upsert` 无条件清空 `last_verified_at`（`updated_at=now` 仍算新鲜）。
+  建议：`verify` 遇到 `is_expired()` 时提示先更新 `expires_at`；`upsert` 保留既有 `last_verified_at`，或把 AGENTS 措辞改为“更新会重置 verify 时间”。
+  阻塞：与 `D-3` 一起定，避免召回权重语义反复。
+
+- [ ] **D-7** PrefixGuard 开销（对应 `P2-10`）。
+  现状：每轮请求无条件 `to_string(messages)` + `messages.to_vec()` 常驻，图片会话下复制量可达数百 MB。
+  建议：改为保存每条消息的短哈希 + 角色 + 字节数，判定 First/Same/Append/Return/Rewrite；或仅在 `tracing::enabled!(DEBUG)` 时执行详细诊断。
+  阻塞：需要先有请求体积/耗时基准，避免凭感觉重构诊断代码。
+
+- [ ] **D-8** 行尾规范化与提交策略（对应 `P3-19`）。
+  现状：`git ls-files --eol` 显示 144 个 CRLF 文件；仓库无 `.gitattributes`；Windows Git 与 WSL Git 对同一工作区显示不同的 modified 集合。
+  建议：新增 `.gitattributes`（`* text=auto eol=lf`）；先只提交实质改动，再单独一次“规范化行尾”提交；之后统一在 WSL 侧操作。
+  阻塞：需要用户决定提交时机与是否重写历史；本仓库约定不自动 commit，因此未执行。
+
+## 已决策（不采纳）
+
+- [x] **D-9** 全屏 / 鼠标 / 滚动条 / ratatui 替换。
+  决策（2026-12-06）：不采纳，保留现有 inline 渲染（终端 scrollback 可用 grep/复制）。理由：替换等于重写约 28k 行 UI 并改变交互范式；鼠标与滚动体验通过零散小改动提升即可。
+- [x] **D-10** 完整权限规则引擎（allow / ask / deny + remembered grants + 模式切换）。
+  决策（2026-12-06）：不采纳。个人 fork 的 yolo 工作流是刻意选择；只在 `G-7` 加破坏性命令兜底。
+- [x] **D-11** 子代理（spawn_subagent / worktree 隔离 / 嵌套）。
+  决策（2026-12-06）：暂不采纳，与精简目标冲突。若将来需要，先做只读 `explore`（不可写、返回摘要），不引入 worktree 隔离。
+- [x] **D-12** repo map / codebase graph 注入系统提示。
+  决策（2026-12-06）：暂不采纳。增量维护成本高；全量注入会每轮改变前缀，触发 DeepSeek 前缀缓存 `Rewrite`。如要做，必须会话启动时生成一次并保持字节稳定。
+- [x] **D-13** 产品化外设：语音输入、Mermaid 渲染、dashboard、telemetry/OTel、自动更新、插件市场。
+  决策（2026-12-06）：不采纳。属于 grok-build 的产品化能力，与 rab 精简定位无关。

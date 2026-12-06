@@ -34,7 +34,13 @@ Model metadata comes from the official DeepSeek `/models` endpoint and is synced
 - **Web research** — `web_fetch` (readability → Markdown, SSRF guard, optional Firecrawl
   engine for JS/PDF) and `web_search` (SearXNG / Brave / Tavily / Firecrawl).
 - **Session search** — `session_search` finds past discussions, decisions and commands in
-  local JSONL transcripts (current project by default, optionally all projects).
+  local JSONL transcripts (current project by default, optionally all projects); `/history`
+  offers the same search as a local, no-LLM command.
+- **Long-term memory** — project/global Markdown entries with BM25 recall, pinned prefix,
+  compact prefix index, freshness states (`/memory verify`), expiry and audit history.
+- **Image attachments** — PNG/JPEG/GIF/WebP with downscaling, model capability gating,
+  and per-message/session retention caps to keep context and session files bounded;
+  `/session prune-images [--keep N] [--dry-run]` clears older image payloads from the session file.
 - **Tree-sitter AST tools** — `list_symbols`, `find_definition`, `find_callers`, `get_symbol_body`,
   `find_callees` for 20+ languages.
 - **MCP support** — Model Context Protocol servers via SSE or WebSocket transport.

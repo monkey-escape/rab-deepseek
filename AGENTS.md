@@ -38,29 +38,31 @@
 - Cache diagnostics: with `RAB_LOG=debug`, every request logs `cache shape` (prefix hash, message/byte/tool counts, First/Same/Append/Return/Rewrite) and every response logs `cache usage` (hit, miss, hit ratio). A `Rewrite` warns with the first changed message index/role and size, or a tools change. Use these before/after changing prompts, recall or compaction; a healthy multi-turn session should show high hit ratios and `Append`/`Same`, not `Rewrite`.
 
 ## Memory
-- Scopes: global `~/.rab/agent/memory/`, project `<repo>/.rab/memory/`. Entries are Markdown with frontmatter (`name`, `description`, `subject_key`, `pinned`, `updated_at`, optional `expires_at`, optional `volatility`).
+- Scopes: global `~/.rab/agent/memory/`, project `<repo>/.rab/memory/`. Entries are Markdown with frontmatter (`name`, `description`, `subject_key`, `pinned`, `updated_at`, optional `last_verified_at`, optional `expires_at`, optional `volatility`).
 - Conflict rule: same `subject_key` — project overrides global; same scope keeps the newest; ordering is deterministic. Expired entries are filtered before conflict resolution, so an expired project entry no longer shadows a live global entry.
 - `pinned` entries are injected into the system prompt prefix. `remember` (proactive=ask) records without injecting; `/memory pin` promotes. Changes take effect in the next session, not the current one.
 - Non-pinned entries also render a compact `<memory-index>` in the cached prefix (budget `memoryIndexBudgetChars`, default 1200, 0 disables). It lists name + subject_key + truncated description; the `memory` tool reads full details on demand. The index is built from the same session-start snapshot, so later writes do not shift the prefix.
-- Non-pinned entries are recalled per turn by local BM25 over ASCII words ≥2 chars plus CJK bigrams (exact-phrase bonus, newer wins ties): at most `memoryRecallLimit` entries (default 4) within `min(memoryRecallMaxChars, ~10% of the context window)`. `memoryRecallMaxChars = 0` disables the cap. Pinned entries never participate in recall. `volatility = "volatile"` scores ×0.75; omitted/`stable` is full weight.
+- Non-pinned entries are recalled per turn by local BM25 over ASCII words ≥2 chars plus CJK bigrams (exact-phrase bonus, newer wins ties): at most `memoryRecallLimit` entries (default 4) within `min(memoryRecallMaxChars, ~10% of the context window)`. `memoryRecallMaxChars = 0` disables the cap. Pinned entries never participate in recall. Recall scores are multiplied by the entry's freshness weight (新鲜 1.0, 有效 0.9, 陈旧 0.65, 已过期 0).
 - `expires_at` (RFC3339) removes an entry from `active`, pinned rendering and recall once past; the file stays until pruned. Volatility/expiry are set by `/memory add --expires <days> --volatile` and shown by `show`; updates preserve existing freshness unless explicitly replaced, and clear an already-expired timestamp.
 - Recall is injected in `openai_compat` deterministically into **every** user message of the request body (historical ones replay byte-identically so the DeepSeek prefix cache stays valid) — never persisted into session history, never the compaction request. It reads a **session-start snapshot** of active entries, so mid-session memory writes cannot rewrite earlier prefixes. Do not move it into the session/prompt layer: that would pollute history and shift the cached prefix.
 - Project memory is meant to be committed with the repo; never store secrets or transient test fixtures there.
 - P3 audit: every create/update/pin/unpin/remove/prune appends a JSONL revision to `~/.rab/agent/memory/history.jsonl` (kept outside project git, rotated at 2MB). `history` is best-effort and must never fail the memory operation.
-- Staleness uses `updated_at` and `memoryStaleAfterDays` (default 90, 0 disables age-based staleness). `/memory stale` and `/memory prune` always include `expires_at` entries that are already past, even with `--days 0`. Prune records `prune` revisions. Pinned entries are skipped unless `--include-pinned`; `--dry-run` must not modify anything.
+- Staleness has two layers: a derived freshness state and the age threshold. `freshness` is computed from `max(last_verified_at, updated_at)` with band `(7d, 30d)` for `volatile` and `(90d, 365d)` otherwise; `evergreen` never ages, `expires_at` is `已过期`. `/memory verify <name-or-subject>` refreshes `last_verified_at`; `/memory add --expires <days> --volatile` and `show` expose the fields. Age-based staleness uses the same `max(last_verified_at, updated_at)` basis and `memoryStaleAfterDays` (default 90, 0 disables age-based staleness), so `verify` protects an entry from age-based pruning; `evergreen` entries are never pruned. `/memory stale` and `/memory prune` always include already-expired or freshness-stale entries. Prune records `prune` revisions. Pinned entries are skipped unless `--include-pinned`; `--dry-run` must not modify anything.
 - `project` revisions are filtered to the current repo in `/memory history`; entries from other projects stay in the shared history file.
 
 ## Compaction
 - Compaction is the only intentional prefix-cache reset. Do not rewrite earlier history outside a compaction.
 - Default `compaction.mode = "summary"` (LLM summary). `"archive"` writes the folded messages verbatim to `<session-dir>/outputs/fold-<hash>.md` and leaves a pointer in context; it falls back to a session pointer without a session file, and to summary when `--no-session` has no archive target.
 - Auto (threshold) compaction runs a second fold only when the summarizable messages reclaim at least `compaction.minReductionRatio` (default 0.10) of context; manual/overflow compaction bypasses that check.
-- Archive pointers tell the model to read/grep the fold file; the session JSONL and the fold file are both lossless archives.
+- Archive pointers tell the model to read/grep the fold file. The fold preserves all text plus image counts (`[图片 N 张]`), not image bytes; the session JSONL remains the byte-level archive for attached images.
 
 ## Images and vision
 - `-i/--image <path>` is repeatable and accepts comma-separated paths; without a message it seeds the TUI with attachments for the first prompt. In the TUI use `/image <path>`, `/image` (list) and `/image clear`.
 - All attachments go through `util::image` (PNG/JPEG/GIF/WebP, 2000px longest side, 4.5MB base64, iterative downscale). Do not add format guessing beyond the extension list.
 - Gate on the model's catalog `input` modalities: text-only models must fail fast (CLI) or refuse the attachment (TUI) instead of sending base64 to an unsupported endpoint.
 - Images are `Content::Image` blocks in the user message, text first; the same message is persisted, so `-c` replay and later turns include them. Keep the provider's `image_url` data-URL serialization intact.
+- Retention is enforced before sending: at most 8 images per message and 16 images in the compacted context. `util::image::check_image_budget` produces the Chinese refusal; over-budget turns must be rejected (CLI fail fast, TUI status) rather than silently dropping attachments. Tool-produced images (`read`, MCP) count toward the same 16-image context cap; the OpenAI-compatible provider re-checks the serialized context before every request (`check_context_image_budget`) and fails with an actionable `/compact` hint. Compaction releases the context budget; never rewrite earlier history to strip images outside compaction.
+- `/session prune-images [--keep N] [--dry-run]` is the explicit maintenance escape hatch for file growth: it rewrites the current session atomically, keeps the newest N image blocks (default 16), replaces older ones with `[图片已清理]`, and rebuilds the in-memory tree at the same head. `--dry-run` only reports counts/bytes. Do not run this automatically.
 
 ## Web tools
 - `web_fetch` defaults to local fetching: manual redirects, SSRF checks, charset detection, readability (`dom_smoothie`) → Markdown (`htmd`), 50KB output cap and a 10-minute in-process cache. `web.fetchEngine = "firecrawl"` switches to the Firecrawl HTTP API for JS-heavy pages and PDFs.
@@ -70,17 +72,35 @@
 - API keys stay in environment variables; `web` settings carry only backend selection, endpoints, timeouts and limits.
 
 ## Session search
-- `session_search` reads local JSONL transcripts under `~/.rab/sessions`: project scope by default, `scope=all` across projects. Caps: 300 newest files, 8 MiB per file; malformed files are skipped.
-- Matching is literal phrase first, then all whitespace tokens; results carry title/time/project/snippet and a `rab --session <id>` hint. Do not add embeddings or a persistent index unless scanning is measured to be too slow.
+- `session_search` reads local JSONL transcripts in the effective session directory (default `~/.rab/sessions/<encoded-cwd>`, honoring `--session-dir`): project scope by default, `scope=all` across the session root. Caps: 300 newest files, 8 MiB per file; malformed files are skipped.
+- `/history <query> [--all] [--limit N]` is the local, no-LLM equivalent; print mode supports it under the same `--json` contract.
+- Matching is literal phrase first, then all whitespace tokens; results carry title/time/project/snippet and a resume hint. Same-directory hits use `rab --session <id>` (plus `--session-dir` when the directory is outside `~/.rab/sessions`); hits from another project use the absolute file path `rab --session <path>`. Do not add embeddings or a persistent index unless scanning is measured to be too slow.
 - The search is read-only and must never rewrite or delete session files.
+
+## Session persistence
+- `Session::flush` writes back to the file it was opened from when that file is inside the target directory (`--session <file>`, `/import`); only new sessions or directory changes derive `<createdAt>_<id>.jsonl`. Do not reintroduce the "always derive from metadata" behaviour — it created duplicate sessions and made prune operate on a copy.
+- Writes are append-only when the meta line is unchanged and entries only grow; rewind, prune, import and meta changes fall back to an atomic full rewrite (`write_session_atomic`: temp + `sync_all` + rename). Never use bare `fs::write` on a session file.
+- `Session::open` backs a session whose entries fail to parse up to `<name>.corrupt-<timestamp>` (with a warning) before continuing empty; do not silently `unwrap_or_default()`.
+- `session_cmd::prune` is the single implementation for print mode and the TUI: `--dry-run` never writes or flushes, streaming turns are rejected in the TUI, and a successful prune rebuilds the chat from the session context.
 
 ## Print mode contract
 - `--json` emits exactly one JSON object on stdout (text, thinking, usage, tools, stopReason, error); progress and thinking stay on stderr; failures exit non-zero.
-- Local commands (`/cache-stats`, `/session`, `/memory`) do not call the model and follow the same `--json` contract when enabled.
+- Local commands (`/cache-stats`, `/session`, `/memory`, `/history`) do not call the model and follow the same `--json` contract when enabled.
 
 ## Output limits
 - All tool output truncation goes through `src/util/truncate.rs` (`truncate_head` for file reads, `truncate_tail` for command output, `truncate_line` for grep lines, `truncate_chars` for web pages). Never duplicate line/byte cap loops in a tool.
 - Limits are 2000 lines / 50KB by default (grep lines 500 chars); whichever limit is hit first wins, and normal lines are never cut in half.
+
+## Bash safety
+- `bash` runs a built-in guard (`deny_destructive_command`) before execution. It blocks: recursive forced removal of `/`, `/*`, `~`, `$HOME`; `mkfs*` on `/dev/*`; `dd` with `of=/dev/*`; `chmod -R 777 /`; and `git push --force`/`-f` to `main`/`master` (`--force-with-lease` is allowed).
+- The guard peels `VAR=value`, `sudo`, `env`, `command`/`exec`/`nohup`/`time`, `timeout`, and `nice`/`ionice`/`stdbuf` prefixes, then matches per `&&`/`||`/`;`/`|` segment. It does not parse subshells, backticks, or `&`.
+- Keep this list narrow: it is a safety net against accidental LLM commands, not a permission system. Do not grow it into an allow/ask/deny engine.
+
+## Background tasks, doctor, stop gate
+- `bash` accepts `background: true` and returns a task ID immediately. Background output is memory-only (last 256 KiB per task, at most 32 retained tasks), never persisted; `task_output` reads it (optional `timeout_ms`, capped at 1 hour) and `task_kill` sends SIGTERM to the process group. All background tasks are killed on TUI exit and at the end of print mode.
+- `/doctor` is a local, no-LLM command (and `/doctor` in print mode) that reports TERM/COLORTERM, multiplexer/SSH, inferred keyboard protocol, clipboard routes, locale and CJK width. Add a check there instead of guessing when a terminal bug is reported.
+- Stop gate: extensions implement `Extension::stop_hooks` (Rhai: `ext.add_stop_hook(|ctx| ...)`). Returning a non-empty reason blocks the turn from ending and re-submits the reason as the next user message; at most 8 consecutive continuations per user turn. User-requested stops, provider errors and empty responses suppress the gate. Tool hooks and stop hooks are re-registered by `register_hooks`, including after `/reload`.
+- Terminal safety: `tui::terminal::install_panic_hook()` restores kitty flags, bracketed paste, cursor and raw mode on panic; `ProcessTerminal::drop` repeats the best-effort restore.
 
 ## Development loop (Windows host + WSL)
 - Build and test inside WSL Ubuntu-24.04; the target directory lives on ext4 (`/root/rab-target`) because `/mnt/d` I/O is slow.
@@ -89,3 +109,7 @@
 - `zsh` must be installed in the WSL distro; bash-tool tests spawn it.
 - Prefer script files over long inline one-liners when a command needs quoting, pipelines, or loops.
 - Offline CLI contract smoke: `cargo test --test cli_smoke_tests`. Live smoke (real API cost): `RAB_LIVE=1 RAB_BIN=/root/rab-target/debug/rab bash scripts/live-smoke.sh`.
+
+## Review and handover tracking
+- Review findings live only in `HANDOVER_REVIEW.md` (todo list, `[ ]` → `[x]`); decisions and contested claims live in `HANDOVER_DISPUTES.md`. Do not add one-off review reports.
+- Mark an item `[x]` only after the fix is implemented and the full fmt/check/clippy/test loop passes; record the date and verification. New findings get the next sequential ID and are appended to their severity section.

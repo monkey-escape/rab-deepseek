@@ -1,0 +1,116 @@
+# 审查与修复交接清单
+
+> 用途：跨会话交接的唯一审查记录。所有审查发现都在这里登记、跟踪、关闭；不再保留一次性审查报告。
+> 关联文档：需要产品决策或结论有分歧的条目见 [`HANDOVER_DISPUTES.md`](HANDOVER_DISPUTES.md)。
+> 基线：`7e54181`（master）+ 当前工作区改动。
+
+## 状态约定
+
+1. 每条问题一律登记为 `- [ ]`，按严重级别（P0→P3）分组；编号全局递增，`P3-19` 之后的新问题从 `P0-20` / `P1-20` / `P2-20` … 继续（编号只表示登记顺序，前缀表示级别）。
+2. 修复前在条目内写清方案；修复后必须跑完 `cargo fmt --all`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets`、`cargo test --workspace`，再把 `[ ]` 改为 `[x]`，并追加 `已解决（日期；验证方式）`。
+3. 只有“已复核 + 已修复 + 已验证”才允许勾选；仅复核、未修复的条目保持 `[ ]`。
+4. 需要决策或结论有分歧的条目移到 `HANDOVER_DISPUTES.md`，这里保留一行 `→ D-n` 指针，不重复描述。
+5. 已解决条目不删除；新问题按顺序追加到对应级别末尾，不插进已解决项之间。
+6. 不再新增独立审查报告；每轮审查直接更新本文件。
+
+## 验证基线（最近一次）
+
+- `cargo fmt --all -- --check`：通过
+- `cargo check --workspace --all-targets`：通过
+- `cargo clippy --workspace --all-targets`：零告警
+- `cargo test --workspace`：lib 595、tui 297、cli_smoke 12、其余集成全过
+
+---
+
+## 第一轮（2026-12-06 早）
+
+> 原始报告已并入本清单；当轮 6 条均已在提交 `7e54181` 之前修复。
+
+- [x] **R1-1** TUI 切换/Fork/Clone 会话后丢失 `session_dir`，归档压缩静默退化。
+  已解决（2026-12-06；`AgentSession::open` 各调用点补齐 `session_dir`，并补 `Extension::set_session_dir`）。
+- [x] **R1-2** `read` 工具图片绕过 16 张上下文预算；`role: "tool"` 多模态兼容性未核验。
+  已解决（2026-12-06；provider 发送前统一 `check_context_image_budget`；DeepSeek 官方文档 + 实网验证 tool 角色图片可用）。
+- [x] **R1-3** `/memory stale|prune` 未豁免 `evergreen` 与刚 `verify` 的条目。
+  已解决（2026-12-06；年龄基准改为 `max(last_verified_at, updated_at)`，`evergreen` 不参与年龄清理；AGENTS 已同步）。
+- [x] **R1-4** print 模式早期失败不符合 `--json` 契约；`/memory` 使用进程 cwd。
+  已解决（2026-12-06；统一 `emit_local_json_error`；`/memory` 改用 `agent_session.cwd()`）。
+- [x] **R1-5** Firecrawl `sourceURL` 空串未过滤；Web 扩展缺 mock 测试。
+  已解决（2026-12-06；空串过滤 + TcpListener mock 覆盖重定向/截断/上限与四家搜索后端）。
+- [x] **R1-6** TUI 跨目录切换会话时 `BuiltinExtension.session_dir` 未刷新。
+  已解决（2026-12-06；补 `set_session_dir` 并在切换时同步；当时该路径实际不可达）。
+- [x] **R1-7** 工作区未提交改动待整理。
+  已并入第二轮 **P3-19** 跟踪。
+
+---
+
+## 第二轮（2026-12-06，PASS2）
+
+> 原第二轮审查报告已合并到此处。逐条复核结论：19 条中 18 条成立；`P1-8` 第 4 点不成立、`P3-19` 数字过时，均见争议文档。
+
+### P0（数据正确性 / 功能不可用）
+
+- [x] **P0-1** `Session::flush` 按元数据重命名，`--session <路径>` / `/import` 产生副本，prune/压缩作用在副本上。
+  已解决（2026-12-06；`flush` 优先写回已打开路径，仅新建/换目录时按元数据命名；回归测试 `flush_writes_back_to_opened_path_and_appends`）。
+- [x] **P0-2** 每条消息整文件重写且非原子；解析失败静默清空历史。
+  已解决（2026-12-06；meta 不变且只增时原子追加，否则 `write_session_atomic`；解析失败备份 `<name>.corrupt-<ts>` 并告警；回归测试 `open_backs_up_corrupt_session`）。
+- [x] **P0-3** `--fork` 未给 `--session-dir` 时直接失败。
+  已解决（2026-12-06；fork 分支自行解析 `sessions_dir` 并传入）。
+- [x] **P0-4** `/session prune-images` 流式中可执行；dry-run 写文件；print/TUI 判断不一致。
+  已解决（2026-12-06；共用 `session_cmd::prune`；dry-run 不写不 flush；TUI 流式拒绝并重建聊天区；回归测试覆盖 dry-run 不产生副本）。
+
+### P1（前缀缓存、预算与目录语义）
+
+- [ ] **P1-5** 记忆召回对历史消息的注入依赖墙钟时间，周期性触发前缀 `Rewrite`；快照按 agent 重建而非按会话。 → `D-3`
+- [ ] **P1-6** 召回注入量不计入 compaction/上下文预算，可能把请求推过窗口。 → `D-3`
+- [x] **P1-7** 启动路径未把有效 `session_dir` 传给 builtin 扩展；`--session-id` 归档压缩静默退化。
+  已解决（2026-12-06；main 用 `AgentSession::session_dir()`；`--session-id` 传已解析目录）。
+- [ ] **P1-8** `prune_images` 按文件顺序而非当前分支保留图片；dry-run 尺寸估算；文本块未合并。 → `D-1`、`D-4`
+  （第 4 点“bytes_after 直接取 bytes_before”经复核不成立。）
+- [x] **P1-9** `/history` 的“继续”提示对跨项目命中不可用。
+  已解决（2026-12-06；`SessionHit.path` + 跨目录输出绝对路径；回归测试 `cross_project_hits_use_absolute_path`）。
+
+### P2（效率 / 一致性 / 健壮性）
+
+- [ ] **P2-10** PrefixGuard 每轮全量克隆并序列化请求（图片场景内存放大）。 → `D-7`
+- [x] **P2-11** `fork_session` 写 `cwd: "."`，与 `Session::fork_from` 不一致。
+  已解决（2026-12-06；新增 `target_cwd` 参数，三处 TUI 调用传 `app.cwd`；回归测试 `fork_session_records_target_cwd`）。
+- [x] **P2-12** compaction 的 `abort_compaction` 未接入 LLM 调用，实际不可中止。
+  已解决（2026-12-06；删除名不副实的 API 与 `compaction_cancel`，不再宣称 pi-compatible abort）。
+- [ ] **P2-13** TUI 侧记忆读写仍绑定进程 cwd，与 print 模式不一致。 → `D-5`
+- [x] **P2-14** `file_search` guideline 引用默认关闭的 tree-sitter 工具。
+  已解决（2026-12-06；guideline 只保留 grep 语义，tree-sitter 扩展自带指引）。
+- [x] **P2-15** `auth.json` 打开/加锁失败会 panic。
+  已解决（2026-12-06；改为 `std::io::Result` 传播，reload 告警降级；回归测试 `unopenable_auth_path_returns_error_instead_of_panicking`）。
+- [x] **P2-16** `--export` 在 help 中列出但未实现。
+  已解决（2026-12-06；实现 `--export <path>`，HTML / `.jsonl` 双格式，`--json` 契约兼容；回归测试 `export_flag_writes_html`）。
+
+### P3（整洁 / 文档一致性）
+
+- [ ] **P3-17** 记忆索引在前缀中注入时间派生的新鲜度标记，偏离 AGENTS 描述。 → `D-3`
+- [ ] **P3-18** `/memory verify` 对已过期条目不生效；`upsert` 清空 `last_verified_at` 与文档措辞不一致。 → `D-6`
+- [ ] **P3-19** 行尾噪声：CRLF 文件与缺失的 `.gitattributes` 污染 diff。 → `D-8`
+
+---
+
+## grok-build 对标项（功能性，不计入缺陷编号）
+
+> 2026-12-06 对比 `xai-org/grok-build` 后整理。只记录值得做/已做的工程项；框架替换与产品化外设的“不采纳”决策见 `D-9`～`D-13`。
+
+- [x] **G-1** panic 时恢复终端（kitty 协议 / bracketed paste / raw mode / 光标）。
+  已解决（2026-12-06；`tui::terminal::install_panic_hook` + `ProcessTerminal::drop` 兜底）。
+- [x] **G-2** `/doctor` 终端自检（颜色 / 复用器 / SSH / 键盘协议 / 剪贴板 / Locale / CJK 宽度）。
+  已解决（2026-12-06；TUI 与 print 模式共用，`--json` 契约兼容）。
+- [x] **G-3** `bash` 后台任务，不阻塞回合。
+  已解决（2026-12-06；`background: true` + `task_output` / `task_kill` + footer `bg:N`，退出时清理）。
+- [x] **G-4** Stop 闸门：回合结束前允许扩展要求继续。
+  已解决（2026-12-06；`Extension::stop_hooks` / Rhai `add_stop_hook`，最多 8 次续跑）。
+- [x] **G-5** 外部编辑器编辑 prompt。
+  已解决（核对发现早已实现：`Ctrl+G` → `$VISUAL`/`$EDITOR`，挂起并恢复 TUI）。
+- [x] **G-6** 草稿暂存（`Ctrl+S` 暂存 / 空编辑区恢复），避免长 prompt 被命令打断后丢失。
+  已解决（2026-12-06；`App.draft_stash` + `ACTION_APP_DRAFT_STASH`，有内容暂存、空编辑区恢复；测试 `test_ctrl_s_returns_draft_stash`）。
+- [x] **G-7** 破坏性命令兜底（`rm -rf /`、`mkfs`、`git push --force` 等）在 `before_tool_call` 链上直接 deny。
+  已解决（2026-12-06；`deny_destructive_command` 覆盖根/家目录递归强删、`mkfs* /dev/*`、`dd of=/dev/*`、`chmod -R 777 /`、强推 main/master；剥离 `VAR=`/`sudo`/`env`/`timeout`/`nice`；3 组测试）。
+- [x] **G-8** footer 增加 turn 计时（当前只有 cost / context% / bg）。
+  已解决（2026-12-06；`set_streaming` 维护 `turn_started_at`，运行时显示 `⏱N.Ns`，结束/中断自动清除）。
+- [ ] **G-9** 生命周期钩子扩展（`UserPromptSubmit` 拒绝、`SessionEnd` 外部进程），对齐 grok 的 hook 覆盖面。
+  方案：在现有 stop hook 注册表旁扩展事件枚举；属于可选增强，优先级低于 G-6～G-8。
