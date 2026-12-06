@@ -198,6 +198,25 @@ fn early_image_modality_failure_keeps_single_json_object() {
 }
 
 #[test]
+fn bare_path_switches_workspace_and_keeps_the_command() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let output = rab(home.path(), &["./proj", "--no-session", "/doctor"]);
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&project.display().to_string()),
+        "cwd not switched: {stdout}"
+    );
+}
+
+#[test]
 fn cd_flag_switches_workspace() {
     let home = tempfile::tempdir().unwrap();
     let project = home.path().join("proj");

@@ -73,7 +73,7 @@
 
 ## Workspace selection
 - `-C/--cd <dir>` switches the working directory at startup; it accepts any relative or absolute path and is the unambiguous form.
-- Bare `rab <path>` switches only when the single positional argument looks like a path (`.`, `..`, `~`, `/`, `./…`, `../…`, `~/…`, or an absolute path with at least two components) and is an existing directory. Plain words (`rab notes`) stay prompts, and single-component absolute paths (`/cache-stats`, `/doctor`) stay slash commands.
+- Bare `rab <path>` switches when the first positional argument looks like a path (`.`, `..`, `~`, `/`, `./…`, `../…`, `~/…`, or an absolute path outside the root) and is an existing directory; only that argument is consumed, so `rab ./proj "fix it"` keeps the prompt. Plain words (`rab notes`) stay prompts, and single-component absolute paths (`/cache-stats`, `/doctor`) stay slash commands.
 - A path-like argument that is not a directory fails fast; it never falls back to a prompt.
 - The switch happens before settings, session-dir derivation, context-file discovery and memory scope, so all of them use the new directory. Relative `--session`, `--session-dir` and `--export` paths resolve against it.
 

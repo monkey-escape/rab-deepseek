@@ -89,12 +89,13 @@ async fn main() -> anyhow::Result<()> {
     // 上下文文件与 memory 项目作用域都以新目录为准。
     let pre_cwd = std::env::current_dir()?;
     match rab::cli::workspace::resolve(&args, &pre_cwd) {
-        Ok(Some(dir)) => {
-            std::env::set_current_dir(&dir)
-                .map_err(|e| anyhow::anyhow!("无法切换到工作目录 {}：{e}", dir.display()))?;
-            // 裸路径已被消费，不能再当成提示词；`-C` 之后的参数仍保留。
-            if args.cd_path.is_none() {
-                args.message_parts.clear();
+        Ok(Some(target)) => {
+            std::env::set_current_dir(&target.path).map_err(|e| {
+                anyhow::anyhow!("无法切换到工作目录 {}：{e}", target.path.display())
+            })?;
+            // 裸路径只消费自己，其余参数继续作为提示词；`-C` 不消费任何参数。
+            if target.consume_argument {
+                args.message_parts.remove(0);
             }
         }
         Ok(None) => {}

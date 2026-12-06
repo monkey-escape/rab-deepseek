@@ -224,6 +224,7 @@ pub fn print_help() {
   rab                           交互模式
   rab "列出所有 .rs 文件"       交互模式并附带初始提示
   rab ./subproject              以该目录为工作区打开交互模式
+  rab ./subproject "修复问题"   切换工作区并发送提示词
   rab -C ../other               显式切换工作区（目录名不必像路径）
   rab -c "我们刚才聊了什么？"   继续上一个会话
   rab -n "重构" "修复这个问题"  带消息的命名会话
