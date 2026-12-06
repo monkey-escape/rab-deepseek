@@ -402,6 +402,8 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                     agent_session.on_thinking_level_change(level);
                 }
             }
+            // 新会话使用新的记忆召回快照（旧快照不跨会话复用）。
+            app.refresh_memory_recall();
 
             // Refresh the frozen prompt timestamp for the fresh session.
             if let Some(ref sess) = app.session {

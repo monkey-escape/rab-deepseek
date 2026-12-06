@@ -227,6 +227,10 @@ pub struct App {
     /// Settings reference for persisting toggle changes.
     pub settings: crate::settings::Settings,
 
+    /// 会话级记忆召回快照：切换会话时重建，agent 重建（模型/上下文变化）
+    /// 时复用，保证同一会话的历史召回重放逐字节稳定。
+    pub memory_recall: Option<crate::provider::openai_compat::MemoryRecall>,
+
     /// Header component (welcome/onboarding).
     pub header: Rc<RefCell<crate::agent::ui::components::HeaderComponent>>,
 
@@ -325,6 +329,28 @@ impl App {
         if let Some(ref cc) = config.settings.compaction {
             agent_session.apply_compaction_config(cc);
         }
+
+        // 会话级召回快照：agent 重建（模型/上下文变化）时复用；切换会话时
+        // 由 `refresh_memory_recall` 重建。快照时间冻结过期/新鲜度计算。
+        let recall_config = crate::memory::RecallConfig {
+            limit: config.settings.memory_recall_limit(),
+            max_chars: config.settings.memory_recall_max_chars(),
+            context_window_tokens: context_window as usize,
+        };
+        agent_session.set_recall_overhead_per_user_tokens(recall_config.overhead_tokens_per_user());
+        let memory_recall = if recall_config.limit == 0 {
+            None
+        } else {
+            let store = crate::memory::MemoryStore::new(
+                std::path::Path::new(agent_session.session().cwd()),
+                &config.agent_dir,
+            );
+            Some(crate::provider::openai_compat::MemoryRecall::new(
+                &store,
+                recall_config,
+            ))
+        };
+
         let (tx, rx) = mpsc::unbounded_channel();
         use crate::agent::ui::theme::current_theme;
         let theme = current_theme().clone();
@@ -560,6 +586,7 @@ impl App {
             api_key: config.api_key,
             scoped_model_ids: config.settings.enabled_models.clone(),
             settings: config.settings,
+            memory_recall,
             auto_compact: true,
             status_text: None,
             context_files: context_file_paths.clone(),
@@ -609,6 +636,34 @@ impl App {
     /// Refresh git branch for footer display.
     pub fn refresh_git_branch(&self) {
         self.footer_provider.borrow_mut().refresh_git_branch();
+    }
+
+    /// 重建会话级记忆召回快照（新会话 / 切换会话时调用）。
+    /// agent 重建不调用，保证同一会话内历史召回重放稳定。
+    pub fn refresh_memory_recall(&mut self) {
+        let recall_config = crate::memory::RecallConfig {
+            limit: self.settings.memory_recall_limit(),
+            max_chars: self.settings.memory_recall_max_chars(),
+            context_window_tokens: self
+                .registry
+                .resolve(&self.model, Some(&self.current_provider))
+                .map(|r| r.model_config.context_window as usize)
+                .unwrap_or_else(|_| {
+                    crate::agent::base_model_config(&self.model).context_window as usize
+                }),
+        };
+        if let Some(ref mut session) = self.session {
+            session.set_recall_overhead_per_user_tokens(recall_config.overhead_tokens_per_user());
+        }
+        self.memory_recall = if recall_config.limit == 0 {
+            None
+        } else {
+            let store = crate::memory::MemoryStore::new(&self.project_cwd(), &self.agent_dir);
+            Some(crate::provider::openai_compat::MemoryRecall::new(
+                &store,
+                recall_config,
+            ))
+        };
     }
 
     /// 会话所属项目的 cwd：记忆 recall / 记忆命令 / MCP 配置等项目作用域使用。
@@ -762,6 +817,8 @@ impl App {
                 ext.on_session_start("reload");
             }
         }
+        // 新会话需要新的记忆快照（条目不跨会话复用）。
+        self.refresh_memory_recall();
         // Refresh the frozen prompt timestamp (and prompt) for this session.
         self.prompt_started_at = started_at;
         super::overlays::refresh_agent_config(self);

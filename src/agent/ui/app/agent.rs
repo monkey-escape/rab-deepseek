@@ -185,22 +185,8 @@ pub fn build_fresh_agent(
         .map(|r| r.rab_compat.clone())
         .unwrap_or_default();
     let thinking_map = resolved.as_ref().and_then(|r| r.thinking_map.clone());
-    let memory_recall = {
-        let limit = app.settings.memory_recall_limit();
-        if limit == 0 {
-            None
-        } else {
-            let store = crate::memory::MemoryStore::new(&app.project_cwd(), &app.agent_dir);
-            Some(crate::provider::openai_compat::MemoryRecall::new(
-                &store,
-                crate::memory::RecallConfig {
-                    limit,
-                    max_chars: app.settings.memory_recall_max_chars(),
-                    context_window_tokens: mc.context_window as usize,
-                },
-            ))
-        }
-    };
+    // 复用会话级快照：agent 重建不刷新记忆/时间，历史召回保持逐字节稳定。
+    let memory_recall = app.memory_recall.clone();
 
     let tools: Vec<Box<dyn yoagent::types::AgentTool>> = app
         .extensions
