@@ -144,11 +144,40 @@ fn collect_file_operations(
 // Compaction Settings
 // ═══════════════════════════════════════════════════════════════════════
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompactionMode {
+    /// LLM 摘要（默认，保留语义）。
+    #[default]
+    Summary,
+    /// 归档指针：不调用 LLM，指向当前会话记录。
+    Archive,
+}
+
+impl CompactionMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "summary" => Some(Self::Summary),
+            "archive" => Some(Self::Archive),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Archive => "archive",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompactionSettings {
     pub enabled: bool,
     pub reserve_tokens: u64,
     pub keep_recent_tokens: u64,
+    pub mode: CompactionMode,
+    /// 二次压缩的最小收益比例；0 表示不检查。
+    pub min_reduction_ratio: f64,
 }
 
 impl Default for CompactionSettings {
@@ -157,6 +186,8 @@ impl Default for CompactionSettings {
             enabled: true,
             reserve_tokens: 16_384,
             keep_recent_tokens: 20_000,
+            mode: CompactionMode::Summary,
+            min_reduction_ratio: 0.10,
         }
     }
 }
@@ -514,6 +545,37 @@ pub fn prepare_compaction(
         previous_summary,
         file_ops,
     })
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// Archive / repeat-compaction helpers
+// ═══════════════════════════════════════════════════════════════════════
+
+/// 归档指针文本：不调用 LLM，保留会话可检索性。
+pub fn archive_pointer(
+    session_id: &str,
+    first_kept_entry_id: &str,
+    archived_messages: usize,
+) -> String {
+    format!(
+        "此前的 {archived_messages} 条消息已归档到当前会话 {session_id}（保留自 entry {first_kept_entry_id} 起）。\n\
+         需要早期上下文时，用 session_search 搜索该会话，或重新打开会话查看归档记录。"
+    )
+}
+
+/// 二次压缩收益检查：被压缩的消息至少占当前上下文 `min_ratio` 才值得再摘要。
+/// 首次压缩（没有 previous_summary）始终放行。
+pub fn second_fold_reclaims_enough(prep: &CompactionPreparation, min_ratio: f64) -> bool {
+    if prep.previous_summary.is_none() || min_ratio <= 0.0 || prep.tokens_before == 0 {
+        return true;
+    }
+    let reclaimed: u64 = prep
+        .messages_to_summarize
+        .iter()
+        .chain(prep.turn_prefix_messages.iter())
+        .map(|message| message_tokens(message) as u64)
+        .sum();
+    (reclaimed as f64 / prep.tokens_before as f64) >= min_ratio
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1015,6 +1077,7 @@ mod tests {
             enabled: true,
             reserve_tokens: 0,
             keep_recent_tokens: keep,
+            ..CompactionSettings::default()
         };
 
         let prep = prepare_compaction(&entries, &settings).expect("split turn should prepare");
@@ -1025,5 +1088,60 @@ mod tests {
             "turn prefix file ops must reach the summary: {:?}",
             prep.file_ops
         );
+    }
+
+    #[test]
+    fn archive_pointer_names_session_and_range() {
+        let text = archive_pointer("sess-1", "entry-7", 42);
+        assert!(text.contains("sess-1"));
+        assert!(text.contains("entry-7"));
+        assert!(text.contains("42"));
+        assert!(text.contains("session_search"));
+    }
+
+    fn prep_for_ratio(message: &str, tokens_before: u64, previous: bool) -> CompactionPreparation {
+        CompactionPreparation {
+            first_kept_entry_id: "keep".to_string(),
+            messages_to_summarize: vec![AgentMessage::Llm(Message::user(message))],
+            turn_prefix_messages: Vec::new(),
+            is_split_turn: false,
+            tokens_before,
+            previous_summary: previous.then(|| "old summary".to_string()),
+            file_ops: create_file_ops(),
+        }
+    }
+
+    #[test]
+    fn second_fold_requires_minimum_reduction() {
+        let message = "x".repeat(4000); // ~1000 tokens
+        assert!(
+            second_fold_reclaims_enough(&prep_for_ratio(&message, 2000, true), 0.10),
+            "50% reclaimed should pass"
+        );
+        assert!(
+            !second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, true), 0.10),
+            "5% reclaimed should be skipped"
+        );
+        assert!(
+            second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, false), 0.10),
+            "first compaction always runs"
+        );
+        assert!(
+            second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, true), 0.0),
+            "ratio 0 disables the check"
+        );
+    }
+
+    #[test]
+    fn compaction_mode_parses() {
+        assert_eq!(
+            CompactionMode::parse("archive"),
+            Some(CompactionMode::Archive)
+        );
+        assert_eq!(
+            CompactionMode::parse(" SUMMARY "),
+            Some(CompactionMode::Summary)
+        );
+        assert_eq!(CompactionMode::parse("bogus"), None);
     }
 }

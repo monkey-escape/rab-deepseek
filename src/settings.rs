@@ -21,6 +21,14 @@ pub struct CompactionConfig {
     /// Number of most-recent tokens to always keep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_recent_tokens: Option<u64>,
+
+    /// "summary"（默认，LLM 摘要）或 "archive"（归档指针，不调用 LLM）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+
+    /// 二次压缩的最小收益比例（默认 0.10）；低于该比例跳过。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_reduction_ratio: Option<f64>,
 }
 
 /// Terminal display settings (pi's `terminal` block).
@@ -145,6 +153,8 @@ impl_deep_merge!(CompactionConfig, {
     enabled => merge_opt,
     reserve_tokens => merge_opt,
     keep_recent_tokens => merge_opt,
+    mode => merge_opt,
+    min_reduction_ratio => merge_opt,
 });
 
 impl_deep_merge!(TerminalConfig, {
@@ -1032,6 +1042,7 @@ mod tests {
                 enabled: Some(true),
                 reserve_tokens: Some(16000),
                 keep_recent_tokens: Some(20000),
+                ..CompactionConfig::default()
             }),
             ..Settings::default()
         };
@@ -1083,6 +1094,7 @@ mod tests {
                 enabled: Some(true),
                 reserve_tokens: Some(16000),
                 keep_recent_tokens: Some(20000),
+                ..CompactionConfig::default()
             }),
             ..Settings::default()
         };

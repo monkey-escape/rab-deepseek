@@ -219,6 +219,14 @@ impl AgentSession {
         if let Some(keep) = config.keep_recent_tokens {
             self.compaction_settings.keep_recent_tokens = keep;
         }
+        if let Some(ref mode) = config.mode
+            && let Some(parsed) = compaction_mod::CompactionMode::parse(mode)
+        {
+            self.compaction_settings.mode = parsed;
+        }
+        if let Some(ratio) = config.min_reduction_ratio {
+            self.compaction_settings.min_reduction_ratio = ratio.clamp(0.0, 1.0);
+        }
     }
 
     /// Enable or disable auto-compaction.
@@ -630,7 +638,10 @@ impl AgentSession {
             return Ok(None);
         }
 
-        if self.compaction_api_key.is_none() || self.model_name.is_empty() {
+        // 归档模式不需要 LLM；仅在有会话文件可检索时启用。
+        let archive_mode = self.compaction_settings.mode == compaction_mod::CompactionMode::Archive
+            && self.session_dir.is_some();
+        if !archive_mode && (self.compaction_api_key.is_none() || self.model_name.is_empty()) {
             return Ok(None);
         }
 
@@ -669,8 +680,26 @@ impl AgentSession {
             return Ok(None);
         };
 
-        // Generate summary text — split-turn vs single path differ only in prompt construction
-        let summary_text = if prep.is_split_turn && !prep.turn_prefix_messages.is_empty() {
+        // 二次压缩只在收益足够时执行，避免反复摘要/重写前缀。
+        if reason == CompactionReason::Threshold
+            && !compaction_mod::second_fold_reclaims_enough(
+                &prep,
+                self.compaction_settings.min_reduction_ratio,
+            )
+        {
+            tracing::debug!("compaction skipped: reclaimed context below minimum ratio");
+            return Ok(None);
+        }
+
+        // Generate summary text — archive mode skips the LLM entirely.
+        let archived_messages = prep.messages_to_summarize.len() + prep.turn_prefix_messages.len();
+        let summary_text = if archive_mode {
+            compaction_mod::archive_pointer(
+                &self.session_id(),
+                &prep.first_kept_entry_id,
+                archived_messages,
+            )
+        } else if prep.is_split_turn && !prep.turn_prefix_messages.is_empty() {
             // History summary
             let history_prompt = compaction_mod::build_summarization_prompt(
                 &prep.messages_to_summarize,
@@ -731,18 +760,34 @@ impl AgentSession {
             compaction_mod::format_file_operations(&read_files, &modified_files)
         );
 
-        let details = serde_json::to_value(compaction_mod::CompactionDetails {
+        let mut details = serde_json::to_value(compaction_mod::CompactionDetails {
             read_files,
             modified_files,
         })
-        .ok();
+        .unwrap_or(serde_json::Value::Null);
+        if let serde_json::Value::Object(ref mut map) = details {
+            map.insert(
+                "mode".to_string(),
+                serde_json::json!(self.compaction_settings.mode.as_str()),
+            );
+            if archive_mode {
+                map.insert(
+                    "sessionId".to_string(),
+                    serde_json::json!(self.session_id()),
+                );
+                map.insert(
+                    "archivedMessages".to_string(),
+                    serde_json::json!(archived_messages),
+                );
+            }
+        }
 
         let result = CompactionResult {
             summary: summary_with_files,
             first_kept_entry_id: prep.first_kept_entry_id.clone(),
             tokens_before: prep.tokens_before,
             estimated_tokens_after: None,
-            details,
+            details: Some(details),
         };
 
         // Append the compaction entry to the session and flush immediately:

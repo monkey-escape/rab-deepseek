@@ -49,6 +49,12 @@
 - Staleness uses `updated_at` and `memoryStaleAfterDays` (default 90, 0 disables age-based staleness). `/memory stale` and `/memory prune` always include `expires_at` entries that are already past, even with `--days 0`. Prune records `prune` revisions. Pinned entries are skipped unless `--include-pinned`; `--dry-run` must not modify anything.
 - `project` revisions are filtered to the current repo in `/memory history`; entries from other projects stay in the shared history file.
 
+## Compaction
+- Compaction is the only intentional prefix-cache reset. Do not rewrite earlier history outside a compaction.
+- Default `compaction.mode = "summary"` (LLM summary). `"archive"` writes a pointer to the current file-backed session instead of calling the LLM; it falls back to summary when `--no-session` has no file to search.
+- Auto (threshold) compaction runs a second fold only when the summarizable messages reclaim at least `compaction.minReductionRatio` (default 0.10) of context; manual/overflow compaction bypasses that check.
+- Archive pointers include the session id + first kept entry and point the model at `session_search`; session JSONL remains the lossless archive.
+
 ## Images and vision
 - `-i/--image <path>` is repeatable and accepts comma-separated paths; without a message it seeds the TUI with attachments for the first prompt. In the TUI use `/image <path>`, `/image` (list) and `/image clear`.
 - All attachments go through `util::image` (PNG/JPEG/GIF/WebP, 2000px longest side, 4.5MB base64, iterative downscale). Do not add format guessing beyond the extension list.
