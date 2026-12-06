@@ -97,6 +97,9 @@ pub struct AgentSession {
     /// Estimated tokens for system prompt + tool definitions, counted
     /// toward the auto-compaction threshold alongside history messages.
     prompt_overhead_tokens: u64,
+    /// 每条 user 消息可能注入的记忆召回块 token 上界；计入压缩阈值，
+    /// 避免召回把请求推过上下文窗口。
+    recall_overhead_per_user_tokens: u64,
     /// Lifecycle event listeners.
     event_listeners: Vec<CompactionEventCallback>,
     /// Whether overflow recovery has already been attempted (prevents loops).
@@ -137,6 +140,7 @@ impl AgentSession {
             rab_compat: None,
             thinking_map: None,
             prompt_overhead_tokens: 0,
+            recall_overhead_per_user_tokens: 0,
             event_listeners: Vec::new(),
             overflow_recovery_attempted: false,
             last_summary_usage: None,
@@ -268,6 +272,12 @@ impl AgentSession {
     /// Set the estimated token overhead of the system prompt plus tool
     /// definitions. Counted toward the auto-compaction threshold so the
     /// trigger reflects the full request size, not just history.
+    /// 设置每条 user 消息的召回开销上界（token），用于压缩阈值估算。
+    /// 关闭召回时传 0。
+    pub fn set_recall_overhead_per_user_tokens(&mut self, tokens: u64) {
+        self.recall_overhead_per_user_tokens = tokens;
+    }
+
     pub fn set_prompt_overhead_tokens(&mut self, tokens: u64) {
         self.prompt_overhead_tokens = tokens;
     }
@@ -724,7 +734,13 @@ impl AgentSession {
                 .iter()
                 .map(|m| yoagent::context::message_tokens(m) as u64)
                 .sum();
-            let context_tokens = history_tokens + self.prompt_overhead_tokens;
+            let user_messages = context_msgs
+                .iter()
+                .filter(|m| matches!(m, AgentMessage::Llm(Message::User { .. })))
+                .count() as u64;
+            // 召回块不写入历史消息，按每条 user 的上界计入预算。
+            let recall_tokens = user_messages.saturating_mul(self.recall_overhead_per_user_tokens);
+            let context_tokens = history_tokens + self.prompt_overhead_tokens + recall_tokens;
             if !compaction_mod::should_compact(
                 context_tokens,
                 self.context_window,

@@ -488,27 +488,27 @@ pub async fn run_print(
         }
     }
     // 会话级召回快照：避免中途记忆变更改写历史消息前缀。
-    let memory_recall = {
-        let limit = settings.memory_recall_limit();
-        if limit == 0 {
-            None
-        } else {
-            let store = crate::memory::MemoryStore::new(
-                agent_session.cwd(),
-                &crate::cli::args::get_agent_dir(),
-            );
-            Some(crate::provider::openai_compat::MemoryRecall::new(
-                &store,
-                crate::memory::RecallConfig {
-                    limit,
-                    max_chars: settings.memory_recall_max_chars(),
-                    context_window_tokens: resolved
-                        .as_ref()
-                        .map(|r| r.model_config.context_window as usize)
-                        .unwrap_or(0),
-                },
-            ))
-        }
+    let recall_config = crate::memory::RecallConfig {
+        limit: settings.memory_recall_limit(),
+        max_chars: settings.memory_recall_max_chars(),
+        context_window_tokens: resolved
+            .as_ref()
+            .map(|r| r.model_config.context_window as usize)
+            .unwrap_or(0),
+    };
+    // 召回块不写历史，按每条 user 的上界计入压缩阈值。
+    agent_session.set_recall_overhead_per_user_tokens(recall_config.overhead_tokens_per_user());
+    let memory_recall = if recall_config.limit == 0 {
+        None
+    } else {
+        let store = crate::memory::MemoryStore::new(
+            agent_session.cwd(),
+            &crate::cli::args::get_agent_dir(),
+        );
+        Some(crate::provider::openai_compat::MemoryRecall::new(
+            &store,
+            recall_config,
+        ))
     };
 
     let api_key = resolved
