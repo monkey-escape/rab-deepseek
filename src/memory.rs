@@ -599,9 +599,16 @@ pub fn active_entries(entries: &[MemoryEntry]) -> Vec<MemoryEntry> {
                 best.insert(entry.subject_key.as_str(), entry);
             }
             Some(current) => {
-                let current_key = (current.scope == MemoryScope::Project, &current.updated_at);
-                let new_key = (entry.scope == MemoryScope::Project, &entry.updated_at);
-                if new_key > current_key {
+                // 项目覆盖全局；同层比较 `updated_at` 的解析值（RFC3339 字符串
+                // 在不同时区偏移下不能直接按字典序比较）。
+                let new_is_project = entry.scope == MemoryScope::Project;
+                let current_is_project = current.scope == MemoryScope::Project;
+                let newer = match (new_is_project, current_is_project) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => newer_updated_at(entry, current),
+                };
+                if newer {
                     best.insert(entry.subject_key.as_str(), entry);
                 }
             }
@@ -614,6 +621,24 @@ pub fn active_entries(entries: &[MemoryEntry]) -> Vec<MemoryEntry> {
             .then_with(|| a.name.cmp(&b.name))
     });
     out
+}
+
+/// 比较两条同作用域记忆的 `updated_at`：优先按 RFC3339 解析结果比较，
+/// 任一侧无法解析时退回字符串比较（保证确定性）。
+fn newer_updated_at(candidate: &MemoryEntry, current: &MemoryEntry) -> bool {
+    match (
+        parse_local_time(&candidate.updated_at),
+        parse_local_time(&current.updated_at),
+    ) {
+        (Some(a), Some(b)) => {
+            if a == b {
+                candidate.updated_at > current.updated_at
+            } else {
+                a > b
+            }
+        }
+        _ => candidate.updated_at > current.updated_at,
+    }
 }
 
 /// 每轮召回的配置。
@@ -1481,6 +1506,29 @@ mod tests {
         assert_eq!(active[0].description, "使用 pnpm");
         // 更新写回同一文件。
         assert_eq!(active[0].path, old.path);
+    }
+
+    #[test]
+    fn same_scope_compares_updated_at_as_timestamps() {
+        let entry = |updated_at: &str, description: &str| MemoryEntry {
+            scope: MemoryScope::Project,
+            name: description.to_string(),
+            description: description.to_string(),
+            subject_key: "tz.test".to_string(),
+            pinned: false,
+            updated_at: updated_at.to_string(),
+            body: String::new(),
+            expires_at: None,
+            volatility: None,
+            last_verified_at: None,
+            path: std::path::PathBuf::from(format!("/tmp/{description}.md")),
+        };
+        // 字符串序把 10:00+08:00 排在 03:00+00:00 之后，但实际时间更早。
+        let earlier = entry("2026-12-06T10:00:00+08:00", "较早");
+        let later = entry("2026-12-06T03:00:00+00:00", "较新");
+        let active = active_entries(&[earlier, later]);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].description, "较新", "应按时间而非字符串序取最新");
     }
 
     #[test]
