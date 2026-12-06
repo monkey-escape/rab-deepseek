@@ -1,7 +1,10 @@
 //! 离线 CLI 冒烟测试：只覆盖不触网、可重复的契约与失败路径。
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 fn rab(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rab"))
@@ -410,4 +413,99 @@ fn relative_session_dir_keeps_the_original_file() {
     );
     let rewritten = std::fs::read_to_string(&path).unwrap();
     assert_eq!(rewritten.matches("\"type\":\"image\"").count(), 1);
+}
+
+/// 写入一份把 `deepseek` 指向本地 mock 的配置，便于验证 print 模式的失败契约。
+fn write_mock_deepseek_config(home: &Path, port: u16) {
+    let dir = home.join(".rab").join("agent");
+    std::fs::create_dir_all(&dir).unwrap();
+    let models = format!(
+        r#"{{"providers":{{"deepseek":{{"name":"Mock","baseUrl":"http://127.0.0.1:{port}","api":"openai-completions","models":[{{"id":"deepseek-flash","name":"Mock Flash","contextWindow":128000,"maxTokens":8192}}]}}}}}}"#
+    );
+    std::fs::write(dir.join("models.json"), models).unwrap();
+    std::fs::write(
+        dir.join("auth.json"),
+        r#"{"deepseek":{"type":"api_key","key":"test-key"}}"#,
+    )
+    .unwrap();
+}
+
+/// 只服务一个请求并返回指定 HTTP 错误的本地 mock。
+fn spawn_http_error_server(status: u16, body: &'static str) -> (u16, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut content_length = 0usize;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some(value) =
+                            line.to_ascii_lowercase().strip_prefix("content-length:")
+                        {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut request_body = vec![0u8; content_length];
+                    let _ = reader.read_exact(&mut request_body);
+                    let response = format!(
+                        "HTTP/1.1 {status} Mock Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                    return;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    (port, handle)
+}
+
+/// P1-25：溢出恢复失败（无可压缩历史）必须非零退出，且 `--json` 只输出一个对象。
+#[test]
+fn overflow_recovery_failure_exits_nonzero_with_single_json_object() {
+    let (port, server) =
+        spawn_http_error_server(413, r#"{"error":{"message":"context_length_exceeded"}}"#);
+    let home = tempfile::tempdir().unwrap();
+    write_mock_deepseek_config(home.path(), port);
+
+    let output = rab(home.path(), &["--json", "--no-session", "hello"]);
+    server.join().unwrap();
+
+    assert!(
+        !output.status.success(),
+        "溢出未恢复时退出码必须非零，stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.lines().count(),
+        1,
+        "stdout 必须恰好一行 JSON：{stdout}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout 不是有效 JSON");
+    assert_eq!(json["ok"], false, "json={json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("上下文溢出")),
+        "json={json}"
+    );
 }

@@ -106,6 +106,15 @@ pub fn emit_local_json_error(model: &str, provider: &str, error: &str) -> anyhow
     Ok(())
 }
 
+/// 指令发给持有 Agent 的驱动器任务。
+///
+/// `ReplaceMessages` 用于溢出压缩后把会话里压缩过的上下文同步给正在运行的
+/// Agent；只发 `Prompt` 会让 Agent 继续使用压缩前的内存历史而再次溢出。
+enum DriverCommand {
+    Prompt(Vec<AgentMessage>),
+    ReplaceMessages(Vec<AgentMessage>),
+}
+
 /// Run a single-turn agent session in print mode.
 ///
 /// Dispatches to the appropriate yoagent provider based on the model's
@@ -168,15 +177,21 @@ pub async fn run_print_mode(
     let user_message = crate::agent::types::user_message_with_images(&message, &images);
     let agent_message = AgentMessage::Llm(user_message.clone());
 
-    // 驱动器持有 Agent：每次从 req_rx 取一组消息跑一个回合，这样 stop 闸门
-    // 可以在同一进程内继续对话（Agent 不可 Clone，不能按回合重建任务）。
-    let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<AgentMessage>>();
+    // 驱动器持有 Agent：每次从 req_rx 取一条命令执行，这样 stop 闸门可以在同一
+    // 进程内继续对话；压缩后也能把新上下文替换进正在运行的 Agent（Agent 不可
+    // Clone，不能按回合重建任务）。
+    let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<DriverCommand>();
     let agent_handle = tokio::spawn(async move {
-        while let Some(msgs) = req_rx.recv().await {
-            agent.prompt_messages_with_sender(msgs, yo_tx.clone()).await;
+        while let Some(cmd) = req_rx.recv().await {
+            match cmd {
+                DriverCommand::Prompt(msgs) => {
+                    agent.prompt_messages_with_sender(msgs, yo_tx.clone()).await;
+                }
+                DriverCommand::ReplaceMessages(msgs) => agent.replace_messages(msgs),
+            }
         }
     });
-    let _ = req_tx.send(vec![agent_message.clone()]);
+    let _ = req_tx.send(DriverCommand::Prompt(vec![agent_message.clone()]));
 
     // 用户消息由 `agent_session.on_agent_event` 在 `MessageEnd` 时持久化（与 TUI
     // 一致）。这里不能再 append 一次：Agent 会为每条 prompt 消息发出 MessageEnd，
@@ -403,7 +418,7 @@ pub async fn run_print_mode(
                                 let msg = AgentMessage::Llm(
                                     crate::agent::types::user_message_with_images(&reason, &[]),
                                 );
-                                let _ = req_tx.send(vec![msg]);
+                                let _ = req_tx.send(DriverCommand::Prompt(vec![msg]));
                                 continuation_requested = true;
                             } else {
                                 eprintln!(
@@ -493,6 +508,12 @@ pub async fn run_print_mode(
 
         // 上下文溢出：压缩后重发本轮（次数受配置限制），避免直接把 413 抛给用户。
         if overflow_detected && overflow_recovery && overflow_retries < overflow_retry_limit {
+            // 失败的本轮 user 消息已经写入会话（user + 错误 assistant + 成本元
+            // 数据）。必须在压缩追加 head 之前移除，否则压缩后的上下文仍包含
+            // 它，重发后会话/回放会出现两条相同请求。
+            if agent_session.session_mut().prune_orphan_user_message() {
+                agent_session.ensure_flushed();
+            }
             match agent_session.check_overflow_compact(true).await {
                 Ok(true) => {
                     overflow_retries += 1;
@@ -507,15 +528,38 @@ pub async fn run_print_mode(
                     // agent_session 在 MessageEnd 时记入会话成本。
                     tool_starts.clear();
                     report.usage = Usage::default();
+                    // 摘要请求没有 assistant 消息，单独并入 JSON usage。
+                    if let Some(summary_usage) = agent_session.take_last_summary_usage() {
+                        report.add_usage(&summary_usage);
+                    }
                     eprintln!("{} 上下文已压缩，正在重试…", colored::Colorize::yellow("!"));
-                    let _ = req_tx.send(vec![agent_message.clone()]);
+                    // 把压缩后的历史同步给运行中的 Agent，再重发完整 user 消息
+                    //（含图片）。两条命令在同一通道内按序执行。
+                    let context = agent_session.session().build_context().messages;
+                    let _ = req_tx.send(DriverCommand::ReplaceMessages(context));
+                    let _ = req_tx.send(DriverCommand::Prompt(vec![agent_message.clone()]));
                     continue 'turns;
                 }
-                Ok(false) => {}
-                Err(e) => eprintln!(
-                    "{}",
-                    colored::Colorize::yellow(format!("溢出恢复失败：{e}").as_str())
-                ),
+                Ok(false) => {
+                    // 没有可压缩的历史：恢复失败必须体现在退出码与 --json 的
+                    // `error` 上，不能静默当作成功。
+                    let msg = "上下文溢出，且没有可压缩的历史；请 /compact 或新开会话。";
+                    eprintln!(
+                        "{}{}",
+                        colored::Colorize::red("✗ "),
+                        colored::Colorize::red(msg)
+                    );
+                    report.error = Some(msg.to_string());
+                }
+                Err(e) => {
+                    let msg = format!("溢出恢复失败：{e}");
+                    eprintln!(
+                        "{}{}",
+                        colored::Colorize::red("✗ "),
+                        colored::Colorize::red(msg.as_str())
+                    );
+                    report.error = Some(msg);
+                }
             }
         } else if overflow_detected {
             // 自动恢复关闭或已达上限：明确告知用户，而不是只留一条“准备重试”。
@@ -536,7 +580,12 @@ pub async fn run_print_mode(
 
     // Run auto-compaction if needed
     match agent_session.check_auto_compact().await {
-        Ok(true) => eprintln!("{}", colored::Colorize::dimmed("✓ 压缩已完成")),
+        Ok(true) => {
+            if let Some(summary_usage) = agent_session.take_last_summary_usage() {
+                report.add_usage(&summary_usage);
+            }
+            eprintln!("{}", colored::Colorize::dimmed("✓ 压缩已完成"));
+        }
         Ok(false) => {}
         Err(e) => eprintln!(
             "{}",
