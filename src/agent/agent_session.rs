@@ -30,12 +30,13 @@ impl std::fmt::Display for CompactionReason {
 /// Matches pi's `compaction_start` / `compaction_end` event semantics.
 #[derive(Debug, Clone)]
 pub enum CompactionEvent {
-    /// Compaction has started with the given reason.
+    /// Compaction is actually going to run (emitted after all skip checks).
     Start { reason: CompactionReason },
-    /// Compaction completed successfully.
+    /// Compaction completed (successfully or aborted).
+    /// `result` is `None` when the run failed before producing a summary.
     End {
         reason: CompactionReason,
-        result: CompactionResult,
+        result: Option<CompactionResult>,
         aborted: bool,
         will_retry: bool,
         error_message: Option<String>,
@@ -278,6 +279,17 @@ impl AgentSession {
         for listener in &self.event_listeners {
             listener(event);
         }
+    }
+
+    /// 压缩中途失败时补发 End（Start 已发过），保持事件配对。
+    fn emit_compaction_abort(&self, reason: &CompactionReason, will_retry: bool, error: &str) {
+        self.emit_compaction_event(&CompactionEvent::End {
+            reason: reason.clone(),
+            result: None,
+            aborted: true,
+            will_retry,
+            error_message: Some(error.to_string()),
+        });
     }
 
     /// Reset overflow recovery state (called when starting a new turn).
@@ -649,10 +661,6 @@ impl AgentSession {
             return Ok(None);
         }
 
-        self.emit_compaction_event(&CompactionEvent::Start {
-            reason: reason.clone(),
-        });
-
         let entries = self.inner.get_entries();
 
         // Check threshold
@@ -687,6 +695,12 @@ impl AgentSession {
             tracing::debug!("compaction skipped: reclaimed context below minimum ratio");
             return Ok(None);
         }
+
+        // 所有跳过检查都已完成：此后才会真正压缩，因此在这里发 Start，
+        // 保证每个 Start 必有配对的 End（不会“开始但永不结束”）。
+        self.emit_compaction_event(&CompactionEvent::Start {
+            reason: reason.clone(),
+        });
 
         // Generate summary text — archive mode skips the LLM entirely.
         let archived_messages = prep.messages_to_summarize.len() + prep.turn_prefix_messages.len();
@@ -729,12 +743,19 @@ impl AgentSession {
                 prep.previous_summary.as_deref(),
                 custom_instructions,
             );
-            let (history_text, _history_usage) = self
+            let (history_text, _history_usage) = match self
                 .call_provider_for_summary(
                     compaction_mod::SUMMARIZATION_SYSTEM_PROMPT,
                     &history_prompt,
                 )
-                .await?;
+                .await
+            {
+                Ok(value) => value,
+                Err(err) => {
+                    self.emit_compaction_abort(&reason, will_retry, &err);
+                    return Err(err);
+                }
+            };
 
             // Turn prefix summary
             let prefix_conversation =
@@ -752,12 +773,19 @@ impl AgentSession {
                  - [理解保留的最近工作所需的信息]\n\n\
                  保持简洁。聚焦于理解保留的后缀所必需的内容。"
             );
-            let (prefix_text, _prefix_usage) = self
+            let (prefix_text, _prefix_usage) = match self
                 .call_provider_for_summary(
                     compaction_mod::SUMMARIZATION_SYSTEM_PROMPT,
                     &prefix_prompt,
                 )
-                .await?;
+                .await
+            {
+                Ok(value) => value,
+                Err(err) => {
+                    self.emit_compaction_abort(&reason, will_retry, &err);
+                    return Err(err);
+                }
+            };
 
             format!(
                 "{}\n\n---\n\n**轮次上下文（拆分轮次）：**\n\n{}",
@@ -769,9 +797,16 @@ impl AgentSession {
                 prep.previous_summary.as_deref(),
                 custom_instructions,
             );
-            let (text, _usage) = self
+            let (text, _usage) = match self
                 .call_provider_for_summary(compaction_mod::SUMMARIZATION_SYSTEM_PROMPT, &prompt)
-                .await?;
+                .await
+            {
+                Ok(value) => value,
+                Err(err) => {
+                    self.emit_compaction_abort(&reason, will_retry, &err);
+                    return Err(err);
+                }
+            };
             text
         };
 
@@ -839,10 +874,9 @@ impl AgentSession {
             ..result
         };
 
-        // Emit compaction_end
         self.emit_compaction_event(&CompactionEvent::End {
             reason,
-            result: final_result.clone(),
+            result: Some(final_result.clone()),
             aborted: false,
             will_retry,
             error_message: None,
