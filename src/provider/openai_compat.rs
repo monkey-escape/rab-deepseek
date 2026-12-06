@@ -207,6 +207,9 @@ pub struct RabOpenAiCompatProvider {
 pub struct MemoryRecall {
     pub entries: Vec<crate::memory::MemoryEntry>,
     pub config: crate::memory::RecallConfig,
+    /// 会话快照时间：过期与新鲜度均按此时间判断，历史召回重放不会因为
+    /// 墙钟推移而改写。TUI 在会话级别复用该快照，agent 重建不刷新它。
+    pub snapshot_at: chrono::DateTime<chrono::Local>,
 }
 
 impl MemoryRecall {
@@ -215,6 +218,7 @@ impl MemoryRecall {
         Self {
             entries: store.active(),
             config,
+            snapshot_at: chrono::Local::now(),
         }
     }
 }
@@ -667,7 +671,8 @@ fn inject_memory_recall(messages: &mut [Message], recall: &MemoryRecall) -> Opti
         if query.trim().is_empty() {
             continue;
         }
-        let Some((block, count)) = crate::memory::recall_block(active, &query, &recall.config)
+        let Some((block, count)) =
+            crate::memory::recall_block_at(active, &query, &recall.config, recall.snapshot_at)
         else {
             continue;
         };
@@ -1458,5 +1463,43 @@ mod tests {
         }];
         let value = content_to_openai(&content, &RabOpenAiCompat::default());
         assert_eq!(value, serde_json::json!("普通结果"));
+    }
+
+    /// P1-5：召回重放按快照时间判断过期，不随墙钟推进而改写历史。
+    #[test]
+    fn recall_uses_the_frozen_snapshot_time() {
+        use crate::memory::{MemoryMeta, MemoryScope, MemoryStore, RecallConfig};
+        let project = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(project.path(), agent.path());
+        let now = chrono::Local::now();
+        store
+            .upsert_with_meta(
+                MemoryScope::Project,
+                "project.deploy_region",
+                "部署到 eu-central-1",
+                false,
+                MemoryMeta {
+                    expires_at: Some((now + chrono::Duration::days(1)).to_rfc3339()),
+                    volatility: None,
+                },
+            )
+            .unwrap();
+
+        let mut recall = MemoryRecall::new(&store, RecallConfig::default());
+        let mut messages = vec![Message::User {
+            content: vec![Content::Text {
+                text: "部署到哪个区域？".into(),
+            }],
+            timestamp: 0,
+        }];
+
+        // 快照时间在过期之后：不注入。
+        recall.snapshot_at = now + chrono::Duration::days(2);
+        assert!(inject_memory_recall(&mut messages, &recall).is_none());
+
+        // 快照时间在过期之前：注入。
+        recall.snapshot_at = now;
+        assert!(inject_memory_recall(&mut messages, &recall).is_some());
     }
 }

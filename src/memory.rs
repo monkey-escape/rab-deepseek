@@ -94,7 +94,13 @@ impl Freshness {
 
 impl MemoryEntry {
     pub fn is_expired(&self) -> bool {
-        expires_at_in_past(self.expires_at.as_deref())
+        self.is_expired_at(chrono::Local::now())
+    }
+
+    /// 以固定快照时间判断过期；会话内召回重放必须使用同一时间，
+    /// 否则条目跨过 `expires_at` 会改写历史消息前缀。
+    pub fn is_expired_at(&self, now: chrono::DateTime<chrono::Local>) -> bool {
+        expires_at_in_past_at(self.expires_at.as_deref(), now)
     }
 
     pub fn is_volatile(&self) -> bool {
@@ -107,7 +113,7 @@ impl MemoryEntry {
     }
 
     pub fn freshness_at(&self, now: chrono::DateTime<chrono::Local>) -> Freshness {
-        if self.is_expired() {
+        if self.is_expired_at(now) {
             return Freshness::Expired;
         }
         let volatility = self.volatility.as_deref().unwrap_or("stable");
@@ -145,12 +151,12 @@ fn parse_local_time(value: &str) -> Option<chrono::DateTime<chrono::Local>> {
         .map(|time| time.with_timezone(&chrono::Local))
 }
 
-fn expires_at_in_past(value: Option<&str>) -> bool {
+fn expires_at_in_past_at(value: Option<&str>, now: chrono::DateTime<chrono::Local>) -> bool {
     let Some(value) = value else {
         return false;
     };
     chrono::DateTime::parse_from_rfc3339(value)
-        .map(|time| time.with_timezone(&chrono::Local) <= chrono::Local::now())
+        .map(|time| time.with_timezone(&chrono::Local) <= now)
         .unwrap_or(false)
 }
 
@@ -683,6 +689,23 @@ impl RecallConfig {
         self.context_window_tokens = tokens;
         self
     }
+
+    /// 单条 user 消息召回块的最坏 token 估算，用于 compaction/上下文预算。
+    /// 字符与 token 按 2:1 粗算，加上标签与换行开销；`limit = 0` 时为 0。
+    pub fn overhead_tokens_per_user(&self) -> u64 {
+        if self.limit == 0 {
+            return 0;
+        }
+        let chars = if self.max_chars == 0 {
+            0
+        } else {
+            self.effective_max_chars().saturating_add(160)
+        };
+        // `max_chars = 0`（显式不限制）没有上界，按 0 计会让预算失真；
+        // 此时给一个保守的默认单块预算。
+        let chars = if chars == 0 { 1_600 } else { chars };
+        (chars.div_ceil(2)) as u64
+    }
 }
 
 const BM25_K1: f64 = 1.2;
@@ -693,6 +716,17 @@ const BM25_B: f64 = 0.75;
 /// DeepSeek 不提供 embeddings 接口，这里使用本地 BM25（ASCII 词 + 中文二字组），
 /// 零索引、零网络；同分时较新条目优先。快照由调用方固定。
 pub fn recall(entries: &[MemoryEntry], query: &str, config: &RecallConfig) -> Vec<MemoryEntry> {
+    recall_at(entries, query, config, chrono::Local::now())
+}
+
+/// 以固定快照时间执行召回；过期与新鲜度都按 `now` 判断，保证同一会话内
+/// 历史消息的召回重放逐字节稳定。
+pub fn recall_at(
+    entries: &[MemoryEntry],
+    query: &str,
+    config: &RecallConfig,
+    now: chrono::DateTime<chrono::Local>,
+) -> Vec<MemoryEntry> {
     if config.limit == 0 {
         return Vec::new();
     }
@@ -710,7 +744,7 @@ pub fn recall(entries: &[MemoryEntry], query: &str, config: &RecallConfig) -> Ve
 
     let documents: Vec<Document<'_>> = entries
         .iter()
-        .filter(|entry| !entry.pinned && !entry.description.is_empty() && !entry.is_expired())
+        .filter(|entry| !entry.pinned && !entry.description.is_empty() && !entry.is_expired_at(now))
         .map(|entry| {
             let haystack = format!(
                 "{} {} {} {}",
@@ -770,7 +804,7 @@ pub fn recall(entries: &[MemoryEntry], query: &str, config: &RecallConfig) -> Ve
             if !phrase.is_empty() && doc.haystack.contains(&phrase) {
                 score += 1.0;
             }
-            score *= doc.entry.freshness().recall_weight();
+            score *= doc.entry.freshness_at(now).recall_weight();
             Some((score, doc.entry))
         })
         .collect();
@@ -803,7 +837,17 @@ pub fn recall_block(
     query: &str,
     config: &RecallConfig,
 ) -> Option<(String, usize)> {
-    let picked = recall(entries, query, config);
+    recall_block_at(entries, query, config, chrono::Local::now())
+}
+
+/// 以固定快照时间渲染召回块（会话内历史重放使用同一时间）。
+pub fn recall_block_at(
+    entries: &[MemoryEntry],
+    query: &str,
+    config: &RecallConfig,
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<(String, usize)> {
+    let picked = recall_at(entries, query, config, now);
     if picked.is_empty() {
         return None;
     }
@@ -935,18 +979,13 @@ pub fn render_index(entries: &[MemoryEntry], budget_chars: usize) -> Option<Stri
     let mut skipped = 0usize;
     for entry in candidates {
         let (description, _) = crate::util::truncate::truncate_chars(&entry.description, 100);
-        let freshness = entry.freshness();
-        let marker = if freshness == Freshness::Fresh {
-            String::new()
-        } else {
-            format!("[{}]", freshness.label())
-        };
+        // 前缀必须字节稳定：索引不渲染由墙钟派生的新鲜度/过期标记；
+        // 新鲜度只在 /memory 列表与召回评分中使用。
         let line = format!(
-            "- [{}] {}（{}）{}：{}",
+            "- [{}] {}（{}）：{}",
             entry.scope.label(),
             entry.name,
             entry.subject_key,
-            marker,
             description
         );
         let cost = line.chars().count() + 1;
@@ -1814,5 +1853,77 @@ mod tests {
         assert!(block.starts_with("<memory-recall"));
         assert!(block.contains("[项目] 部署到 eu-central-1"));
         assert!(block.ends_with("</memory-recall>"));
+    }
+
+    /// P1-5：召回按固定快照时间判断过期，历史重放不受墙钟影响。
+    #[test]
+    fn recall_uses_the_frozen_snapshot_time() {
+        let (_root, _agent, store) = store();
+        let now = chrono::Local::now();
+        let expires = (now + chrono::Duration::days(1)).to_rfc3339();
+        store
+            .upsert_with_meta(
+                MemoryScope::Project,
+                "project.deploy_region",
+                "部署到 eu-central-1",
+                false,
+                MemoryMeta {
+                    expires_at: Some(expires),
+                    volatility: None,
+                },
+            )
+            .unwrap();
+        let entries = store.active();
+        let config = RecallConfig::default();
+
+        assert_eq!(recall_at(&entries, "部署区域", &config, now).len(), 1);
+        // 快照时间之后条目已过期：同一份快照也不应再召回。
+        assert!(
+            recall_at(
+                &entries,
+                "部署区域",
+                &config,
+                now + chrono::Duration::days(2)
+            )
+            .is_empty()
+        );
+    }
+
+    /// P3-17：前缀索引不渲染墙钟派生的新鲜度标记。
+    #[test]
+    fn memory_index_has_no_freshness_markers() {
+        let stale = (chrono::Local::now() - chrono::Duration::days(200)).to_rfc3339();
+        let entry = MemoryEntry {
+            scope: MemoryScope::Project,
+            name: "stale".to_string(),
+            description: "旧事实".to_string(),
+            subject_key: "project.stale".to_string(),
+            pinned: false,
+            updated_at: stale,
+            body: String::new(),
+            expires_at: None,
+            volatility: Some("stable".to_string()),
+            last_verified_at: None,
+            path: PathBuf::from("stale.md"),
+        };
+        let index = render_index(std::slice::from_ref(&entry), 2000).expect("index");
+        assert!(index.contains("project.stale"));
+        assert!(!index.contains("[陈旧]"), "index={index}");
+        assert!(!index.contains("[有效]"), "index={index}");
+        assert!(!index.contains("[已过期]"), "index={index}");
+    }
+
+    /// P1-6：召回的开销估算用于压缩预算；关闭召回时为 0。
+    #[test]
+    fn recall_overhead_per_user_tracks_config() {
+        assert!(RecallConfig::default().overhead_tokens_per_user() > 0);
+        assert_eq!(
+            RecallConfig {
+                limit: 0,
+                ..RecallConfig::default()
+            }
+            .overhead_tokens_per_user(),
+            0
+        );
     }
 }
