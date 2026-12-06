@@ -8,6 +8,8 @@
 
 use crate::agent::session::KIND_COMPACTION;
 use crate::agent::types::content_text;
+use sha2::{Digest, Sha256};
+use std::path::Path;
 use yoagent::context::message_tokens;
 use yoagent::session::SessionEntry;
 use yoagent::types::{AgentMessage, Content, Message};
@@ -551,6 +553,25 @@ pub fn prepare_compaction(
 // Archive / repeat-compaction helpers
 // ═══════════════════════════════════════════════════════════════════════
 
+/// 内容寻址文件名：同一段归档内容总是落到同一文件。
+pub fn archive_fold_name(body: &str) -> String {
+    let digest = Sha256::digest(body.as_bytes());
+    format!("fold-{}.md", hex_encode(&digest[..6]))
+}
+
+/// 指向完整归档文件的指针文本。
+pub fn archive_file_pointer(path: &Path, archived_messages: usize) -> String {
+    format!(
+        "此前的 {archived_messages} 条消息已完整归档（未摘要）到：{}\n\
+         需要早期上下文时，用 read 分段读取该文件，或用 grep 搜索关键词；不要猜测归档内容。",
+        path.display()
+    )
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// 归档指针文本：不调用 LLM，保留会话可检索性。
 pub fn archive_pointer(
     session_id: &str,
@@ -599,6 +620,18 @@ fn truncate_for_summary(text: &str, max_chars: usize) -> String {
 /// Tool results are truncated to keep the summarization request within
 /// reasonable token budgets.
 pub fn serialize_conversation(messages: &[AgentMessage]) -> String {
+    serialize_conversation_inner(messages, Some(TOOL_RESULT_MAX_CHARS))
+}
+
+/// 完整归档用：保留全部工具结果，不截断。
+pub fn serialize_conversation_verbatim(messages: &[AgentMessage]) -> String {
+    serialize_conversation_inner(messages, None)
+}
+
+fn serialize_conversation_inner(
+    messages: &[AgentMessage],
+    tool_result_limit: Option<usize>,
+) -> String {
     let mut parts = Vec::new();
 
     for msg in messages {
@@ -662,11 +695,11 @@ pub fn serialize_conversation(messages: &[AgentMessage]) -> String {
                 } => {
                     let text = content_text(content);
                     if !text.is_empty() {
-                        parts.push(format!(
-                            "[Tool result ({})]: {}",
-                            tool_name,
-                            truncate_for_summary(&text, TOOL_RESULT_MAX_CHARS)
-                        ));
+                        let text = match tool_result_limit {
+                            Some(limit) => truncate_for_summary(&text, limit),
+                            None => text,
+                        };
+                        parts.push(format!("[Tool result ({})]: {}", tool_name, text));
                     }
                 }
             },
@@ -1088,6 +1121,20 @@ mod tests {
             "turn prefix file ops must reach the summary: {:?}",
             prep.file_ops
         );
+    }
+
+    #[test]
+    fn archive_fold_is_content_addressed() {
+        let a = archive_fold_name("same body");
+        let b = archive_fold_name("same body");
+        let c = archive_fold_name("other body");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a.starts_with("fold-") && a.ends_with(".md"));
+        let pointer = archive_file_pointer(Path::new("/tmp/out/fold-abc.md"), 7);
+        assert!(pointer.contains("/tmp/out/fold-abc.md"));
+        assert!(pointer.contains('7'));
+        assert!(pointer.contains("read"));
     }
 
     #[test]

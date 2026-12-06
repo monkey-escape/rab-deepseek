@@ -693,12 +693,38 @@ impl AgentSession {
 
         // Generate summary text — archive mode skips the LLM entirely.
         let archived_messages = prep.messages_to_summarize.len() + prep.turn_prefix_messages.len();
+        let mut archive_path: Option<String> = None;
+        if archive_mode {
+            // 先落盘会话，确保能定位会话文件并建立归档目录。
+            self.ensure_flushed();
+        }
         let summary_text = if archive_mode {
-            compaction_mod::archive_pointer(
-                &self.session_id(),
-                &prep.first_kept_entry_id,
-                archived_messages,
-            )
+            let mut archived = prep.messages_to_summarize.clone();
+            archived.extend(prep.turn_prefix_messages.iter().cloned());
+            let body = compaction_mod::serialize_conversation_verbatim(&archived);
+            let written = self
+                .inner
+                .session_file()
+                .and_then(|path| path.parent())
+                .and_then(|parent| {
+                    let dir = parent.join("outputs");
+                    std::fs::create_dir_all(&dir).ok()?;
+                    let path = dir.join(compaction_mod::archive_fold_name(&body));
+                    std::fs::write(&path, &body).ok()?;
+                    Some(path)
+                });
+            match written {
+                Some(path) => {
+                    let pointer = compaction_mod::archive_file_pointer(&path, archived_messages);
+                    archive_path = Some(path.display().to_string());
+                    pointer
+                }
+                None => compaction_mod::archive_pointer(
+                    &self.session_id(),
+                    &prep.first_kept_entry_id,
+                    archived_messages,
+                ),
+            }
         } else if prep.is_split_turn && !prep.turn_prefix_messages.is_empty() {
             // History summary
             let history_prompt = compaction_mod::build_summarization_prompt(
@@ -779,6 +805,9 @@ impl AgentSession {
                     "archivedMessages".to_string(),
                     serde_json::json!(archived_messages),
                 );
+                if let Some(ref path) = archive_path {
+                    map.insert("archivePath".to_string(), serde_json::json!(path));
+                }
             }
         }
 

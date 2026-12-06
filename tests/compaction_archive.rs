@@ -40,8 +40,9 @@ async fn archive_compaction_writes_pointer_without_provider() {
         .run_manual_compact(None)
         .await
         .expect("archive compaction should succeed");
-    assert!(summary.contains("已归档"), "{summary}");
-    assert!(summary.contains("session_search"), "{summary}");
+    assert!(summary.contains("已完整归档"), "{summary}");
+    assert!(summary.contains("read"), "{summary}");
+    assert!(summary.contains("grep"), "{summary}");
 
     let compaction = session
         .session()
@@ -57,13 +58,18 @@ async fn archive_compaction_writes_pointer_without_provider() {
         compaction.data["summary"]
             .as_str()
             .unwrap()
-            .contains("已归档")
+            .contains("已完整归档")
     );
     assert_eq!(compaction.data["details"]["mode"], "archive");
     assert_eq!(
         compaction.data["details"]["sessionId"].as_str(),
         Some(session.session_id().as_str())
     );
+    let archive_path = compaction.data["details"]["archivePath"]
+        .as_str()
+        .expect("archive path");
+    let body = std::fs::read_to_string(archive_path).expect("archive file");
+    assert!(body.contains("第 0 条历史消息"), "{body}");
 
     // 会话文件已落盘，session_search 才能找到归档记录。
     let files: Vec<_> = std::fs::read_dir(sessions.path())
