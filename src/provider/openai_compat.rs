@@ -317,6 +317,10 @@ impl StreamProvider for RabOpenAiCompatProvider {
                 bytes = observation.message_bytes,
                 tools = observation.tool_count,
                 outcome = ?observation.outcome,
+                effort = %body
+                    .get("reasoning_effort")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-"),
                 "cache shape"
             );
             if observation.outcome == PrefixOutcome::Rewrite {
