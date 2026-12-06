@@ -19,13 +19,16 @@
 #   --timeout <sec>     单次 curl 超时（默认 120）
 #   --max-tokens <n>    输出上限（默认 1，压低费用）
 #   --both-protocols    同时测试 HTTP/1.1 与 HTTP/2（默认只测 HTTP/1.1，与 rab 一致）
+#   --full              使用 8KB～4MB 的完整体积阶梯
 #   --no-auth           使用无效 key，只验证传输（期望 401，零费用）
 #   --yes               确认发送真实请求（默认只打印预估）
 set -u
 
 URL="https://api.deepseek.com/v1/chat/completions"
 MODEL="deepseek-flash"
-SIZES="8192 65536 131072 262144 524288 1048576 2097152 4194304"
+# 默认只测三档，避免误跑全量产生较多输入费用；--full 恢复完整阶梯。
+SIZES="65536 262144 1048576"
+FULL_SIZES="8192 65536 131072 262144 524288 1048576 2097152 4194304"
 REPEAT=1
 TIMEOUT=120
 MAX_TOKENS=1
@@ -34,7 +37,7 @@ ASSUME_YES=0
 BOTH_PROTOCOLS=0
 
 usage() {
-    sed -n '2,25p' "$0"
+    sed -n '2,27p' "$0"
 }
 
 while [ $# -gt 0 ]; do
@@ -46,6 +49,7 @@ while [ $# -gt 0 ]; do
         --timeout) TIMEOUT="${2:?--timeout 缺少取值}"; shift 2 ;;
         --max-tokens) MAX_TOKENS="${2:?--max-tokens 缺少取值}"; shift 2 ;;
         --both-protocols) BOTH_PROTOCOLS=1; shift ;;
+        --full) SIZES="$FULL_SIZES"; shift ;;
         --no-auth) USE_AUTH=0; shift ;;
         --yes) ASSUME_YES=1; shift ;;
         -h | --help) usage; exit 0 ;;
@@ -90,11 +94,13 @@ for _ in $protos; do proto_count=$((proto_count + 1)); done
 
 # ── 成本预检 ─────────────────────────────────────────────────────
 data_bytes=0
+size_count=0
 for size in $SIZES; do
     data_bytes=$((data_bytes + size))
+    size_count=$((size_count + 1))
 done
-requests=$((proto_count * REPEAT))
-est_tokens=$(((data_bytes / 4) * requests))
+requests=$((proto_count * size_count * REPEAT))
+est_tokens=$(((data_bytes / 4) * proto_count * REPEAT))
 
 if [ "$USE_AUTH" = "1" ]; then
     echo "模型：$MODEL，max_tokens=$MAX_TOKENS，协议：$protos，每档重复 $REPEAT 次"
