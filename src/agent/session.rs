@@ -601,6 +601,72 @@ impl Session {
         id
     }
 
+    /// Record the token usage/cost of a compaction or branch-summary LLM call.
+    ///
+    /// Summary requests do not produce a conversation message, so these entries
+    /// carry no `targetId`; [`Session::entry_cost`] therefore never returns
+    /// them. Aggregates must use [`Session::total_cost`] and
+    /// [`Session::summary_usage`].
+    pub fn append_summary_cost(
+        &mut self,
+        usage: &yoagent::types::Usage,
+        cost: MessageCost,
+    ) -> String {
+        self.append_ext(
+            KIND_SESSION_COST,
+            serde_json::json!({
+                "source": "summary",
+                "input": cost.input,
+                "output": cost.output,
+                "cacheRead": cost.cache_read,
+                "cacheWrite": cost.cache_write,
+                "total": cost.total,
+                "usage": {
+                    "input": usage.input,
+                    "output": usage.output,
+                    "cacheRead": usage.cache_read,
+                    "cacheWrite": usage.cache_write,
+                    "totalTokens": usage.total_tokens,
+                },
+            }),
+        )
+    }
+
+    /// Total cost of the whole session, including summary requests.
+    pub fn total_cost(&self) -> f64 {
+        self.inner
+            .entries()
+            .iter()
+            .filter_map(|entry| match &entry.message {
+                AgentMessage::Extension(ext) if ext.kind == KIND_SESSION_COST => {
+                    ext.data["total"].as_f64()
+                }
+                _ => None,
+            })
+            .sum()
+    }
+
+    /// Token usage of summary (compaction/branch) requests, which have no
+    /// assistant message of their own.
+    pub fn summary_usage(&self) -> yoagent::types::Usage {
+        let mut total = yoagent::types::Usage::default();
+        for entry in self.inner.entries() {
+            let AgentMessage::Extension(ext) = &entry.message else {
+                continue;
+            };
+            if ext.kind != KIND_SESSION_COST || ext.data["source"].as_str() != Some("summary") {
+                continue;
+            }
+            let usage = &ext.data["usage"];
+            total.input += usage["input"].as_u64().unwrap_or(0);
+            total.output += usage["output"].as_u64().unwrap_or(0);
+            total.cache_read += usage["cacheRead"].as_u64().unwrap_or(0);
+            total.cache_write += usage["cacheWrite"].as_u64().unwrap_or(0);
+            total.total_tokens += usage["totalTokens"].as_u64().unwrap_or(0);
+        }
+        total
+    }
+
     /// Get the cost for an entry, if any. Scans cost extension entries in
     /// reverse to find the most recent one targeting the given entry id.
     pub fn entry_cost(&self, id: &str) -> Option<MessageCost> {
@@ -726,29 +792,83 @@ impl Session {
         self.inner.seek(id).map_err(|e| e.to_string())
     }
 
-    /// If the current branch ends with a user message that has no
-    /// corresponding assistant response (an orphan from a cancelled turn),
-    /// remove it by rebuilding the session tree without it.
-    /// Returns `true` if a message was pruned.
+    /// If the current branch ends without a usable assistant response, remove
+    /// the failed user turn by rebuilding the session tree without it.
+    ///
+    /// Two shapes count as an orphan:
+    /// - the last conversation entry is a user message (turn cancelled before
+    ///   any response), or
+    /// - it is an assistant error message (provider failure) whose preceding
+    ///   conversation entry is the user message.
+    ///
+    /// Trailing `session/*` metadata (cost, model/thinking/tools changes,
+    /// labels), which the event persistence writes after every message, is
+    /// skipped when locating the last conversation entry.
+    ///
+    /// Returns `true` if a turn was pruned.
     pub fn prune_orphan_user_message(&mut self) -> bool {
-        let head_id = match self.inner.head() {
-            Some(id) => id.to_string(),
-            None => return false,
+        let user_id = {
+            let branch = self.get_branch(None);
+            if branch.is_empty() {
+                return false;
+            }
+
+            // 跳过尾部会话元数据，定位最后一条对话消息。
+            let mut idx = branch.len();
+            while idx > 0 && is_session_metadata(&branch[idx - 1].message) {
+                idx -= 1;
+            }
+            if idx == 0 {
+                return false;
+            }
+
+            match &branch[idx - 1].message {
+                AgentMessage::Llm(Message::User { .. }) => branch[idx - 1].id.clone(),
+                AgentMessage::Llm(Message::Assistant {
+                    error_message: Some(_),
+                    ..
+                }) => {
+                    // 跳过错误助手与其之前会话元数据，要求前一条是 user。
+                    let mut prev = idx - 1;
+                    while prev > 0 && is_session_metadata(&branch[prev - 1].message) {
+                        prev -= 1;
+                    }
+                    if prev == 0 {
+                        return false;
+                    }
+                    match &branch[prev - 1].message {
+                        AgentMessage::Llm(Message::User { .. }) => branch[prev - 1].id.clone(),
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
         };
-        let is_user = self
-            .inner
-            .entry(&head_id)
-            .is_some_and(|e| matches!(&e.message, AgentMessage::Llm(Message::User { .. })));
-        if !is_user {
+
+        // 删除该 user 及其后的所有分支条目（错误助手、成本元数据等）。
+        let remove_ids: std::collections::HashSet<String> = self
+            .get_branch(None)
+            .into_iter()
+            .skip_while(|entry| entry.id != user_id)
+            .map(|entry| entry.id.clone())
+            .collect();
+        if remove_ids.is_empty() {
             return false;
         }
-        // Rebuild the session from JSONL, dropping the last line.
+
+        // Rebuild the session from JSONL, dropping the pruned entries.
         let jsonl = self.inner.to_jsonl();
-        let lines: Vec<&str> = jsonl.lines().collect();
-        if lines.is_empty() {
-            return false;
-        }
-        let new_jsonl = lines[..lines.len() - 1].join("\n");
+        let kept: Vec<&str> = jsonl
+            .lines()
+            .filter(|line| {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .ok()
+                    .and_then(|value| value.get("id")?.as_str().map(str::to_string))
+                    .is_none_or(|id| !remove_ids.contains(&id))
+            })
+            .collect();
+        // 裁剪后可能为空（整段上下文只有这一轮）：from_jsonl("") 返回空会话。
+        let new_jsonl = kept.join("\n");
         match yoagent::Session::from_jsonl(&new_jsonl) {
             Ok(new_inner) => {
                 self.inner = new_inner;
@@ -1037,6 +1157,23 @@ pub struct SessionContext {
 }
 
 /// Append a session entry's message to the messages list.
+/// 会话元数据扩展（成本、模型/思考/工具变更、标签）：不进入 LLM 上下文，
+/// 也不代表对话轮次。压缩/树干摘要扩展不在此列。
+fn is_session_metadata(msg: &AgentMessage) -> bool {
+    matches!(
+        msg,
+        AgentMessage::Extension(ext)
+            if matches!(
+                ext.kind.as_str(),
+                KIND_SESSION_COST
+                    | KIND_MODEL_CHANGE
+                    | KIND_THINKING_LEVEL_CHANGE
+                    | KIND_ACTIVE_TOOLS_CHANGE
+                    | KIND_LABEL
+            )
+    )
+}
+
 fn append_to_messages(entry: &yoagent::session::SessionEntry, msgs: &mut Vec<AgentMessage>) {
     if let Some(llm_msg) = entry.message.as_llm() {
         // Skip provider/diagnostic error messages.
@@ -1106,7 +1243,6 @@ pub fn format_session_info(session: &Session) -> String {
     let mut output_tokens: u64 = 0;
     let mut cache_read_tokens: u64 = 0;
     let mut cache_write_tokens: u64 = 0;
-    let mut cost: f64 = 0.0;
 
     for entry in entries {
         if let Some(llm_msg) = entry.message.as_llm() {
@@ -1127,9 +1263,17 @@ pub fn format_session_info(session: &Session) -> String {
                 cache_write_tokens += usage.cache_write;
                 total_tokens += usage.input + usage.output + usage.cache_read + usage.cache_write;
             }
-            cost += session.entry_cost(&entry.id).map_or(0.0, |c| c.total);
         }
     }
+
+    // 摘要请求没有 assistant 消息，usage 与成本来自独立的 session/cost 条目。
+    let summary = session.summary_usage();
+    input_tokens += summary.input;
+    output_tokens += summary.output;
+    cache_read_tokens += summary.cache_read;
+    cache_write_tokens += summary.cache_write;
+    total_tokens += summary.input + summary.output + summary.cache_read + summary.cache_write;
+    let cost = session.total_cost();
 
     let session_id = session.session_id();
     let file_path = session.session_file();
@@ -2537,5 +2681,101 @@ mod tests {
         let report = s.prune_images(1, true).unwrap();
         assert!(report.dry_run);
         assert_eq!(jsonl_names(tmp.path()), Vec::<String>::new());
+    }
+
+    fn error_msg(text: &str) -> AgentMessage {
+        AgentMessage::Llm(
+            Message::assistant(
+                vec![],
+                yoagent::types::StopReason::Error,
+                "test-model",
+                "test-provider",
+                yoagent::types::Usage::default(),
+            )
+            .with_error_message(text)
+            .with_timestamp(yoagent::types::now_ms()),
+        )
+    }
+
+    fn count_user_text(messages: &[AgentMessage], text: &str) -> usize {
+        messages
+            .iter()
+            .filter(|m| {
+                matches!(m, AgentMessage::Llm(Message::User { .. }))
+                    && crate::agent::types::message_text(m) == text
+            })
+            .count()
+    }
+
+    /// P2-29：溢出重试前裁剪失败回合，只删除尾部那一份；更早的同文 user
+    /// 与其后续助手回复必须保留。裁剪后再重发，上下文里该请求仍只有一份。
+    #[test]
+    fn prune_failed_turn_keeps_earlier_same_text_context() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = Session::in_memory(tmp.path());
+        s.append_message(user_msg("same"));
+        s.append_message_with_cost(asst_msg("old answer"), MessageCost::ZERO);
+        // 本轮失败：user + 错误 assistant，事件持久化会各带一条成本元数据。
+        s.append_message_with_cost(user_msg("same"), MessageCost::ZERO);
+        s.append_message_with_cost(error_msg("429 too many requests"), MessageCost::ZERO);
+
+        assert!(s.prune_orphan_user_message(), "失败回合应被裁剪");
+
+        let context = s.build_context().messages;
+        assert_eq!(count_user_text(&context, "same"), 1);
+        assert!(
+            context
+                .iter()
+                .any(|m| crate::agent::types::message_text(m) == "old answer"),
+            "更早的合法上下文不能被删除"
+        );
+
+        // 重发本轮请求（模拟溢出恢复）：出现第二份属于新回合，而不是第三条。
+        s.append_message(user_msg("same"));
+        let context = s.build_context().messages;
+        assert_eq!(count_user_text(&context, "same"), 2);
+        assert_eq!(context.len(), 3, "历史 user/assistant + 重发 user");
+    }
+
+    /// P3-31：摘要请求的 usage/cost 单独入账，并计入 /session 的汇总。
+    #[test]
+    fn summary_cost_and_usage_are_counted() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = Session::in_memory(tmp.path());
+        s.append_message_with_cost(asst_msg("costly"), MessageCost::new(0.001, 0.002, 0.0, 0.0));
+        let usage = yoagent::types::Usage {
+            input: 10,
+            output: 5,
+            cache_read: 2,
+            cache_write: 1,
+            total_tokens: 18,
+        };
+        s.append_summary_cost(&usage, MessageCost::new(0.01, 0.02, 0.003, 0.004));
+
+        assert!((s.total_cost() - 0.04).abs() < 1e-9);
+        let aggregate = s.summary_usage();
+        assert_eq!(aggregate.input, 10);
+        assert_eq!(aggregate.output, 5);
+        assert_eq!(aggregate.cache_read, 2);
+        assert_eq!(aggregate.cache_write, 1);
+        assert_eq!(aggregate.total_tokens, 18);
+
+        let info = format_session_info(&s);
+        assert!(info.contains("Cost"), "info={info}");
+        assert!(info.contains("Input: 10"), "info={info}");
+        assert!(info.contains("Output: 5"), "info={info}");
+        assert!(info.contains("Cache Read: 2"), "info={info}");
+    }
+
+    /// 只有 user（回合在响应前被取消）时也能裁剪。
+    #[test]
+    fn prune_trailing_user_without_response() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = Session::in_memory(tmp.path());
+        s.append_message(user_msg("hello"));
+        assert!(s.prune_orphan_user_message());
+        assert!(s.build_context().messages.is_empty());
+        // 没有孤儿时是 no-op。
+        assert!(!s.prune_orphan_user_message());
     }
 }

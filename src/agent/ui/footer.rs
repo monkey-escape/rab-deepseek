@@ -148,7 +148,6 @@ impl Footer {
         let mut total_output = 0u64;
         let mut total_cache_read = 0u64;
         let mut total_cache_write = 0u64;
-        let mut total_cost: f64 = 0.0;
         let mut latest_cache_hit_rate: Option<f64> = None;
         // Track the last assistant message's total tokens for context %.
         // usage.input represents the FULL context sent in that request
@@ -173,17 +172,22 @@ impl Footer {
                     latest_cache_hit_rate =
                         Some((usage.cache_read as f64 / total_prompt as f64) * 100.0);
                 }
-
-                // Sum pre-computed cost (pi-style: stored per message at creation time)
-                total_cost += session.entry_cost(&entry.id).map_or(0.0, |c| c.total);
             }
         }
+
+        // 摘要请求没有 assistant 消息：token 计入总量，成本从全部 session/cost
+        // 条目汇总（包含摘要条目）。
+        let summary = session.summary_usage();
+        total_input += summary.input;
+        total_output += summary.output;
+        total_cache_read += summary.cache_read;
+        total_cache_write += summary.cache_write;
 
         self.total_input = total_input;
         self.total_output = total_output;
         self.total_cache_read = total_cache_read;
         self.total_cache_write = total_cache_write;
-        self.total_cost = total_cost;
+        self.total_cost = session.total_cost();
         self.latest_cache_hit_rate = latest_cache_hit_rate;
 
         // Compute context percentage from the LAST assistant message's
