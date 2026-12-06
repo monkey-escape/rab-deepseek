@@ -10,6 +10,14 @@ use super::chat::show_status;
 use super::command_handlers::handle_slash_command;
 use super::helpers::{expand_skill_command, parse_bang_command};
 
+/// 溢出恢复时是否追加纯文本消息。
+///
+/// 仅当恢复消息确实在 `preloaded` 里时才跳过追加（避免重复发送）；
+/// `preloaded` 被清空（如 Alt+P 收回队列）时必须回退到文本重发。
+fn should_append_text_message(resend_complete_message: bool, had_preloaded: bool) -> bool {
+    !(resend_complete_message && had_preloaded)
+}
+
 /// Submit or queue a user message.
 /// When streaming, sets pending_submit which is deferred until the current
 /// turn finishes (the main loop skips start_agent_loop while is_streaming).
@@ -234,6 +242,10 @@ pub async fn start_agent_loop(
     // 真实用户回合重置闸门与溢出恢复计数；闸门/溢出重试的续跑不重置
     // （否则会无限循环）。
     let resend_complete_message = app.overflow_retry_submission;
+    // 只有恢复消息确实在 preloaded 里时才能跳过追加文本；否则（例如用户在恢复前
+    // Alt+P 把队列收回编辑器）必须回退到文本重发，避免丢消息。
+    // 用非空判断而不是 is_some：`Some(vec![])` 同样没有可发送的内容。
+    let had_preloaded = preloaded.as_ref().is_some_and(|msgs| !msgs.is_empty());
     if app.stop_gate_submission {
         app.stop_gate_submission = false;
     } else if app.overflow_retry_submission {
@@ -381,11 +393,12 @@ pub async fn start_agent_loop(
     // Start the turn.
     // Always go through prompt_messages so text + image attachments ride the
     // same user message; the main message is appended to any preloaded ones.
-    // 溢出恢复时 preloaded 已是完整消息（含图片），不再追加纯文本副本。
+    // 溢出恢复时 preloaded 已是完整消息（含图片），不再追加纯文本副本；
+    // preloaded 缺失时仍追加，保证消息不丢。
     let user_msg = yoagent::types::AgentMessage::Llm(
         crate::agent::types::user_message_with_images(&message, &images),
     );
-    if !(resend_complete_message && !all_preloaded.is_empty()) {
+    if should_append_text_message(resend_complete_message, had_preloaded) {
         all_preloaded.push(user_msg);
     }
     let mut rx = agent.prompt_messages(all_preloaded).await;
@@ -564,6 +577,29 @@ pub async fn handle_overflow_recovery(app: &mut App) {
         Ok(true) => {
             app.rebuild_from_session_context();
             if let Some(user_msg) = last_user {
+                // `rebuild_from_session_context` 把压缩后的历史同步给 agent，
+                // 其中仍包含本轮失败的 user 消息（保留后缀）。重发前先把它及其后
+                // 的失败响应剥掉，否则同一轮会出现两次。只匹配内容相同的最后一条，
+                // 避免误删更早的 user 消息。
+                if let Some(agent) = app.agent.as_mut() {
+                    let text = crate::agent::types::message_text(&user_msg);
+                    let trimmed = {
+                        let msgs = agent.messages();
+                        msgs.iter()
+                            .rposition(|m| {
+                                matches!(
+                                    m,
+                                    yoagent::types::AgentMessage::Llm(
+                                        yoagent::types::Message::User { .. }
+                                    )
+                                ) && crate::agent::types::message_text(m) == text
+                            })
+                            .map(|idx| msgs[..idx].to_vec())
+                    };
+                    if let Some(trimmed) = trimmed {
+                        agent.replace_messages(trimmed);
+                    }
+                }
                 show_status(app, "上下文已压缩，正在重试…".to_string());
                 // `pending_submit` 只用于触发下一回合；实际发送的是携带图片的
                 // 完整消息（start_agent_loop 会根据 overflow_retry_submission
@@ -609,5 +645,21 @@ pub async fn handle_auto_compact(app: &mut App) {
             eprintln!("Warning: Auto-compaction failed: {}", e);
             app.status_text = Some(format!("自动压缩已跳过：{}", e));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_append_text_message;
+
+    #[test]
+    fn overflow_retry_skips_text_only_when_preloaded_exists() {
+        // 恢复消息在 preloaded 里：不再追加纯文本副本。
+        assert!(!should_append_text_message(true, true));
+        // preloaded 被清空（如 Alt+P）：必须回退到文本重发，不能丢消息。
+        assert!(should_append_text_message(true, false));
+        // 普通回合：始终追加。
+        assert!(should_append_text_message(false, true));
+        assert!(should_append_text_message(false, false));
     }
 }
