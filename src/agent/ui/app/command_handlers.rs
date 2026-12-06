@@ -154,7 +154,7 @@ pub fn handle_slash_command(app: &mut App, input: &str) {
     // Unknown command
     let available: Vec<&str> = app.commands.iter().map(|(n, _)| n.as_str()).collect();
     app.status_text = Some(format!(
-        "Unknown command: /{}. Available: {}",
+        "未知命令：/{}。可用命令：{}",
         cmd_name,
         available.join(", ")
     ));
@@ -173,21 +173,18 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
         }
         CommandResult::ModelChanged(model) => {
             // Handle "provider/model" format (e.g., "deepseek/deepseek-flash")
-            if let Some((provider, model_id)) = model.split_once('/') {
-                let provider = provider.trim();
-                let model_id = model_id.trim();
-                app.current_provider = provider.to_string();
-                app.model = model_id.to_string();
-            } else {
-                app.model = model.clone();
-                app.current_provider = app
-                    .registry
-                    .provider_for_model(&model, Some(&app.current_provider))
-                    .unwrap_or_default();
-            }
-            let model_ref = app.model.clone();
-            app.record_model_change(&model_ref);
-            app.status_text = Some(format!("模型：{}/{}", app.current_provider, app.model));
+            let (provider, model_id) = match model.split_once('/') {
+                Some((provider, model_id)) => {
+                    (provider.trim().to_string(), model_id.trim().to_string())
+                }
+                None => (
+                    app.registry
+                        .provider_for_model(&model, Some(&app.current_provider))
+                        .unwrap_or_default(),
+                    model.clone(),
+                ),
+            };
+            super::handlers::switch_model(app, &provider, &model_id);
         }
         CommandResult::ShowHelp => {
             // Needs TUI overlay - defer
@@ -426,7 +423,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                 .session
                 .as_ref()
                 .map(|s| crate::agent::session::format_session_info(s.session()))
-                .unwrap_or_else(|| "No active session".to_string());
+                .unwrap_or_else(|| "当前没有活动会话".to_string());
             show_status(app, info);
         }
         CommandResult::CacheStats => {
@@ -439,7 +436,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                         Some(app.registry.as_ref()),
                     )
                 })
-                .unwrap_or_else(|| "No active session".to_string());
+                .unwrap_or_else(|| "当前没有活动会话".to_string());
             show_status(app, info);
         }
         CommandResult::SessionNamed { name } => {
@@ -456,18 +453,12 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             if let Some(ref stored) = stored_name
                 && stored != &name
             {
-                show_status(
-                    app,
-                    format!("Session name normalized from {:?} to {:?}", name, stored),
-                );
+                show_status(app, format!("会话名已从 {:?} 规范化为 {:?}", name, stored));
             }
 
             show_status(
                 app,
-                format!(
-                    "Session name set: {}",
-                    stored_name.as_deref().unwrap_or(&name)
-                ),
+                format!("会话名已设置：{}", stored_name.as_deref().unwrap_or(&name)),
             );
 
             // Refresh footer (refresh_from_session picks up the new name)
@@ -494,7 +485,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
         CommandResult::ExportSession { path } => {
             // Get session reference
             let result = (|| -> Result<PathBuf, String> {
-                let agent_session = app.session.as_ref().ok_or("No active session")?;
+                let agent_session = app.session.as_ref().ok_or("当前没有活动会话")?;
                 let session = agent_session.session();
                 let system_prompt = Some(app.system_prompt.as_str());
                 let theme = crate::agent::ui::theme::current_theme();
@@ -502,7 +493,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
 
                 let output_path = if path.as_ref().is_some_and(|p| p.ends_with(".jsonl")) {
                     export::export_to_jsonl(session, &app.cwd, path.as_deref())
-                        .map_err(|e| format!("Export failed: {}", e))?
+                        .map_err(|e| format!("导出失败：{}", e))?
                 } else {
                     export::export_to_html(
                         session,
@@ -511,7 +502,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                         path.as_deref(),
                         theme_name,
                     )
-                    .map_err(|e| format!("Export failed: {}", e))?
+                    .map_err(|e| format!("导出失败：{}", e))?
                 };
 
                 Ok(output_path)
@@ -532,7 +523,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             app.pending_command_result = Some(result);
         }
         CommandResult::ShareSession => {
-            let msg = "Share session - not yet implemented.".to_string();
+            let msg = "分享会话功能尚未实现。".to_string();
             show_status(app, msg.clone());
         }
         CommandResult::CopyLastMessage => {
@@ -577,7 +568,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             show_status(app, "已复制最后一条助手消息到剪贴板");
         }
         CommandResult::ShowChangelog => {
-            let msg = "Changelog - not yet implemented.".to_string();
+            let msg = "更新日志功能尚未实现。".to_string();
             show_status(app, msg.clone());
         }
         CommandResult::ForkSession { ref message_id } => {
@@ -632,22 +623,20 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                                         );
                                     }
                                     None => {
-                                        let msg = format!(
-                                            "Fork created but new file not found: {}",
-                                            new_id
-                                        );
+                                        let msg =
+                                            format!("已创建分支，但找不到新会话文件：{}", new_id);
                                         show_status(app, msg);
                                     }
                                 }
                             }
                             Err(e) => {
-                                let msg = format!("Fork failed: {}", e);
+                                let msg = format!("创建分支失败：{}", e);
                                 show_status(app, msg.clone());
                             }
                         }
                     }
                     _ => {
-                        let msg = "No active session to fork".to_string();
+                        let msg = "当前没有可创建分支的会话".to_string();
                         show_status(app, msg.clone());
                     }
                 }
@@ -666,7 +655,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             let leaf_id = match leaf_id {
                 Some(id) if !id.is_empty() => id,
                 _ => {
-                    let msg = "Nothing to clone yet".to_string();
+                    let msg = "还没有可克隆的内容".to_string();
                     show_status(app, msg);
                     return;
                 }
@@ -708,20 +697,19 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                                     );
                                 }
                                 None => {
-                                    let msg =
-                                        format!("Clone created but new file not found: {}", new_id);
+                                    let msg = format!("已创建克隆，但找不到新会话文件：{}", new_id);
                                     show_status(app, msg);
                                 }
                             }
                         }
                         Err(e) => {
-                            let msg = format!("Clone failed: {}", e);
+                            let msg = format!("克隆失败：{}", e);
                             show_status(app, msg.clone());
                         }
                     }
                 }
                 _ => {
-                    let msg = "No active session to clone".to_string();
+                    let msg = "当前没有可克隆的会话".to_string();
                     show_status(app, msg.clone());
                 }
             }
@@ -731,7 +719,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             app.pending_command_result = Some(result);
         }
         CommandResult::TrustDecision { decision } => {
-            let msg = format!("Trust decision '{}' saved.", decision);
+            let msg = format!("已保存信任决策：{}", decision);
             show_status(app, msg.clone());
         }
         CommandResult::CompactSession(custom_instructions) => {

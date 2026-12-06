@@ -60,6 +60,9 @@ pub trait Extension: Send + Sync + std::any::Any {
 
     /// Called after the session starts or reloads.
     fn on_session_start(&self, _reason: &str) {}
+
+    /// 更新当前模型是否支持图片输入（模型切换时由 UI 调用）。
+    fn set_image_support(&mut self, _supports_images: bool) {}
 }
 
 // ── ToolRenderer trait ─────────────────────────────────────────

@@ -288,16 +288,16 @@ impl SessionPicker {
         }
 
         if self.sessions.is_empty() {
-            lines.push(theme.fg(color::Dim, "No sessions found."));
+            lines.push(theme.fg(color::Dim, "没有找到会话。"));
             return (lines, 0);
         }
 
         // Header
-        lines.push(theme.bold("Sessions"));
+        lines.push(theme.bold("会话"));
         lines.push(theme.fg(
             color::Dim,
             &format!(
-                "{} total, {} shown",
+                "共 {} 个，显示 {} 个",
                 self.sessions.len(),
                 self.filtered.len()
             ),
@@ -315,8 +315,8 @@ impl SessionPicker {
             // Section header when group changes
             if prev_group.as_ref() != Some(&gs.group) {
                 let section_title = match gs.group {
-                    SessionGroup::CurrentProject => "Current Project",
-                    SessionGroup::OtherProjects => "Other Projects",
+                    SessionGroup::CurrentProject => "当前项目",
+                    SessionGroup::OtherProjects => "其他项目",
                 };
                 lines.push(theme.bold(&theme.fg(color::Accent, section_title)));
                 prev_group = Some(gs.group.clone());
@@ -332,7 +332,7 @@ impl SessionPicker {
                 let cursor = "\u{2588}"; // full block
                 lines.push(format!(
                     "  {} {}",
-                    theme.fg(color::Accent, "Rename:"),
+                    theme.fg(color::Accent, "重命名："),
                     theme.fg(color::Text, &format!("{} {}", display, cursor))
                 ));
                 cursor_y = lines.len() - 1;
@@ -367,7 +367,7 @@ impl SessionPicker {
         } else {
             lines.push(theme.fg(
                 color::Dim,
-                "↑↓ navigate · Enter select · / filter · r rename · Esc cancel",
+                "↑↓ 选择 · Enter 打开 · / 过滤 · r 重命名 · Esc 取消",
             ));
         }
 

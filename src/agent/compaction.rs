@@ -492,7 +492,7 @@ pub fn prepare_compaction(
     }
 
     // Extract file operations
-    let file_ops = collect_file_operations(
+    let mut file_ops = collect_file_operations(
         &messages_to_summarize,
         path_entries,
         prev_compaction_index.map(|i| i as isize).unwrap_or(-1),
@@ -501,7 +501,7 @@ pub fn prepare_compaction(
     // Also extract file ops from turn prefix if splitting
     if cut.is_split_turn {
         for msg in &turn_prefix_messages {
-            extract_file_ops_from_message(msg, &mut (file_ops.clone()));
+            extract_file_ops_from_message(msg, &mut file_ops);
         }
     }
 
@@ -523,15 +523,13 @@ pub fn prepare_compaction(
 const TOOL_RESULT_MAX_CHARS: usize = 2000;
 
 fn truncate_for_summary(text: &str, max_chars: usize) -> String {
-    if text.len() <= max_chars {
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
         return text.to_string();
     }
-    let truncated = text.len() - max_chars;
-    format!(
-        "{}\n\n[... {} more characters truncated]",
-        &text[..max_chars],
-        truncated
-    )
+    let truncated = total_chars - max_chars;
+    let kept: String = text.chars().take(max_chars).collect();
+    format!("{kept}\n\n[... {truncated} more characters truncated]")
 }
 
 /// Serialize messages to text for summarization (pi-compatible format).
@@ -924,4 +922,108 @@ pub fn build_branch_summary_text(
     );
     let (read_files, modified_files) = compute_file_lists(&file_ops);
     Some((prompt, read_files, modified_files))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yoagent::types::{StopReason, Usage};
+
+    fn entry(id: &str, message: AgentMessage) -> SessionEntry {
+        // SessionEntry 是 non_exhaustive，按序列化形状构造，避免依赖内部字段。
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "parent_id": null,
+            "message": message,
+            "timestamp": 0,
+            "label": null
+        }))
+        .expect("valid session entry")
+    }
+
+    #[test]
+    fn truncate_for_summary_counts_chars_not_bytes() {
+        let text = "中".repeat(2001);
+        let result = truncate_for_summary(&text, 2000);
+        assert!(result.starts_with(&"中".repeat(2000)));
+        assert!(result.contains("[... 1 more characters truncated]"));
+        // 2000 个汉字 + 提示文本，长度按字符计；不得 panic。
+        assert_eq!(result.chars().take(2000).count(), 2000);
+    }
+
+    #[test]
+    fn truncate_for_summary_keeps_short_text() {
+        assert_eq!(truncate_for_summary("中文内容", 2000), "中文内容");
+    }
+
+    #[test]
+    fn truncate_for_summary_boundary_inside_multibyte() {
+        // 2001 个 ASCII + 一个汉字，截断点落在安全边界；混合文本同样不得 panic。
+        let mut text = "a".repeat(1999);
+        text.push('中');
+        text.push('文');
+        let result = truncate_for_summary(&text, 2000);
+        assert!(result.starts_with(&"a".repeat(1999)));
+        assert!(result.contains('中'));
+        assert!(result.contains("[... 1 more characters truncated]"));
+    }
+
+    #[test]
+    fn split_turn_prefix_file_ops_are_collected() {
+        let tool_call = Message::assistant(
+            vec![Content::tool_call(
+                "call-1",
+                "read",
+                serde_json::json!({"path": "a.rs"}),
+            )],
+            StopReason::ToolUse,
+            "deepseek-flash",
+            "deepseek",
+            Usage::default(),
+        );
+        let tool_result = Message::ToolResult {
+            tool_call_id: "call-1".to_string(),
+            tool_name: "read".to_string(),
+            content: vec![Content::Text {
+                text: "file body".to_string(),
+            }],
+            is_error: false,
+            timestamp: 0,
+        };
+        let entries = vec![
+            entry("e0", AgentMessage::Llm(Message::user("start"))),
+            entry("e1", AgentMessage::Llm(tool_call)),
+            entry("e2", AgentMessage::Llm(tool_result)),
+            entry(
+                "e3",
+                AgentMessage::Llm(Message::assistant(
+                    vec![Content::Text {
+                        text: "done".to_string(),
+                    }],
+                    StopReason::Stop,
+                    "deepseek-flash",
+                    "deepseek",
+                    Usage::default(),
+                )),
+            ),
+            entry("e4", AgentMessage::Llm(Message::user("next"))),
+        ];
+
+        // 让切点落在 e3（回合中部），使 e1 的 read 落入 turn prefix。
+        let keep = estimate_entry_tokens(&entries[4]).saturating_add(1);
+        let settings = CompactionSettings {
+            enabled: true,
+            reserve_tokens: 0,
+            keep_recent_tokens: keep,
+        };
+
+        let prep = prepare_compaction(&entries, &settings).expect("split turn should prepare");
+        assert!(prep.is_split_turn);
+        assert_eq!(prep.first_kept_entry_id, "e3");
+        assert!(
+            prep.file_ops.read.contains(&"a.rs".to_string()),
+            "turn prefix file ops must reach the summary: {:?}",
+            prep.file_ops
+        );
+    }
 }

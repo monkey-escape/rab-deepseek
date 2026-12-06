@@ -39,26 +39,23 @@ impl Component for HelpOverlay {
             l.push(crate::tui::util::truncate_to_width(text, width, "", true));
         };
 
-        push(
-            &mut lines,
-            &self.theme.bold(&self.theme.accent("  Keyboard Shortcuts")),
-        );
+        push(&mut lines, &self.theme.bold(&self.theme.accent("  快捷键")));
         lines.push(String::new());
 
         let shortcuts = [
-            ("Enter", "Submit message"),
+            ("Enter", "提交消息"),
             ("Ctrl+J", "Newline"),
-            ("Ctrl+C", "Interrupt / clear editor"),
-            ("Ctrl+D", "Quit (empty) / interrupt"),
-            ("Escape", "Clear editor"),
-            ("Ctrl+L", "Open model selector"),
-            ("!<command>", "Run bash inline"),
-            ("!!<command>", "Run bash (excluded from context)"),
-            ("Ctrl+T", "Toggle thinking visibility"),
-            ("Ctrl+O", "Toggle tool output"),
-            ("F1", "Show this help"),
-            ("↑↓", "History (editor empty)"),
-            ("PgUp / PgDn", "Scroll messages"),
+            ("Ctrl+C", "中断 / 清空编辑器"),
+            ("Ctrl+D", "退出（空）/ 中断"),
+            ("Escape", "清空编辑器"),
+            ("Ctrl+L", "打开模型选择器"),
+            ("!<command>", "内联运行 bash"),
+            ("!!<command>", "运行 bash（不进入上下文）"),
+            ("Ctrl+T", "切换思考显示"),
+            ("Ctrl+O", "切换工具输出"),
+            ("F1", "显示本帮助"),
+            ("↑↓", "历史记录（编辑器为空）"),
+            ("PgUp / PgDn", "滚动消息"),
         ];
 
         for (key, desc) in &shortcuts {
@@ -74,7 +71,7 @@ impl Component for HelpOverlay {
             lines.push(String::new());
             push(
                 &mut lines,
-                &self.theme.bold(&self.theme.accent("  Slash Commands")),
+                &self.theme.bold(&self.theme.accent("  斜杠命令")),
             );
             lines.push(String::new());
             for (name, desc) in &self.commands {
@@ -88,10 +85,7 @@ impl Component for HelpOverlay {
         }
 
         lines.push(String::new());
-        push(
-            &mut lines,
-            &self.theme.dim("  Press any key to close help."),
-        );
+        push(&mut lines, &self.theme.dim("  按任意键关闭帮助。"));
 
         lines
     }

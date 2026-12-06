@@ -79,11 +79,8 @@ pub fn compose_ui(app: &mut App, width: usize) {
 
         for msg in &app.saved_queued_msgs {
             let text = crate::agent::types::message_text(msg);
-            let preview = if text.len() > width.saturating_sub(14) {
-                format!("{}…", &text[..width.saturating_sub(14)])
-            } else {
-                text
-            };
+            let preview =
+                crate::tui::util::truncate_to_width(&text, width.saturating_sub(14), "…", false);
             if !preview.is_empty() {
                 let line = app.theme.fg(color::Dim, &format!(" Saved: {}", preview));
                 pending_lines.push(crate::agent::ui::render_utils::pad_to_width(&line, width));
@@ -91,11 +88,8 @@ pub fn compose_ui(app: &mut App, width: usize) {
         }
 
         if let Some(ref msg) = app.pending_submit {
-            let preview = if msg.len() > width.saturating_sub(12) {
-                format!("{}…", &msg[..width.saturating_sub(12)])
-            } else {
-                msg.clone()
-            };
+            let preview =
+                crate::tui::util::truncate_to_width(msg, width.saturating_sub(12), "…", false);
             let line = app
                 .theme
                 .fg(color::Dim, &format!(" 📝 queued: {}", preview));
@@ -105,11 +99,12 @@ pub fn compose_ui(app: &mut App, width: usize) {
         if let Some(ref agent) = app.agent {
             for msg in agent.steering_queue_snapshot() {
                 let text = crate::agent::types::message_text(&msg);
-                let preview = if text.len() > width.saturating_sub(14) {
-                    format!("{}…", &text[..width.saturating_sub(14)])
-                } else {
-                    text
-                };
+                let preview = crate::tui::util::truncate_to_width(
+                    &text,
+                    width.saturating_sub(14),
+                    "…",
+                    false,
+                );
                 if !preview.is_empty() {
                     let line = app.theme.fg(color::Dim, &format!(" Steering: {}", preview));
                     pending_lines.push(crate::agent::ui::render_utils::pad_to_width(&line, width));
@@ -117,11 +112,12 @@ pub fn compose_ui(app: &mut App, width: usize) {
             }
             for msg in agent.follow_up_queue_snapshot() {
                 let text = crate::agent::types::message_text(&msg);
-                let preview = if text.len() > width.saturating_sub(14) {
-                    format!("{}…", &text[..width.saturating_sub(14)])
-                } else {
-                    text
-                };
+                let preview = crate::tui::util::truncate_to_width(
+                    &text,
+                    width.saturating_sub(14),
+                    "…",
+                    false,
+                );
                 if !preview.is_empty() {
                     let line = app
                         .theme
@@ -220,9 +216,9 @@ pub fn handle_input(app: &mut App, tui: &mut TUI, term: &mut ProcessTerminal, ke
             show_status(
                 app,
                 if app.hide_thinking {
-                    "Thinking blocks: hidden"
+                    "思考内容：已隐藏"
                 } else {
-                    "Thinking blocks: visible"
+                    "思考内容：显示"
                 },
             );
         }
@@ -338,6 +334,97 @@ pub fn sanitize_thinking_level(app: &mut App) -> Option<String> {
     Some(next.to_string())
 }
 
+/// 切换当前模型：同步 provider、设置、会话压缩配置、页脚与工具能力，
+/// 并丢弃已构建的 Agent，确保下一轮用新模型重建 provider 与工具。
+///
+/// 返回思考档位被调整后的新值（未调整时为 `None`）。
+pub fn switch_model(app: &mut App, provider: &str, model_id: &str) -> Option<String> {
+    let model_id = model_id.trim();
+    if model_id.is_empty() {
+        return None;
+    }
+    let provider = if provider.trim().is_empty() {
+        app.registry
+            .provider_for_model(model_id, Some(&app.current_provider))
+            .unwrap_or_default()
+    } else {
+        provider.trim().to_string()
+    };
+
+    let preferred = (!provider.is_empty()).then_some(provider.as_str());
+    let resolved = app.registry.resolve(model_id, preferred).ok();
+    let model_config = resolved
+        .as_ref()
+        .map(|r| r.model_config.clone())
+        .unwrap_or_else(|| crate::agent::base_model_config(model_id));
+    let context_window = model_config.context_window;
+    let rab_compat = resolved.as_ref().map(|r| r.rab_compat.clone());
+    let thinking_map = resolved.as_ref().and_then(|r| r.thinking_map.clone());
+    let supports_images = resolved
+        .as_ref()
+        .map(|r| {
+            r.input_modalities
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("image"))
+        })
+        .unwrap_or(true);
+    let api_key = resolved
+        .as_ref()
+        .map(|r| r.api_key.clone())
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| app.api_key.clone());
+
+    app.current_provider = provider.clone();
+    app.model = model_id.to_string();
+
+    if !provider.is_empty() {
+        app.settings
+            .set_default_model_and_provider(&provider, model_id);
+    } else {
+        app.settings.set_default_model(Some(model_id.to_string()));
+    }
+    if let Err(e) = app.settings.save() {
+        app.status_text = Some(format!("保存默认模型失败：{}", e));
+    }
+
+    app.record_model_change(model_id);
+
+    if let Some(ref mut session) = app.session {
+        session.set_compaction_config(
+            api_key,
+            model_id,
+            context_window as u64,
+            Some(model_config),
+            rab_compat,
+            thinking_map,
+        );
+    }
+    app.footer
+        .borrow_mut()
+        .set_context_window(context_window as u64);
+
+    for ext in app.extensions.iter_mut() {
+        ext.set_image_support(supports_images);
+    }
+
+    // 已构建的 Agent 持有旧 provider / model / tools，必须丢弃。
+    app.agent = None;
+
+    let adjusted = sanitize_thinking_level(app);
+    app.status_text = Some(match adjusted {
+        Some(ref level) if provider.is_empty() => {
+            format!("模型：{}（思考档位调整为 {}）", model_id, level)
+        }
+        Some(ref level) => format!(
+            "模型：{}/{}（思考档位调整为 {}）",
+            provider, model_id, level
+        ),
+        None if provider.is_empty() => format!("模型：{}", model_id),
+        None => format!("模型：{}/{}", provider, model_id),
+    });
+    adjusted
+}
+
 /// Cycle model forward (dir=1) or backward (dir=-1).
 pub fn handle_model_cycle(app: &mut App, dir: isize) {
     let authenticated_models = app.registry.list_authenticated_model_ids();
@@ -372,30 +459,11 @@ pub fn handle_model_cycle(app: &mut App, dir: isize) {
     };
 
     let model = model_pool[next_idx].clone();
-    app.model = model.clone();
-    app.current_provider = app
+    let provider = app
         .registry
         .provider_for_model(&model, Some(&app.current_provider))
         .unwrap_or_default();
-    app.record_model_change(&model);
-    let provider = &app.current_provider;
-    if !provider.is_empty() {
-        app.settings
-            .set_default_model_and_provider(provider, &model);
-    } else {
-        app.settings.set_default_model(Some(model.clone()));
-    }
-    if let Err(e) = app.settings.save() {
-        eprintln!("Warning: failed to save default model: {}", e);
-    }
-    // The new model may not support the current thinking level.
-    match sanitize_thinking_level(app) {
-        Some(level) => show_status(
-            app,
-            format!("模型：{}（思考档位调整为 {}）", app.model, level),
-        ),
-        None => show_status(app, format!("模型：{}", app.model)),
-    }
+    switch_model(app, &provider, &model);
 }
 
 /// Toggle all tool output expansion (Ctrl+O).
@@ -419,9 +487,9 @@ pub fn handle_tools_expand(app: &mut App) {
     show_status(
         app,
         if app.tools_expanded {
-            "Tool output: expanded"
+            "工具输出：已展开"
         } else {
-            "Tool output: collapsed"
+            "工具输出：已折叠"
         },
     );
 }
@@ -526,9 +594,9 @@ pub fn handle_compact_toggle(app: &mut App) {
 
     app.status_text = Some(
         if app.auto_compact {
-            "Auto-compact: on"
+            "自动压缩：开启"
         } else {
-            "Auto-compact: off"
+            "自动压缩：关闭"
         }
         .into(),
     );

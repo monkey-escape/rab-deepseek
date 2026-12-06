@@ -864,30 +864,11 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                                 .split_once('/')
                                 .map(|(p, m)| (p.to_string(), m.to_string()))
                                 .unwrap_or_else(|| (String::new(), full_id.clone()));
-                            app.current_provider = provider.clone();
-                            app.model = model_id.clone();
-                            app.record_model_change(&model_id);
-                            if !provider.is_empty() {
-                                app.settings
-                                    .set_default_model_and_provider(&provider, &model_id);
-                            } else {
-                                app.settings.set_default_model(Some(model_id.clone()));
-                            }
-                            if let Err(e) = app.settings.save() {
-                                app.status_text =
-                                    Some(format!("Failed to save default model: {}", e));
-                            } else {
-                                app.status_text = Some(format!("模型：{}", full_id));
-                            }
-
-                            // Re-validate the thinking level for the new model,
-                            // then offer a depth choice when there is one.
-                            let adjusted =
-                                crate::agent::ui::app::handlers::sanitize_thinking_level(&mut app);
-                            if let Some(level) = adjusted {
-                                app.status_text =
-                                    Some(format!("模型：{}（思考档位调整为 {}）", full_id, level));
-                            }
+                            // 统一入口：同步设置、压缩配置、页脚、工具能力并重建 Agent。
+                            crate::agent::ui::app::handlers::switch_model(
+                                &mut app, &provider, &model_id,
+                            );
+                            // 新模型提供了多个思考档位时，让用户选择。
                             if crate::agent::ui::app::handlers::available_thinking_levels(&app)
                                 .len()
                                 > 1
@@ -1065,7 +1046,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                                 }
                             }
                             _ => {
-                                let msg = "No active session to fork".to_string();
+                                let msg = "当前没有可创建分支的会话".to_string();
                                 show_status(&mut app, msg.clone());
                             }
                         }
@@ -1094,8 +1075,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                                     .await
                                 {
                                     Ok(_) => {
-                                        app.status_text =
-                                            Some("Navigated to selected point".to_string());
+                                        app.status_text = Some("已跳转到所选位置".to_string());
                                         app.rebuild_from_session_context();
                                     }
                                     Err(e) => {
@@ -1200,7 +1180,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                         let path_for_confirm = path.clone();
                         let mut confirm =
                             Box::new(crate::agent::ui::components::ConfirmOverlay::new(
-                                "Import Session",
+                                "导入会话",
                                 format!("Replace current session with {}?", display_path),
                             ));
                         confirm.on_confirm({

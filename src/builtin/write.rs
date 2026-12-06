@@ -328,7 +328,7 @@ impl AgentTool for WriteTool {
                 }
 
                 if cancel.is_cancelled() {
-                    anyhow::bail!("Operation cancelled");
+                    anyhow::bail!("操作已取消");
                 }
 
                 // Write file using pluggable operations
@@ -425,7 +425,7 @@ impl ToolRenderer for WriteRenderer {
                     style: None,
                 });
                 segments.push(StyledSegment {
-                    text: "[invalid content arg - expected string]".to_string(),
+                    text: "[content 参数无效：应为字符串]".to_string(),
                     style: Some(Style::new().fg(theme.fg_ansi(color::Error).to_string())),
                 });
             }
@@ -506,7 +506,7 @@ impl ToolRenderer for WriteRenderer {
                 if remaining > 0 {
                     let remaining_segments = vec![
                         StyledSegment {
-                            text: format!("... ({} more lines, {} total, ", remaining, total_lines),
+                            text: format!("...（还有 {} 行，共 {} 行，", remaining, total_lines),
                             style: Some(muted_style.clone()),
                         },
                         StyledSegment {
@@ -514,7 +514,7 @@ impl ToolRenderer for WriteRenderer {
                             style: Some(dim_style.clone()),
                         },
                         StyledSegment {
-                            text: " to expand)".to_string(),
+                            text: " 展开)".to_string(),
                             style: Some(muted_style.clone()),
                         },
                     ];

@@ -194,7 +194,7 @@ impl Component for SettingsList {
         // Search input line
         if self.search_enabled {
             let search_text = if self.search_query.is_empty() {
-                theme.dim("  Type to search...")
+                theme.dim("  输入以搜索…")
             } else {
                 format!("  {}", theme.accent(&format!("🔍 {}", self.search_query)))
             };
@@ -205,9 +205,9 @@ impl Component for SettingsList {
         let count = self.effective_count();
         if count == 0 {
             let msg = if self.search_enabled && !self.search_query.is_empty() {
-                "  No matching settings"
+                "  没有匹配的设置"
             } else {
-                "  No settings available"
+                "  没有可用设置"
             };
             lines.push(truncate_to_width(&theme.dim(msg), width, "", true));
             add_hint_line(&mut lines, width, self.search_enabled, &theme);
@@ -379,9 +379,9 @@ fn add_hint_line(
 ) {
     lines.push(String::new());
     let hint = if search_enabled {
-        "  Type to search · Enter/Space to change · Esc to cancel"
+        "  输入以搜索 · Enter/空格 修改 · Esc 取消"
     } else {
-        "  Enter/Space to change · Esc to cancel"
+        "  Enter/空格 修改 · Esc 取消"
     };
     lines.push(truncate_to_width(&theme.dim(hint), width, "", true));
 }

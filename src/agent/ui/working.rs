@@ -127,7 +127,7 @@ impl Component for WorkingIndicator {
                 self.theme.muted(&self.message)
             );
             self.show_once = false;
-            // pi's Loader.render() prepends a blank line: ["", " ⠋ Working... "]
+            // pi's Loader.render() prepends a blank line: ["", " ⠋ 处理中… "]
             return vec![String::new(), line];
         }
 

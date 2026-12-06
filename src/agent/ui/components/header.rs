@@ -110,25 +110,25 @@ impl HeaderComponent {
 
         if !self.context_files.is_empty() {
             lines.push(String::new());
-            lines.push(section_header("Context"));
+            lines.push(section_header("上下文"));
             lines.push(format!("  {}", self.context_files.join(", ")));
         }
 
         if !self.skills.is_empty() {
             lines.push(String::new());
-            lines.push(section_header("Skills"));
+            lines.push(section_header("技能"));
             lines.push(format!("  {}", self.skills.join(", ")));
         }
 
         if !self.prompt_templates.is_empty() {
             lines.push(String::new());
-            lines.push(section_header("Prompts"));
+            lines.push(section_header("提示词"));
             lines.push(format!("  /{}", self.prompt_templates.join(", /")));
         }
 
         if !self.extensions.is_empty() {
             lines.push(String::new());
-            lines.push(section_header("Extensions"));
+            lines.push(section_header("扩展"));
             let theme = current_theme();
             let parts: Vec<String> = self
                 .extensions
@@ -146,7 +146,7 @@ impl HeaderComponent {
 
         if !self.themes.is_empty() {
             lines.push(String::new());
-            lines.push(section_header("Themes"));
+            lines.push(section_header("主题"));
             lines.push(format!("  {}", self.themes.join(", ")));
         }
 
@@ -159,7 +159,7 @@ impl HeaderComponent {
 
         if !self.context_files.is_empty() {
             lines.push(String::new());
-            lines.push(section_header("Context"));
+            lines.push(section_header("上下文"));
             for cf in &self.context_files {
                 lines.push(format!("  {}", cf));
             }
@@ -167,7 +167,7 @@ impl HeaderComponent {
 
         if !self.skills.is_empty() {
             lines.push(String::new());
-            lines.push(section_header("Skills"));
+            lines.push(section_header("技能"));
             for skill in &self.skills {
                 lines.push(format!("  {}", skill));
             }
@@ -175,7 +175,7 @@ impl HeaderComponent {
 
         if !self.prompt_templates.is_empty() {
             lines.push(String::new());
-            lines.push(section_header("Prompts"));
+            lines.push(section_header("提示词"));
             for tmpl in &self.prompt_templates {
                 lines.push(format!("  /{}", tmpl));
             }
@@ -183,7 +183,7 @@ impl HeaderComponent {
 
         if !self.extensions.is_empty() {
             lines.push(String::new());
-            lines.push(section_header("Extensions"));
+            lines.push(section_header("扩展"));
             let theme = current_theme();
             for (name, enabled) in &self.extensions {
                 let line = if *enabled {
@@ -197,7 +197,7 @@ impl HeaderComponent {
 
         if !self.themes.is_empty() {
             lines.push(String::new());
-            lines.push(section_header("Themes"));
+            lines.push(section_header("主题"));
             for t in &self.themes {
                 lines.push(format!("  {}", t));
             }
@@ -222,7 +222,7 @@ impl HeaderComponent {
             let theme = current_theme();
             theme.fg(
                 "dim",
-                "rab can explain its own features and look up its docs. Ask it how to use or extend rab.",
+                "rab 可以介绍自身功能并查阅文档。可以问它如何使用或扩展 rab。",
             )
         };
 
@@ -231,48 +231,45 @@ impl HeaderComponent {
 
         if self.expanded {
             // ── Expanded: each hint on its own line ──
-            lines.push(key_hint("app.interrupt", "to interrupt"));
-            lines.push(key_hint("app.clear", "to clear"));
+            lines.push(key_hint("app.interrupt", "中断"));
+            lines.push(key_hint("app.clear", "清空"));
             lines.push(raw_key_hint(
-                &format!("{} twice", key_text("app.clear")),
-                "to exit",
+                &format!("{} 两次", key_text("app.clear")),
+                "退出",
             ));
-            lines.push(key_hint("app.exit", "to exit (empty)"));
-            lines.push(key_hint("app.suspend", "to suspend"));
-            lines.push(key_hint("tui.editor.deleteToLineEnd", "to delete to end"));
-            lines.push(key_hint("app.thinking.cycle", "to cycle thinking level"));
+            lines.push(key_hint("app.exit", "退出（编辑器为空）"));
+            lines.push(key_hint("app.suspend", "挂起"));
+            lines.push(key_hint("tui.editor.deleteToLineEnd", "删除到行尾"));
+            lines.push(key_hint("app.thinking.cycle", "切换思考档位"));
             lines.push(raw_key_hint(
                 &format!(
                     "{}/{}",
                     key_text("app.model.cycleForward"),
                     key_text("app.model.cycleBackward")
                 ),
-                "to cycle models",
+                "切换模型",
             ));
-            lines.push(key_hint("app.model.select", "to select model"));
-            lines.push(key_hint("app.tools.expand", "to expand tools"));
-            lines.push(key_hint("app.thinking.toggle", "to expand thinking"));
-            lines.push(key_hint("app.editor.external", "for external editor"));
-            lines.push(raw_key_hint("/", "for commands"));
-            lines.push(raw_key_hint("!", "to run bash"));
-            lines.push(raw_key_hint("!!", "to run bash (no context)"));
-            lines.push(key_hint("app.message.followUp", "to queue follow-up"));
-            lines.push(key_hint(
-                "app.message.dequeue",
-                "to edit all queued messages",
-            ));
-            lines.push(raw_key_hint("drop files", "to attach"));
+            lines.push(key_hint("app.model.select", "选择模型"));
+            lines.push(key_hint("app.tools.expand", "展开工具输出"));
+            lines.push(key_hint("app.thinking.toggle", "展开思考"));
+            lines.push(key_hint("app.editor.external", "使用外部编辑器"));
+            lines.push(raw_key_hint("/", "执行命令"));
+            lines.push(raw_key_hint("!", "运行 bash"));
+            lines.push(raw_key_hint("!!", "运行 bash（不进入上下文）"));
+            lines.push(key_hint("app.message.followUp", "排队追问"));
+            lines.push(key_hint("app.message.dequeue", "编辑全部排队消息"));
+            lines.push(raw_key_hint("拖入文件", "附加文件"));
         } else {
             // ── Compact: hints joined by " · " ──
             let parts = [
-                key_hint("app.interrupt", "interrupt"),
+                key_hint("app.interrupt", "中断"),
                 raw_key_hint(
                     &format!("{}/{}", key_text("app.clear"), key_text("app.exit")),
-                    "clear/exit",
+                    "清空/退出",
                 ),
-                raw_key_hint("/", "commands"),
+                raw_key_hint("/", "命令"),
                 raw_key_hint("!", "bash"),
-                key_hint("app.tools.expand", "more"),
+                key_hint("app.tools.expand", "更多"),
             ];
             let separator = {
                 let theme = current_theme();
@@ -286,7 +283,7 @@ impl HeaderComponent {
                 theme.fg(
                     "dim",
                     &format!(
-                        "Press {} to show full startup help and loaded resources.",
+                        "按 {} 查看完整启动帮助与已加载资源。",
                         key_text("app.tools.expand"),
                     ),
                 )

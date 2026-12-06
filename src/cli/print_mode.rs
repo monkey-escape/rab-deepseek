@@ -94,6 +94,18 @@ pub fn emit_local_json_result(model: &str, provider: &str, text: &str) -> anyhow
     Ok(())
 }
 
+/// 本地命令失败时仍输出一个符合 `--json` 契约的对象（`error` 非空）。
+pub fn emit_local_json_error(model: &str, provider: &str, error: &str) -> anyhow::Result<()> {
+    let report = JsonReport {
+        model: model.to_string(),
+        provider: provider.to_string(),
+        error: Some(error.to_string()),
+        ..JsonReport::default()
+    };
+    println!("{}", serde_json::to_string(&report.to_json(0))?);
+    Ok(())
+}
+
 /// Run a single-turn agent session in print mode.
 ///
 /// Dispatches to the appropriate yoagent provider based on the model's
@@ -282,7 +294,7 @@ pub async fn run_print_mode(
                         colored::Colorize::dimmed("✓"),
                         colored::Colorize::dimmed(truncated.as_str())
                     );
-                    if content.len() > 500 {
+                    if content.chars().count() > 500 {
                         eprintln!("{}", colored::Colorize::dimmed("…（已截断）"));
                     }
                 }
@@ -349,9 +361,7 @@ pub async fn run_print_mode(
                         colored::Colorize::red(msg.as_str())
                     );
                     error_reported = true;
-                    if json_output {
-                        report.error = Some(msg);
-                    }
+                    report.error = Some(msg);
                 } else if crate::agent::types::message_is_system_stop(message) {
                     let text = crate::agent::types::message_text(message);
                     eprintln!(
@@ -359,9 +369,7 @@ pub async fn run_print_mode(
                         colored::Colorize::red("✗ "),
                         colored::Colorize::red(text.as_str())
                     );
-                    if json_output {
-                        report.error = Some(text);
-                    }
+                    report.error = Some(text);
                 } else if let Some(text) = crate::agent::types::message_extension_text(message) {
                     eprintln!(
                         "{}{}",
@@ -409,16 +417,69 @@ pub async fn run_print_mode(
         ),
     }
 
+    let duration_ms = started.elapsed().as_millis() as u64;
+    finalize_report(report, json_output, duration_ms)
+}
+
+/// 结束 print 模式：按需输出 JSON，并始终以终态错误决定退出码。
+///
+/// 普通（非 `--json`）模式也必须返回 `Err`，否则脚本/CI 无法通过退出码
+/// 识别 401、网络错误或超时。
+fn finalize_report(report: JsonReport, json_output: bool, duration_ms: u64) -> anyhow::Result<()> {
     if json_output {
-        let duration_ms = started.elapsed().as_millis() as u64;
         let value = report.to_json(duration_ms);
         println!("{}", serde_json::to_string(&value)?);
-        // Signal failure through the exit code as well; the JSON object above
-        // already carries the same message in `error`.
-        if let Some(err) = report.error {
-            return Err(anyhow::anyhow!(err));
-        }
+    }
+    if let Some(err) = report.error {
+        return Err(anyhow::anyhow!(err));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalize_report_fails_on_error_without_json_output() {
+        let report = JsonReport {
+            error: Some("超时".into()),
+            ..JsonReport::default()
+        };
+        assert!(finalize_report(report, false, 0).is_err());
     }
 
-    Ok(())
+    #[test]
+    fn finalize_report_fails_on_error_with_json_output() {
+        let report = JsonReport {
+            error: Some("网络错误".into()),
+            ..JsonReport::default()
+        };
+        assert!(finalize_report(report, true, 0).is_err());
+    }
+
+    #[test]
+    fn finalize_report_succeeds_without_error() {
+        assert!(finalize_report(JsonReport::default(), false, 0).is_ok());
+        assert!(finalize_report(JsonReport::default(), true, 0).is_ok());
+    }
+
+    #[test]
+    fn json_report_marks_error_as_not_ok() {
+        let report = JsonReport {
+            model: "deepseek-flash".into(),
+            provider: "deepseek".into(),
+            error: Some("网络错误".into()),
+            ..JsonReport::default()
+        };
+        let value = report.to_json(0);
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error"], "网络错误");
+    }
+
+    #[test]
+    fn local_json_helpers_keep_the_contract() {
+        emit_local_json_result("deepseek-flash", "deepseek", "正文").unwrap();
+        emit_local_json_error("deepseek-flash", "deepseek", "失败").unwrap();
+    }
 }

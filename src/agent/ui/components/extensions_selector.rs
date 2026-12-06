@@ -38,7 +38,7 @@ fn build_items(extensions: &[ExtensionInfo]) -> Vec<SettingItem> {
         let is_builtin = ext.default_state == ExtensionDefault::Builtin;
 
         let (current_value, values) = if is_builtin {
-            ("(builtin)".to_string(), None)
+            ("（内置）".to_string(), None)
         } else {
             let state = if ext.enabled { "enabled" } else { "disabled" };
             (
@@ -50,16 +50,16 @@ fn build_items(extensions: &[ExtensionInfo]) -> Vec<SettingItem> {
         // Build description with tools, commands, skills (shown when extension is selected)
         let mut desc_parts: Vec<String> = Vec::new();
         if is_builtin {
-            desc_parts.push("Always loaded, cannot be disabled".to_string());
+            desc_parts.push("内置扩展，无法禁用".to_string());
         }
         if !ext.tool_names.is_empty() {
-            desc_parts.push(format!("Tools: {}", ext.tool_names.join(", ")));
+            desc_parts.push(format!("工具：{}", ext.tool_names.join(", ")));
         }
         if !ext.command_names.is_empty() {
-            desc_parts.push(format!("Commands: {}", ext.command_names.join(", ")));
+            desc_parts.push(format!("命令：{}", ext.command_names.join(", ")));
         }
         if !ext.skill_names.is_empty() {
-            desc_parts.push(format!("Skills: {}", ext.skill_names.join(", ")));
+            desc_parts.push(format!("技能：{}", ext.skill_names.join(", ")));
         }
         let description = if desc_parts.is_empty() {
             None
@@ -87,16 +87,16 @@ fn build_items(extensions: &[ExtensionInfo]) -> Vec<SettingItem> {
 
     items.push(SettingItem {
         id: "__save_global__".into(),
-        label: "Save globally".into(),
-        description: Some("Save extension states to ~/.rab/agent/settings.json".into()),
+        label: "保存到全局".into(),
+        description: Some("将扩展状态保存到 ~/.rab/agent/settings.json".into()),
         current_value: "".into(),
         values: Some(vec!["save".into()]),
     });
 
     items.push(SettingItem {
         id: "__save_project__".into(),
-        label: "Save in project".into(),
-        description: Some("Save extension states to .rab/settings.json".into()),
+        label: "保存到项目".into(),
+        description: Some("将扩展状态保存到 .rab/settings.json".into()),
         current_value: "".into(),
         values: Some(vec!["save".into()]),
     });
@@ -166,7 +166,7 @@ impl Component for ExtensionsSelector {
         let hint_text: String;
         {
             let theme = current_theme();
-            let title = theme.bold_accent("  Extension Configuration");
+            let title = theme.bold_accent("  扩展配置");
             lines.push(truncate_to_width(&title, width, "", true));
             lines.push(theme.dim(&"─".repeat(width.saturating_sub(2))));
             lines.push(String::new());
@@ -182,7 +182,7 @@ impl Component for ExtensionsSelector {
         // Filter out the default hint line from SettingsList and replace with our own
         let mut result_lines: Vec<String> = Vec::new();
         for line in &list_lines {
-            if line.contains("Type to search") || line.contains("Enter/Space to change") {
+            if line.contains("输入以搜索") || line.contains("Enter/空格 修改") {
                 continue;
             }
             result_lines.push(line.clone());

@@ -30,6 +30,8 @@ pub struct CliArgs {
     /// Print mode: emit one JSON result object on stdout instead of
     /// streaming plain text.
     pub json_output: bool,
+    /// 参数解析错误（未知参数、缺少取值）；调用方应在启动前报告并退出。
+    pub cli_errors: Vec<String>,
 }
 
 /// Parse CLI flags from raw argument strings.
@@ -42,12 +44,16 @@ pub fn parse_args(args: &[String]) -> CliArgs {
                 i += 1;
                 if i < args.len() {
                     result.model_override = Some(args[i].clone());
+                } else {
+                    result.cli_errors.push("参数 --model 缺少取值".into());
                 }
             }
             "--thinking" => {
                 i += 1;
                 if i < args.len() {
                     result.thinking_override = Some(args[i].clone());
+                } else {
+                    result.cli_errors.push("参数 --thinking 缺少取值".into());
                 }
             }
             "-i" | "--image" => {
@@ -61,6 +67,10 @@ pub fn parse_args(args: &[String]) -> CliArgs {
                             .filter(|s| !s.is_empty())
                             .map(str::to_string),
                     );
+                } else {
+                    result
+                        .cli_errors
+                        .push(format!("参数 {} 缺少取值", args[i - 1]));
                 }
             }
             "--json" => {
@@ -84,24 +94,32 @@ pub fn parse_args(args: &[String]) -> CliArgs {
                 i += 1;
                 if i < args.len() {
                     result.session_path = Some(args[i].clone());
+                } else {
+                    result.cli_errors.push("参数 --session 缺少取值".into());
                 }
             }
             "--session-id" => {
                 i += 1;
                 if i < args.len() {
                     result.session_id = Some(args[i].clone());
+                } else {
+                    result.cli_errors.push("参数 --session-id 缺少取值".into());
                 }
             }
             "--fork" => {
                 i += 1;
                 if i < args.len() {
                     result.fork_source = Some(args[i].clone());
+                } else {
+                    result.cli_errors.push("参数 --fork 缺少取值".into());
                 }
             }
             "--export" => {
                 i += 1;
                 if i < args.len() {
                     result.export_path = Some(args[i].clone());
+                } else {
+                    result.cli_errors.push("参数 --export 缺少取值".into());
                 }
             }
             "--no-session" => {
@@ -111,6 +129,8 @@ pub fn parse_args(args: &[String]) -> CliArgs {
                 i += 1;
                 if i < args.len() {
                     result.session_name = Some(args[i].clone());
+                } else {
+                    result.cli_errors.push("参数 --name 缺少取值".into());
                 }
             }
             "--no-context-files" | "-nc" => {
@@ -120,22 +140,32 @@ pub fn parse_args(args: &[String]) -> CliArgs {
                 i += 1;
                 if i < args.len() {
                     result.system_prompt_override = Some(args[i].clone());
+                } else {
+                    result
+                        .cli_errors
+                        .push("参数 --system-prompt 缺少取值".into());
                 }
             }
             "--append-system-prompt" => {
                 i += 1;
                 if i < args.len() {
                     result.append_system_prompt_override = Some(args[i].clone());
+                } else {
+                    result
+                        .cli_errors
+                        .push("参数 --append-system-prompt 缺少取值".into());
                 }
             }
             "--session-dir" => {
                 i += 1;
                 if i < args.len() {
                     result.session_dir_override = Some(args[i].clone());
+                } else {
+                    result.cli_errors.push("参数 --session-dir 缺少取值".into());
                 }
             }
             other if other.starts_with('-') => {
-                // Ignore unknown flags for now
+                result.cli_errors.push(format!("未知参数：{other}"));
             }
             other => {
                 result.message_parts.push(other.to_string());
@@ -148,50 +178,50 @@ pub fn parse_args(args: &[String]) -> CliArgs {
 
 /// Print usage information and supported flags.
 pub fn print_help() {
-    let help = r#"rab — a lightweight, extensible, Rust-based coding agent.
+    let help = r#"rab — 轻量、可扩展的 Rust 编码代理。
 
-Usage:
-  rab [options] [<message>...]
+用法：
+  rab [选项] [<消息>...]
   rab generate-models
   rab sync-models [--provider <id>] [--path <file>] [--add-new] [--dry-run]
 
-Options:
-  --model <model>              Model override: bare id ("deepseek-v4-pro") or
-                               provider-qualified ("deepseek/deepseek-v4-pro")
-  --thinking <level>           Thinking effort: max, high, medium, low, or off
-                               (validated against the model's supported levels)
-  -i, --image <path>           Attach an image to the prompt (repeatable or
-                               comma-separated; PNG/JPEG/GIF/WebP)
-  --json                       Print mode: emit one JSON result object on stdout
-                               (text, thinking, usage, tool calls, stop reason)
-  -c, --continue               Continue most recent session
-  -r, --resume                 Select a session to resume
-  --session <path|id>          Use specific session file or partial UUID
-  --session-id <id>            Use exact project session ID, creating it if missing
-  --fork <path|id>             Fork session into a new session
-  --export <file>              Export session to HTML (not yet implemented)
-  --no-session                 Don't save session (ephemeral)
-  -n, --name <name>            Set session display name
-  --no-context-files, -nc      Disable AGENTS.md / CLAUDE.md discovery
-  --system-prompt <text>       Override system prompt
-  --append-system-prompt <text> Append text to system prompt
-  --session-dir <dir>          Session storage directory
-  -h, --help                   Show this help
-  -v, --version                Show version
+选项：
+  --model <模型>               覆盖模型：裸 id（"deepseek-v4-pro"）或
+                               供应商限定（"deepseek/deepseek-v4-pro"）
+  --thinking <档位>            思考强度：max、high、medium、low 或 off
+                               （按模型支持的档位校验）
+  -i, --image <路径>           给提示词附加图片（可重复或逗号分隔；
+                               PNG/JPEG/GIF/WebP）
+  --json                       打印模式：在 stdout 输出单个 JSON 结果对象
+                               （文本、思考、用量、工具调用、停止原因）
+  -c, --continue               继续最近的会话
+  -r, --resume                 选择要恢复的会话
+  --session <路径|id>          使用指定会话文件或部分 UUID
+  --session-id <id>            使用精确的项目会话 ID，不存在则创建
+  --fork <路径|id>             将会话 fork 为新会话
+  --export <文件>              导出会话为 HTML（或指定 .jsonl 路径）
+  --no-session                 不保存会话（临时）
+  -n, --name <名称>            设置会话显示名称
+  --no-context-files, -nc      禁用 AGENTS.md / CLAUDE.md 发现
+  --system-prompt <文本>       覆盖系统提示词
+  --append-system-prompt <文本> 追加到系统提示词
+  --session-dir <目录>         会话存储目录
+  -h, --help                   显示本帮助
+  -v, --version                显示版本
 
-Examples:
-  rab                           Interactive mode
-  rab "List all .rs files"      Interactive mode with initial prompt
-  rab -c "What did we discuss?" Continue previous session
-  rab -n "Refactor" "Fix this"  Named session with messages
-  rab --model deepseek-v4-pro "Fix this"  Use a specific model
-  rab --thinking low "Fix this" Cheapest DeepSeek effort for quick tasks
-  rab --json "Summarize README" Structured result for scripts/CI
+示例：
+  rab                           交互模式
+  rab "列出所有 .rs 文件"       交互模式并附带初始提示
+  rab -c "我们刚才聊了什么？"   继续上一个会话
+  rab -n "重构" "修复这个问题"  带消息的命名会话
+  rab --model deepseek-v4-pro "修复这个问题"  指定模型
+  rab --thinking low "修复这个问题"  最快、最省钱的 DeepSeek 档位
+  rab --json "总结 README"      面向脚本/CI 的结构化结果
   rab -i screenshot.png "这个报错什么意思？"
-                               Attach an image to a print-mode prompt
+                               给打印模式提示附加图片
   rab --image a.png,b.png "对比这两张图"
-  rab generate-models           Generate model definitions
-  rab sync-models --provider deepseek --dry-run  Preview live metadata drift
+  rab generate-models           生成模型定义
+  rab sync-models --provider deepseek --dry-run  预览线上元数据差异
 "#;
     print!("{help}");
 }
@@ -375,9 +405,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_thinking_without_value_is_ignored() {
+    fn parse_args_thinking_without_value_reports_error() {
         let args = parse_args(&["--thinking".into()]);
         assert_eq!(args.thinking_override, None);
+        assert_eq!(args.cli_errors, vec!["参数 --thinking 缺少取值"]);
     }
 
     #[test]
@@ -388,10 +419,11 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_unknown_flags_ignored() {
+    fn parse_args_unknown_flag_reports_error() {
         let args = parse_args(&["--unknown-flag".into(), "value".into(), "hello".into()]);
-        // --unknown-flag is consumed but value becomes a message part
-        // because parse_args only recognizes known flags
+        assert_eq!(args.cli_errors, vec!["未知参数：--unknown-flag"]);
+        // 未知参数不再被静默吞掉；后续 token 仍按提示词处理，但进程会因
+        // cli_errors 在启动前退出。
         assert_eq!(args.message_parts, vec!["value", "hello"]);
     }
 
@@ -409,9 +441,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_image_without_value_is_ignored() {
+    fn parse_args_image_without_value_reports_error() {
         let args = parse_args(&["--image".into()]);
         assert!(args.images.is_empty());
+        assert_eq!(args.cli_errors, vec!["参数 --image 缺少取值"]);
+    }
+
+    #[test]
+    fn parse_args_model_without_value_reports_error() {
+        let args = parse_args(&["--model".into()]);
+        assert_eq!(args.cli_errors, vec!["参数 --model 缺少取值"]);
     }
 
     #[test]

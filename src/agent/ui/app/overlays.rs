@@ -116,10 +116,6 @@ pub fn open_settings(app: &mut App, tui: &mut TUI) {
             .terminal
             .as_ref()
             .and_then(|t| t.show_terminal_progress),
-        &app.settings
-            .warnings
-            .as_ref()
-            .and_then(|w| w.anthropic_extra_usage),
     );
 
     let change_signal = app.pending_settings_change.clone();
@@ -455,6 +451,19 @@ pub fn refresh_agent_config(app: &mut App) {
         .collect();
     app.context_files = context_file_list;
 
+    // ── Pinned memory (must match the startup prompt) ────────────
+    // 启动路径（main.rs）把 pinned 记忆放在时间戳之前的稳定前缀；
+    // /new、/reload、切扩展与会话切换重建提示时必须保持一致。
+    let memory_store = crate::memory::MemoryStore::new(&app.cwd, &app.agent_dir);
+    let (memory_entries, memory_warnings) = memory_store.load_all();
+    for warning in &memory_warnings {
+        eprintln!("warning: memory: {warning}");
+    }
+    let memory_block = crate::memory::render_pinned(
+        &crate::memory::active_entries(&memory_entries),
+        app.settings.memory_pinned_budget(),
+    );
+
     // ── Build system prompt ──────────────────────────────────────
     let new_system_prompt = crate::agent::SystemPromptBuilder::new()
         .started_at(Some(app.prompt_started_at.clone()))
@@ -465,6 +474,7 @@ pub fn refresh_agent_config(app: &mut App) {
         .append_prompt(append_system_md)
         .skills(all_skills)
         .has_read_tool(has_read_tool)
+        .memory(memory_block)
         .cwd(&app.cwd)
         .build();
     // Push to running agent so the next turn uses them
@@ -476,7 +486,7 @@ pub fn refresh_agent_config(app: &mut App) {
 }
 
 /// Show a summarization choice prompt after tree entry selection (matching pi's showExtensionSelector).
-/// Shows "No summary", "Summarize", and "Summarize with custom prompt" options.
+/// Shows "不总结", "总结", and "使用自定义提示词总结" options.
 pub fn show_summarization_prompt(app: &mut App, tui: &mut TUI, _entry_id: &str) {
     use crate::tui::keybindings::{
         ACTION_EDITOR_DELETE_CHAR_BACKWARD, ACTION_SELECT_CANCEL, ACTION_SELECT_CONFIRM,
@@ -502,22 +512,22 @@ pub fn show_summarization_prompt(app: &mut App, tui: &mut TUI, _entry_id: &str) 
 
             lines.push(theme.fg("muted", &"─".repeat(width.saturating_sub(2))));
             lines.push(String::new());
-            lines.push(format!("  {}", theme.bold("Summarize branch?")));
+            lines.push(format!("  {}", theme.bold("要总结当前分支吗？")));
             lines.push(String::new());
 
             if self.edit_mode {
                 // Show editor for custom summarization instructions
                 lines.push(format!(
                     "  {}",
-                    theme.fg("muted", "Custom summarization instructions (Enter to submit, Shift/Ctrl+Enter for newline):")
+                    theme.fg(
+                        "muted",
+                        "自定义总结要求（Enter 提交，Shift/Ctrl+Enter 换行）："
+                    )
                 ));
                 lines.push(String::new());
                 // Render multi-line text content
                 if self.edit_text.is_empty() {
-                    lines.push(format!(
-                        "  {}",
-                        theme.fg("muted", "<type here, Enter for newline>")
-                    ));
+                    lines.push(format!("  {}", theme.fg("muted", "<在此输入，Enter 换行>")));
                 } else {
                     for line in self.edit_text.lines() {
                         lines.push(format!("  {}", line));
@@ -528,7 +538,7 @@ pub fn show_summarization_prompt(app: &mut App, tui: &mut TUI, _entry_id: &str) 
                     "  {}",
                     theme.fg(
                         "muted",
-                        "Enter: submit \u{00b7} Shift/Ctrl+Enter: newline \u{00b7} Esc: back"
+                        "Enter：提交 \u{00b7} Shift/Ctrl+Enter：换行 \u{00b7} Esc：返回"
                     )
                 ));
             } else {
@@ -548,7 +558,7 @@ pub fn show_summarization_prompt(app: &mut App, tui: &mut TUI, _entry_id: &str) 
                 lines.push(String::new());
                 lines.push(theme.fg(
                     "muted",
-                    "  \u{2191}/\u{2193} navigate \u{00b7} Enter select \u{00b7} Esc back to tree",
+                    "  \u{2191}/\u{2193} 选择 \u{00b7} Enter 确认 \u{00b7} Esc 返回会话树",
                 ));
             }
 
@@ -673,7 +683,7 @@ pub fn show_summarization_prompt(app: &mut App, tui: &mut TUI, _entry_id: &str) 
     let entry_id = _entry_id.to_string();
     let prompt = SummarizationPrompt {
         selected_index: 0,
-        items: ["No summary", "Summarize", "Summarize with custom prompt"],
+        items: ["不总结", "总结", "使用自定义提示词总结"],
         signal: app.overlay_result_signal.clone(),
         entry_id,
         edit_mode: false,
@@ -891,16 +901,6 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
                 .mark_nested_modified("terminal", "showTerminalProgress");
             if let Err(e) = app.settings.save() {
                 app.status_text = Some(format!("保存终端进度设置失败：{}", e));
-            }
-        }
-        "warnings-anthropic-extra-usage" => {
-            let val = new_value == "true";
-            let warnings = app.settings.warnings.get_or_insert_with(Default::default);
-            warnings.anthropic_extra_usage = Some(val);
-            app.settings
-                .mark_nested_modified("warnings", "anthropicExtraUsage");
-            if let Err(e) = app.settings.save() {
-                app.status_text = Some(format!("保存警告设置失败：{}", e));
             }
         }
         _ => {}

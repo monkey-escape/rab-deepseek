@@ -51,15 +51,15 @@ impl Component for ForkSelector {
         let theme = current_theme();
         let mut lines = vec![
             String::new(),
-            theme.bold(&theme.accent("  Fork from Message")),
-            theme.dim("  Select a user message to fork the session from that point."),
+            theme.bold(&theme.accent("  从消息创建分支")),
+            theme.dim("  选择一条用户消息，从该点创建会话分支。"),
             String::new(),
         ];
 
         if self.messages.is_empty() {
-            lines.push(theme.dim("  No user messages found"));
+            lines.push(theme.dim("  没有找到用户消息"));
             lines.push(String::new());
-            lines.push(theme.dim("  Press any key to close."));
+            lines.push(theme.dim("  按任意键关闭。"));
             return lines;
         }
 
@@ -112,7 +112,7 @@ impl Component for ForkSelector {
         }
 
         lines.push(String::new());
-        lines.push(theme.dim("  ↑↓ navigate · ↵ select · Esc cancel"));
+        lines.push(theme.dim("  ↑↓ 选择 · ↵ 确认 · Esc 取消"));
 
         lines
     }

@@ -377,7 +377,7 @@ impl crate::tui::Component for Footer {
 
         // Build right side: model name + thinking level (pi-style)
         let model_name = if self.model.is_empty() {
-            "no-model".to_string()
+            "未选择模型".to_string()
         } else {
             self.model.clone()
         };
@@ -385,7 +385,7 @@ impl crate::tui::Component for Footer {
         // Always show thinking level if available
         let right_side_without_provider = match &self.thinking_level {
             Some(level) if level != "off" => format!("{} • {}", model_name, level),
-            Some(_) => format!("{} • thinking off", model_name),
+            Some(_) => format!("{} • 思考关闭", model_name),
             None => model_name.clone(),
         };
 
@@ -588,22 +588,16 @@ mod tests {
             "should show experimental indicator"
         );
 
-        // no-model fallback
+        // 未选择模型的兜底文案
         footer.set_model("");
         let lines = footer.render(80);
-        assert!(
-            lines[1].contains("no-model"),
-            "should show 'no-model' fallback"
-        );
+        assert!(lines[1].contains("未选择模型"), "应显示未选择模型兜底");
 
-        // thinking off
+        // 思考关闭
         footer.set_model("my-model");
         footer.set_thinking_level(Some("off".into()));
         let lines = footer.render(80);
-        assert!(
-            lines[1].contains("thinking off"),
-            "should show 'thinking off'"
-        );
+        assert!(lines[1].contains("思考关闭"), "应显示思考关闭");
     }
 
     #[test]

@@ -203,26 +203,26 @@ impl Component for ModelSelector {
         let has_scoped = !self.scoped_model_ids.is_empty();
         if has_scoped {
             let all_text = match self.scope {
-                ModelScope::All => theme.fg(color::Accent, "all"),
-                ModelScope::Scoped => theme.dim("all"),
+                ModelScope::All => theme.fg(color::Accent, "全部"),
+                ModelScope::Scoped => theme.dim("全部"),
             };
             let scoped_text = match self.scope {
-                ModelScope::Scoped => theme.fg(color::Accent, "scoped"),
-                ModelScope::All => theme.dim("scoped"),
+                ModelScope::Scoped => theme.fg(color::Accent, "已启用"),
+                ModelScope::All => theme.dim("已启用"),
             };
             lines.push(format!(
                 " {} {} | {}",
-                theme.dim("Scope:"),
+                theme.dim("范围："),
                 all_text,
                 scoped_text,
             ));
-            lines.push(format!(" {}", theme.dim("Tab scope (all/scoped)")));
+            lines.push(format!(" {}", theme.dim("Tab 切换范围（全部/已启用）")));
         } else {
             lines.push(format!(
                 " {}",
                 theme.fg(
                     color::Warning,
-                    "Only showing models from configured providers. Use /login to add providers."
+                    "只显示已配置供应商的模型；请先在设置中配置供应商。"
                 )
             ));
         }
@@ -234,13 +234,13 @@ impl Component for ModelSelector {
         } else {
             self.search_query.clone()
         };
-        lines.push(format!(" {}{}", theme.dim("Search: "), search_value));
+        lines.push(format!(" {}{}", theme.dim("搜索："), search_value));
         lines.push(String::new());
 
         // Model list
         let count = self.filtered_indices.len();
         if count == 0 {
-            lines.push(theme.dim("  No matching models"));
+            lines.push(theme.dim("  没有匹配的模型"));
         } else {
             let start = self
                 .selected_index

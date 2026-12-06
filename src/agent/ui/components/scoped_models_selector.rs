@@ -289,16 +289,16 @@ impl Component for ScopedModelsSelector {
         lines.push(theme.dim(&"─".repeat(width.saturating_sub(2))));
         lines.push(String::new());
 
-        // Title (matches pi's theme.fg("accent", theme.bold("Model Configuration")))
+        // Title (matches pi's theme.fg("accent", theme.bold("模型配置")))
         lines.push(format!(
             "  {}",
-            theme.bold(&theme.fg(color::Accent, "Model Configuration"))
+            theme.bold(&theme.fg(color::Accent, "模型配置"))
         ));
 
-        // Session-only hint (matches pi's "Session-only. <key> to save to settings.")
+        // Session-only hint (matches pi's "仅本次会话有效；按 <key> 保存到设置。")
         lines.push(format!(
             "  {}",
-            theme.dim("Session-only. Ctrl+S to save to settings.")
+            theme.dim("仅本次会话有效；Ctrl+S 保存到设置。")
         ));
         lines.push(String::new());
 
@@ -308,7 +308,7 @@ impl Component for ScopedModelsSelector {
         } else {
             self.search_query.clone()
         };
-        lines.push(format!(" {}{}", theme.dim("Search: "), search_value));
+        lines.push(format!(" {}{}", theme.dim("搜索："), search_value));
         lines.push(String::new());
 
         // Model list
@@ -320,7 +320,7 @@ impl Component for ScopedModelsSelector {
         let end = (start + self.max_visible).min(count);
 
         if count == 0 {
-            lines.push(theme.dim("  No matching models"));
+            lines.push(theme.dim("  没有匹配的模型"));
         } else {
             for i in start..end {
                 let item = &self.all_items_sorted[self.filtered_indices[i]];
@@ -361,7 +361,7 @@ impl Component for ScopedModelsSelector {
             // Show model name for selected item
             if let Some(item) = self.get_item(self.selected_index) {
                 lines.push(String::new());
-                lines.push(theme.dim(&format!("  Model Name: {}", item.model_name)));
+                lines.push(theme.dim(&format!("  模型名称：{}", item.model_name)));
             }
         }
 
@@ -372,17 +372,17 @@ impl Component for ScopedModelsSelector {
         };
         let all_enabled = self.enabled_ids.is_none();
         let count_text = if all_enabled {
-            "all enabled".to_string()
+            "全部启用".to_string()
         } else {
-            format!("{}/{} enabled", enabled_count, self.all_ids.len())
+            format!("{}/{} 已启用", enabled_count, self.all_ids.len())
         };
         let hints = [
-            "Enter: toggle",
-            "Ctrl+A: all",
-            "Ctrl+D: clear",
-            "Ctrl+P: provider",
+            "Enter：切换",
+            "Ctrl+A：全选",
+            "Ctrl+D：清空",
+            "Ctrl+P：按供应商",
             "Ctrl+\u{2191}/\u{2193}: reorder",
-            "Ctrl+S: save",
+            "Ctrl+S：保存",
         ];
         let footer = if self.is_dirty {
             format!(

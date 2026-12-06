@@ -273,10 +273,8 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
                     if !has_visible {
                         super::show_status(
                             app,
-                            "The agent returned an empty response. \
-                                 This can happen when the provider's context \
-                                 limit is exceeded or the model declined to \
-                                 respond. Try sending a new message."
+                            "模型返回了空响应。可能是上下文超出限制，或模型拒绝回答；\
+                                 请尝试发送新消息。"
                                 .to_string(),
                         );
                         break;
@@ -308,7 +306,7 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
             }
         }
         E::InputRejected { reason } => {
-            let msg = format!("Input rejected: {}", reason);
+            let msg = format!("输入被拒绝：{}", reason);
             super::show_status(app, msg);
         }
     }

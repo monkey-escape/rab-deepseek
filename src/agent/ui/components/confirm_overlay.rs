@@ -87,14 +87,14 @@ impl Component for ConfirmOverlay {
 
         // Yes/No buttons
         let yes_style = if self.selected {
-            theme.bold(&theme.fg("success", "[Y] Yes"))
+            theme.bold(&theme.fg("success", "[Y] 是"))
         } else {
-            theme.dim("[Y] Yes")
+            theme.dim("[Y] 是")
         };
         let no_style = if !self.selected {
-            theme.bold(&theme.fg("error", "[N] No"))
+            theme.bold(&theme.fg("error", "[N] 否"))
         } else {
-            theme.dim("[N] No")
+            theme.dim("[N] 否")
         };
 
         lines.push(format!("  {}    {}", yes_style, no_style));
@@ -103,7 +103,7 @@ impl Component for ConfirmOverlay {
         // Key hints
         lines.push(format!(
             "  {}",
-            theme.dim("Tab/← →: switch · Enter: confirm · Esc: cancel")
+            theme.dim("Tab/← →：切换 · Enter：确认 · Esc：取消")
         ));
 
         lines.push(String::new());

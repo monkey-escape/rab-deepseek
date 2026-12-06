@@ -115,9 +115,7 @@ pub(crate) fn make_commands(
         },
         SlashCommand {
             name: "stop".to_string(),
-            description:
-                "Graceful stop: finish current turn, then stop. Queued messages preserved."
-                    .to_string(),
+            description: "优雅停止：完成当前回合后停止，已排队消息会保留。".to_string(),
             handler: Box::new(StopCommand),
         },
         SlashCommand {
@@ -127,9 +125,7 @@ pub(crate) fn make_commands(
         },
         SlashCommand {
             name: "follow-up".to_string(),
-            description:
-                "Queue a follow-up message — delivered after agent responds, or submits when idle"
-                    .to_string(),
+            description: "排队一条追问：在助手回复后投递；空闲时直接提交。".to_string(),
             handler: Box::new(FollowUpCommand),
         },
     ]

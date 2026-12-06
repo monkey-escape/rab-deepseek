@@ -48,9 +48,9 @@ impl FilterMode {
     fn label(self) -> &'static str {
         match self {
             Self::Default => "",
-            Self::UserOnly => "[user]",
-            Self::LabeledOnly => "[labeled]",
-            Self::All => "[all]",
+            Self::UserOnly => "[用户]",
+            Self::LabeledOnly => "[已标记]",
+            Self::All => "[全部]",
         }
     }
 }
@@ -276,18 +276,18 @@ impl Component for TreeSelector {
         let mut lines: Vec<String> = Vec::new();
 
         if self.flat_nodes.is_empty() {
-            lines.push(theme.dim("  No session entries"));
+            lines.push(theme.dim("  没有会话记录"));
             return lines;
         }
 
         // ── Title bar ──
-        lines.push(format!("  {}", theme.bold(&theme.accent("Session Tree"))));
-        lines.push(theme.dim("  Browse session history · Enter to navigate · Type to search"));
+        lines.push(format!("  {}", theme.bold(&theme.accent("会话树"))));
+        lines.push(theme.dim("  浏览会话历史 · Enter 跳转 · 输入以搜索"));
         lines.push(String::new());
 
         // ── Entries ──
         if self.filtered_indices.is_empty() {
-            lines.push(theme.dim("  No matching entries"));
+            lines.push(theme.dim("  没有匹配的记录"));
             lines.push(String::new());
             lines.push(theme.dim(&format!(
                 "  ({}/{}){}",
@@ -327,11 +327,11 @@ impl Component for TreeSelector {
         hints.push("↑↓");
         hints.push("PgUp/PgDn");
         if !self.search_query.is_empty() {
-            hints.push("Esc:clear");
+            hints.push("Esc：清除");
         } else {
-            hints.push("Esc:close");
+            hints.push("Esc：关闭");
         }
-        hints.push("f:filter");
+        hints.push("f：过滤");
         lines.push(theme.muted(&format!("  {}", hints.join(" · "))));
 
         lines
@@ -690,7 +690,7 @@ fn entry_display_info(entry: &SessionEntry) -> (&'static str, bool, String) {
             Message::User { content, .. } => {
                 let text = extract_text_content(content, 120);
                 if text.is_empty() {
-                    ("user", false, "(no text)".to_string())
+                    ("user", false, "（无文本）".to_string())
                 } else {
                     ("user", false, text)
                 }
@@ -719,7 +719,7 @@ fn entry_display_info(entry: &SessionEntry) -> (&'static str, bool, String) {
                 {
                     ("assistant", false, "[thinking]".to_string())
                 } else {
-                    ("assistant", false, "(no content)".to_string())
+                    ("assistant", false, "（无内容）".to_string())
                 }
             }
             Message::ToolResult { tool_name, .. } => ("tool", false, format!("[{}]", tool_name)),
@@ -752,7 +752,7 @@ fn entry_display_info(entry: &SessionEntry) -> (&'static str, bool, String) {
                 let level = ext.data["level"].as_str().unwrap_or("");
                 ("settings", true, format!("[thinking: {}]", level))
             }
-            KIND_ACTIVE_TOOLS_CHANGE => ("settings", true, "[tools changed]".to_string()),
+            KIND_ACTIVE_TOOLS_CHANGE => ("settings", true, "[工具已变更]".to_string()),
             KIND_SESSION_COST => {
                 let total = ext.data["total"].as_f64().unwrap_or(0.0);
                 ("cost", true, format!("[cost: ${:.6}]", total))

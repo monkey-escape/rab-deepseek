@@ -299,7 +299,7 @@ pub fn handle_bang_command(app: &mut App, command: String) {
             Err(_) => true,
         };
         let result = if all_output.trim().is_empty() {
-            "(no output)".to_string()
+            "(无输出)".to_string()
         } else {
             all_output.trim().to_string()
         };
@@ -319,51 +319,12 @@ pub fn handle_bang_command(app: &mut App, command: String) {
     app.bash_abort_handle = Some(handle.abort_handle());
 }
 
-/// Try to copy text to the system clipboard using platform-specific tools.
+/// Try to copy text to the system clipboard using Linux tools.
 /// Returns true if successful, false if no tool was available.
 /// Falls back to OSC 52 escape sequence for remote sessions.
-/// Mirrors pi's clipboard strategy exactly.
 pub(crate) fn copy_to_clipboard(text: &str) -> bool {
     use std::io::Write;
     let mut copied = false;
-
-    // macOS
-    if !copied
-        && std::process::Command::new("pbcopy")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()
-            .and_then(|mut child| {
-                let _ = child.stdin.take().map(|mut stdin| {
-                    let _ = stdin.write_all(text.as_bytes());
-                });
-                child.wait().ok()
-            })
-            .is_some_and(|s| s.success())
-    {
-        copied = true;
-    }
-
-    // Windows
-    if !copied
-        && std::process::Command::new("clip")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()
-            .and_then(|mut child| {
-                let _ = child.stdin.take().map(|mut stdin| {
-                    let _ = stdin.write_all(text.as_bytes());
-                });
-                child.wait().ok()
-            })
-            .is_some_and(|s| s.success())
-    {
-        copied = true;
-    }
 
     // Linux / Termux
     if !copied
