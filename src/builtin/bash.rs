@@ -335,12 +335,44 @@ fn strip_command_prefixes(mut tokens: Vec<&str>) -> Vec<&str> {
             }
             "timeout" => {
                 tokens.remove(0);
-                // 第一个参数是时长。
+                // 选项可带独立参数（`-s KILL`、`-k 5`），也可能是 `--signal=KILL`
+                // 形式；全部跳过后再移除必需的时长参数，否则时长会被当成程序名。
+                while let Some(token) = tokens.first().copied() {
+                    if matches!(token, "-s" | "--signal" | "-k" | "--kill-after") {
+                        tokens.remove(0);
+                        if !tokens.is_empty() {
+                            tokens.remove(0);
+                        }
+                    } else if token.starts_with('-') {
+                        tokens.remove(0);
+                    } else {
+                        break;
+                    }
+                }
                 if !tokens.is_empty() {
                     tokens.remove(0);
                 }
             }
-            "nice" | "ionice" | "stdbuf" => {
+            "nice" => {
+                tokens.remove(0);
+                // `-n 5`、`--adjustment=5`、`-5`、裸 `5` 都是 nice 的增量参数。
+                while let Some(token) = tokens.first().copied() {
+                    if token == "-n" || token == "--adjustment" {
+                        tokens.remove(0);
+                        if !tokens.is_empty() {
+                            tokens.remove(0);
+                        }
+                    } else if token.starts_with('-')
+                        || token.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    {
+                        // 选项（含 `-5`）或裸增量 `5`。
+                        tokens.remove(0);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "ionice" | "stdbuf" => {
                 tokens.remove(0);
                 while tokens.first().is_some_and(|t| t.starts_with('-')) {
                     tokens.remove(0);
@@ -1562,6 +1594,12 @@ mod tests {
             "rm -rf $HOME",
             "sudo rm -rf /",
             "timeout 5 rm -rf /",
+            "timeout -s KILL 5 rm -rf /",
+            "timeout --signal=KILL 5 rm -rf /",
+            "nice -n 5 rm -rf /",
+            "nice -5 rm -rf /",
+            "nice 5 rm -rf /",
+            "env FOO=1 timeout 5 rm -rf /",
             "cd /tmp && rm -rf /",
             "mkfs.ext4 /dev/sda1",
             "dd if=/dev/zero of=/dev/sda",
