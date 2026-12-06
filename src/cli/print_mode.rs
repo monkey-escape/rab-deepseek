@@ -501,7 +501,12 @@ pub async fn run_print_mode(
                     report.text.clear();
                     report.thinking.clear();
                     report.tools.clear();
+                    report.rejected.clear();
                     report.stop_reason = None;
+                    // 失败尝试的计时与用量不属于重试结果；用量本身已由
+                    // agent_session 在 MessageEnd 时记入会话成本。
+                    tool_starts.clear();
+                    report.usage = Usage::default();
                     eprintln!("{} 上下文已压缩，正在重试…", colored::Colorize::yellow("!"));
                     let _ = req_tx.send(vec![agent_message.clone()]);
                     continue 'turns;
