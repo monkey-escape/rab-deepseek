@@ -833,10 +833,22 @@ impl McpProxyTool {
         args_str: Option<&str>,
         server_override: Option<&str>,
     ) -> ToolResult {
-        // Parse args JSON if provided
-        let parsed_args: serde_json::Value = args_str
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or(serde_json::json!({}));
+        // Parse args JSON if provided。畸形 JSON 必须报错：静默当空参数会让服务端
+        // 收到预期外的调用（例如按默认值删除）。
+        let parsed_args: serde_json::Value = match args_str {
+            Some(raw) => match serde_json::from_str(raw) {
+                Ok(value) => value,
+                Err(err) => {
+                    return ToolResult {
+                        content: vec![Content::Text {
+                            text: format!("args 不是合法 JSON：{err}"),
+                        }],
+                        details: serde_json::json!({"mode": "call", "error": "invalid_args"}),
+                    };
+                }
+            },
+            None => serde_json::json!({}),
+        };
 
         // Find the server and original tool name
         let prefix_mode = self
