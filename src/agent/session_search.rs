@@ -210,6 +210,9 @@ fn make_snippet(text: &str, position: usize) -> Option<String> {
     if text.is_empty() {
         return None;
     }
+    // `position` 来自小写副本的字节偏移：某些字符小写后会变长（如 `İ`），
+    // 偏移可能超出原文长度，必须先夹住再切分。
+    let position = position.min(text.len());
     let mut start = position.saturating_sub(SNIPPET_RADIUS);
     while start > 0 && !text.is_char_boundary(start) {
         start -= 1;
@@ -279,6 +282,23 @@ mod tests {
         });
         fs::write(&path, format!("{meta}\n{entry}\n")).unwrap();
         path
+    }
+
+    #[test]
+    fn snippet_tolerates_lowercase_byte_offset_growth() {
+        // `İ`.to_lowercase() 是 `i̇`（3 字节），小写副本比原文长，匹配偏移
+        // 可能超过原文长度；此处不得 panic。
+        let text = format!("{}keyword", "İ".repeat(200));
+        let position = text.to_lowercase().find("keyword").expect("hit");
+        assert!(position > text.len());
+        let snippet = make_snippet(&text, position).expect("snippet");
+        assert!(!snippet.is_empty());
+    }
+
+    #[test]
+    fn make_snippet_clamps_out_of_range_position() {
+        let snippet = make_snippet("hello world", 9_999).expect("snippet");
+        assert!(snippet.contains("world"));
     }
 
     #[test]
