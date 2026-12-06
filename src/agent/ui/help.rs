@@ -44,7 +44,7 @@ impl Component for HelpOverlay {
 
         let shortcuts = [
             ("Enter", "提交消息"),
-            ("Ctrl+J", "Newline"),
+            ("Ctrl+J", "换行"),
             ("Ctrl+C", "中断 / 清空编辑器"),
             ("Ctrl+D", "退出（空）/ 中断"),
             ("Escape", "清空编辑器"),
