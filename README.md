@@ -135,7 +135,8 @@ Key settings:
 | `theme` | string | `"dark"` | TUI theme |
 | `transport` | string | `"sse"` | MCP transport preference |
 | `memoryStaleAfterDays` | number | `90` | Days before a memory entry counts as stale (`0` disables) |
-| `compaction.mode` | string | `"summary"` | `"summary"` (LLM) or `"archive"` (pointer, no LLM call) |
+| `memoryIndexBudgetChars` | number | `1200` | Prefix budget for the non-pinned memory index (`0` disables) |
+| `compaction.mode` | string | `"summary"` | `"summary"` (LLM) or `"archive"` (verbatim fold + pointer) |
 | `compaction.minReductionRatio` | number | `0.10` | Minimum context reclaimed before a repeat compaction runs |
 | `steeringMode` | string | `"one-at-a-time"` | Turn steering mode |
 | `followUpMode` | string | `"all"` | Follow-up mode |

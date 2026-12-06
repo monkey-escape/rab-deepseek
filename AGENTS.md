@@ -41,6 +41,7 @@
 - Scopes: global `~/.rab/agent/memory/`, project `<repo>/.rab/memory/`. Entries are Markdown with frontmatter (`name`, `description`, `subject_key`, `pinned`, `updated_at`, optional `expires_at`, optional `volatility`).
 - Conflict rule: same `subject_key` — project overrides global; same scope keeps the newest; ordering is deterministic. Expired entries are filtered before conflict resolution, so an expired project entry no longer shadows a live global entry.
 - `pinned` entries are injected into the system prompt prefix. `remember` (proactive=ask) records without injecting; `/memory pin` promotes. Changes take effect in the next session, not the current one.
+- Non-pinned entries also render a compact `<memory-index>` in the cached prefix (budget `memoryIndexBudgetChars`, default 1200, 0 disables). It lists name + subject_key + truncated description; the `memory` tool reads full details on demand. The index is built from the same session-start snapshot, so later writes do not shift the prefix.
 - Non-pinned entries are recalled per turn by local BM25 over ASCII words ≥2 chars plus CJK bigrams (exact-phrase bonus, newer wins ties): at most `memoryRecallLimit` entries (default 4) within `min(memoryRecallMaxChars, ~10% of the context window)`. `memoryRecallMaxChars = 0` disables the cap. Pinned entries never participate in recall. `volatility = "volatile"` scores ×0.75; omitted/`stable` is full weight.
 - `expires_at` (RFC3339) removes an entry from `active`, pinned rendering and recall once past; the file stays until pruned. Volatility/expiry are set by `/memory add --expires <days> --volatile` and shown by `show`; updates preserve existing freshness unless explicitly replaced, and clear an already-expired timestamp.
 - Recall is injected in `openai_compat` deterministically into **every** user message of the request body (historical ones replay byte-identically so the DeepSeek prefix cache stays valid) — never persisted into session history, never the compaction request. It reads a **session-start snapshot** of active entries, so mid-session memory writes cannot rewrite earlier prefixes. Do not move it into the session/prompt layer: that would pollute history and shift the cached prefix.
@@ -51,9 +52,9 @@
 
 ## Compaction
 - Compaction is the only intentional prefix-cache reset. Do not rewrite earlier history outside a compaction.
-- Default `compaction.mode = "summary"` (LLM summary). `"archive"` writes a pointer to the current file-backed session instead of calling the LLM; it falls back to summary when `--no-session` has no file to search.
+- Default `compaction.mode = "summary"` (LLM summary). `"archive"` writes the folded messages verbatim to `<session-dir>/outputs/fold-<hash>.md` and leaves a pointer in context; it falls back to a session pointer without a session file, and to summary when `--no-session` has no archive target.
 - Auto (threshold) compaction runs a second fold only when the summarizable messages reclaim at least `compaction.minReductionRatio` (default 0.10) of context; manual/overflow compaction bypasses that check.
-- Archive pointers include the session id + first kept entry and point the model at `session_search`; session JSONL remains the lossless archive.
+- Archive pointers tell the model to read/grep the fold file; the session JSONL and the fold file are both lossless archives.
 
 ## Images and vision
 - `-i/--image <path>` is repeatable and accepts comma-separated paths; without a message it seeds the TUI with attachments for the first prompt. In the TUI use `/image <path>`, `/image` (list) and `/image clear`.
