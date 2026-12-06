@@ -95,6 +95,12 @@ pub struct Footer {
     experimental_enabled: bool,
     /// 当前回合开始时间（AgentStart → AgentEnd），用于 footer 计时。
     turn_started_at: Option<std::time::Instant>,
+    /// 当前 assistant 消息生成起点：首个流式增量到达时记录，MessageEnd 结算。
+    generation_started_at: Option<std::time::Instant>,
+    /// 流式增量的 token 估算值（真实 usage 到达前用于实时速度）。
+    generation_tokens_est: u64,
+    /// 上一条 assistant 消息的生成速度（token/s），保留到下一轮开始。
+    last_tps: Option<f64>,
 
     // ── Data provider (pull-based: git branch, extension statuses, model/provider) ──
     provider: Rc<RefCell<FooterDataProvider>>,
@@ -122,6 +128,9 @@ impl Footer {
             thinking_level: None,
             experimental_enabled: false,
             turn_started_at: None,
+            generation_started_at: None,
+            generation_tokens_est: 0,
+            last_tps: None,
             provider,
             theme,
         }
@@ -260,12 +269,70 @@ impl Footer {
     /// 顺便维护回合计时：流式开始记录，结束清空。
     pub fn set_streaming(&mut self, streaming: bool) {
         if streaming {
+            // 新回合开始后，旧速度不再代表当前生成，先隐藏。
+            self.last_tps = None;
+            self.generation_started_at = None;
+            self.generation_tokens_est = 0;
             self.turn_started_at
                 .get_or_insert_with(std::time::Instant::now);
         } else {
+            // 中断等场景可能收不到 MessageEnd，用估算值兜底结算。
+            self.finish_generation(None);
             self.turn_started_at = None;
         }
     }
+
+    /// 记录一段流式增量（text 或 thinking），首个增量同时启动计时。
+    pub fn note_generated(&mut self, text: &str) {
+        self.generation_started_at
+            .get_or_insert_with(std::time::Instant::now);
+        self.generation_tokens_est += estimate_stream_tokens(text);
+    }
+
+    /// 结算当前 assistant 消息的生成速度。
+    /// `output_tokens` 为 None（中断/无 usage）时退回流式估算值。
+    pub fn finish_generation(&mut self, output_tokens: Option<u64>) {
+        let Some(started) = self.generation_started_at.take() else {
+            return;
+        };
+        let secs = started.elapsed().as_secs_f64();
+        // usage.output 缺失或为 0 时退回增量估算。
+        let tokens = match output_tokens {
+            Some(tokens) if tokens > 0 => tokens,
+            _ => self.generation_tokens_est,
+        };
+        self.generation_tokens_est = 0;
+        // 太短的窗口噪声过大，不展示。
+        if secs >= 0.5 && tokens > 0 {
+            self.last_tps = Some(tokens as f64 / secs);
+        }
+    }
+
+    /// 当前展示用的速度：生成中返回实时估算值，否则返回上一条消息的结算值。
+    fn display_tps(&self) -> Option<f64> {
+        if let Some(started) = self.generation_started_at {
+            let secs = started.elapsed().as_secs_f64();
+            if secs >= 0.5 && self.generation_tokens_est > 0 {
+                return Some(self.generation_tokens_est as f64 / secs);
+            }
+            return None;
+        }
+        self.last_tps
+    }
+}
+
+/// 流式增量的 token 粗估：ASCII 约 4 字符/token，非 ASCII（CJK 等）约 1 字符/token。
+fn estimate_stream_tokens(text: &str) -> u64 {
+    let mut ascii = 0u64;
+    let mut other = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            other += 1;
+        }
+    }
+    ascii.div_ceil(4) + other
 }
 
 impl crate::tui::Component for Footer {
@@ -346,6 +413,11 @@ impl crate::tui::Component for Footer {
         // 当前回合计时（AgentStart 开始，AgentEnd/中断清空）
         if let Some(started) = self.turn_started_at {
             stats_parts.push(format!("⏱{:.1}s", started.elapsed().as_secs_f64()));
+        }
+
+        // 生成速度（流式实时估算 / 上一条消息的真实结算值）
+        if let Some(tps) = self.display_tps() {
+            stats_parts.push(format!("⚡{tps:.1}t/s"));
         }
 
         // Context percentage with color (pi-style: red > 90, yellow > 70)
@@ -757,6 +829,59 @@ mod tests {
         assert!(
             visible_width(&lines[0]) < 80,
             "pwd line should not be padded"
+        );
+    }
+
+    #[test]
+    fn test_estimate_stream_tokens() {
+        assert_eq!(estimate_stream_tokens(""), 0);
+        assert_eq!(estimate_stream_tokens("abcd"), 1);
+        assert_eq!(estimate_stream_tokens("abcde"), 2);
+        assert_eq!(estimate_stream_tokens("你好"), 2);
+        assert_eq!(estimate_stream_tokens("ab你好"), 3);
+    }
+
+    #[test]
+    fn test_finish_generation_uses_real_usage() {
+        let provider = Rc::new(RefCell::new(FooterDataProvider::new("/path".into())));
+        let mut footer = Footer::new("/path", provider);
+        footer.generation_started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        footer.generation_tokens_est = 40;
+
+        footer.finish_generation(Some(100));
+        let tps = footer.last_tps.expect("tps should be set");
+        assert!((40.0..=55.0).contains(&tps), "unexpected tps: {tps}");
+        assert_eq!(footer.generation_tokens_est, 0);
+
+        // 无计时窗口时结算不产生数值（避免噪声）。
+        footer.finish_generation(None);
+        assert!((40.0..=55.0).contains(&footer.last_tps.unwrap()));
+
+        // usage.output 为 0 时退回增量估算。
+        footer.generation_started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        footer.generation_tokens_est = 50;
+        footer.finish_generation(Some(0));
+        let tps = footer.last_tps.unwrap();
+        assert!(
+            (20.0..=30.0).contains(&tps),
+            "unexpected fallback tps: {tps}"
+        );
+    }
+
+    #[test]
+    fn test_footer_renders_tokens_per_second() {
+        let provider = Rc::new(RefCell::new(FooterDataProvider::new("/path".into())));
+        let mut footer = Footer::new("/path", provider);
+        footer.set_model("test-model");
+        footer.last_tps = Some(42.34);
+
+        let lines = footer.render(80);
+        assert!(
+            lines[1].contains("⚡42.3t/s"),
+            "footer should show tps: {}",
+            lines[1]
         );
     }
 }

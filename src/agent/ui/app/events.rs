@@ -82,6 +82,7 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
             use yoagent::types::StreamDelta;
             match delta {
                 StreamDelta::Text { delta } => {
+                    app.footer.borrow_mut().note_generated(&delta);
                     if let Some(weak) = app.streaming_component.as_ref().and_then(|w| w.upgrade()) {
                         weak.borrow_mut().append_text(&delta);
                     } else {
@@ -99,6 +100,7 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
                     }
                 }
                 StreamDelta::Thinking { delta } => {
+                    app.footer.borrow_mut().note_generated(&delta);
                     if let Some(weak) = app.streaming_component.as_ref().and_then(|w| w.upgrade()) {
                         weak.borrow_mut()
                             .add_thinking(&delta, app.thinking_level.clone());
@@ -199,6 +201,8 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
             }
         }
         E::TurnEnd { message, .. } => {
+            // 兜底结算生成速度（正常路径在 MessageEnd 用真实 usage 结算）。
+            app.footer.borrow_mut().finish_generation(None);
             app.streaming_component = None;
             // Refresh footer stats after each turn completes (sooner than
             // AgentEnd, but still bounded by turn frequency — not every frame).
@@ -337,6 +341,12 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
             }
         }
         E::MessageEnd { message } => {
+            // 用真实 output token 结算本段生成速度（中断时由兜底估算）。
+            if let Some(usage) = crate::agent::types::message_usage(&message) {
+                app.footer
+                    .borrow_mut()
+                    .finish_generation(Some(usage.output));
+            }
             // Special cases: persist as extension (excluded from LLM context).
             // Normal persistence handled by if-let above before the display match.
             if let Some(err) = crate::agent::types::message_error(&message) {
