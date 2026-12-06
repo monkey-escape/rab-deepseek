@@ -62,8 +62,10 @@
 
 ### P1（前缀缓存、预算与目录语义）
 
-- [ ] **P1-5** 记忆召回对历史消息的注入依赖墙钟时间，周期性触发前缀 `Rewrite`；快照按 agent 重建而非按会话。 → `D-3`
-- [ ] **P1-6** 召回注入量不计入 compaction/上下文预算，可能把请求推过窗口。 → `D-3`
+- [x] **P1-5** 记忆召回对历史消息的注入依赖墙钟时间，周期性触发前缀 `Rewrite`；快照按 agent 重建而非按会话。 → `D-3`
+  已解决（2026-12-07，修正方案）：`MemoryRecall` 增加冻结的 `snapshot_at`，召回/过期判断全部按快照时间（`recall_at` / `is_expired_at` / `freshness_at`）；TUI 把快照提升到 `App.memory_recall`，agent 重建复用，`/new`、导入与会话切换时重建。保留逐条历史重放（字面方案 A 会让历史 user 变回原文，反而击穿前缀缓存）。回归测试 `recall_uses_the_frozen_snapshot_time`（memory + provider 各一条）。
+- [x] **P1-6** 召回注入量不计入 compaction/上下文预算，可能把请求推过窗口。 → `D-3`
+  已解决（2026-12-07）：`RecallConfig::overhead_tokens_per_user` 给出单条 user 召回块的最坏 token 上界，`AgentSession::recall_overhead_per_user_tokens` 在压缩阈值中按 user 消息数计入；print 与 TUI 启动/切换会话时设置。回归测试 `recall_overhead_per_user_tracks_config`。
 - [x] **P1-7** 启动路径未把有效 `session_dir` 传给 builtin 扩展；`--session-id` 归档压缩静默退化。
   已解决（2026-12-06；main 用 `AgentSession::session_dir()`；`--session-id` 传已解析目录）。
 - [ ] **P1-8** `prune_images` 按文件顺序而非当前分支保留图片；dry-run 尺寸估算；文本块未合并。 → `D-1`、`D-4`
@@ -95,7 +97,8 @@
 
 ### P3（整洁 / 文档一致性）
 
-- [ ] **P3-17** 记忆索引在前缀中注入时间派生的新鲜度标记，偏离 AGENTS 描述。 → `D-3`
+- [x] **P3-17** 记忆索引在前缀中注入时间派生的新鲜度标记，偏离 AGENTS 描述。 → `D-3`
+  已解决（2026-12-07）：`render_index` 不再渲染 `[新鲜/有效/陈旧/已过期]`，索引只含 scope/name/subject_key/截短描述；新鲜度仅用于 `/memory` 列表与召回评分。回归测试 `memory_index_has_no_freshness_markers`。
 - [ ] **P3-18** `/memory verify` 对已过期条目不生效；`upsert` 清空 `last_verified_at` 与文档措辞不一致。 → `D-6`
 - [x] **P3-19** 行尾噪声：CRLF 文件与缺失的 `.gitattributes` 污染 diff。
   已解决（2026-12-06；新增 `.gitattributes` 强制 `eol=lf`，`scripts/check-eol.sh` 做检查/修复，工作区与索引统一为 LF；见 `D-8`）。

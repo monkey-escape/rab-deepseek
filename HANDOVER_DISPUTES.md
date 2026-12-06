@@ -24,12 +24,12 @@
 
 ## 待决策
 
-- [ ] **D-3** 记忆召回契约（对应 `P1-5` / `P1-6` / `P3-17`）。
+- [x] **D-3** 记忆召回契约（对应 `P1-5` / `P1-6` / `P3-17`）。
   现状：召回注入发生在 provider 层，对**每条历史 user 消息**重算；评分与过期判断使用墙钟（`freshness()` / `is_expired()`），快照按 agent 重建。历史前缀可能因条目跨过过期/年龄带而改写，且召回量不计入 compaction 预算。
   方案 A（推荐）：只向最后一条 user 消息注入召回。前缀天然稳定、请求体积有界，顺带消除时间依赖；代价是模型看不到历史轮次的召回块，需同步 AGENTS。
   方案 B：保留逐条注入，给 `MemoryRecall` 固定 `snapshot_at`，并把召回量计入 `prompt_overhead_tokens` / compaction 阈值。改动更大，跨时间仍可能 `Rewrite`。
   决策记录：2026-12-06 用户选择“暂不做，继续记录”。
-  阻塞：需要先定契约；建议与 `P3-17`（索引里的新鲜度标记）一起改。
+  决策（2026-12-07，采用修正方案）：保留“历史 user 消息逐条重放召回”的既有契约（字面方案 A 只注入最后一条，会让上一轮已注入召回的历史 user 在本轮变回原文，从该消息起前缀缓存失效）。改为：① `MemoryRecall.snapshot_at` 固定会话快照时间，过期/新鲜度按该时间计算；② TUI 快照提升到会话级，agent 重建不刷新，`/new`、导入、会话切换重建；③ 召回块按每条 user 的 token 上界计入 compaction 阈值；④ 索引移除墙钟派生的新鲜度标记。验证：`recall_uses_the_frozen_snapshot_time`（memory/provider）、`recall_overhead_per_user_tracks_config`、`memory_index_has_no_freshness_markers`；`fmt/check/clippy/test --workspace` 全过。
 
 - [ ] **D-4** `prune_images` 的保留策略与实现（对应 `P1-8` 第 1–3、5 点）。
   现状：按文件插入顺序保留最新 N 张，不区分当前分支；整体 `serde_json::Value` 化后 join；图片占位符是独立 text 块；`seek(head)` 失败被忽略。
