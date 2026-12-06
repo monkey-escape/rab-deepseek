@@ -43,10 +43,13 @@ impl AuthStorageBackend {
     /// * `current` — current raw file content (`None` if file doesn't exist / empty).
     /// * Return — `(T, Option<String>)` where the second element is the new
     ///   content to write, or `None` to leave the file unchanged.
-    fn with_lock<T>(&self, f: impl FnOnce(Option<String>) -> (T, Option<String>)) -> T {
+    fn with_lock<T>(
+        &self,
+        f: impl FnOnce(Option<String>) -> (T, Option<String>),
+    ) -> std::io::Result<T> {
         match self {
             AuthStorageBackend::File(b) => b.with_lock(f),
-            AuthStorageBackend::InMemory(b) => b.with_lock(f),
+            AuthStorageBackend::InMemory(b) => Ok(b.with_lock(f)),
         }
     }
 }
@@ -74,22 +77,25 @@ impl FileAuthStorageBackend {
         Ok(dir.home_dir().join(".rab").join("agent").join("auth.json"))
     }
 
-    fn with_exclusive_lock<T>(&self, f: impl FnOnce(&mut std::fs::File) -> T) -> T {
+    fn with_exclusive_lock<T>(
+        &self,
+        f: impl FnOnce(&mut std::fs::File) -> T,
+    ) -> std::io::Result<T> {
         use fs2::FileExt;
 
-        // Ensure parent dir exists
+        // Ensure parent dir exists (best effort; open will surface real errors).
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        // Open or create the auth file
+        // Open or create the auth file. HOME 只读、无权限、磁盘满时返回错误，
+        // 由调用方降级处理，不再 panic。
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .read(true)
-            .open(&self.path)
-            .expect("Failed to open auth file");
+            .open(&self.path)?;
 
         // Retry loop for lock acquisition (pi-compatible)
         let mut attempts = 0;
@@ -103,18 +109,21 @@ impl FileAuthStorageBackend {
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                Err(e) => panic!("Failed to lock auth file: {}", e),
+                Err(e) => return Err(e),
             }
         }
 
         let result = f(&mut file);
         let _ = file.unlock();
-        result
+        Ok(result)
     }
 }
 
 impl FileAuthStorageBackend {
-    fn with_lock<T>(&self, f: impl FnOnce(Option<String>) -> (T, Option<String>)) -> T {
+    fn with_lock<T>(
+        &self,
+        f: impl FnOnce(Option<String>) -> (T, Option<String>),
+    ) -> std::io::Result<T> {
         use std::io::{Read, Seek, Write};
 
         self.with_exclusive_lock(|file| {
@@ -247,7 +256,7 @@ impl AuthStorage {
     /// Reload credentials from the backend.
     /// All reads go through `with_lock`, ensuring we never see partial writes.
     pub fn reload(&self) {
-        let result: anyhow::Result<HashMap<String, AuthCredential>> =
+        let result: std::io::Result<anyhow::Result<HashMap<String, AuthCredential>>> =
             self.backend.with_lock(|content| {
                 let data = match content {
                     Some(c) if !c.is_empty() => {
@@ -258,8 +267,21 @@ impl AuthStorage {
                 (data, None)
             });
 
-        if let Ok(data) = result {
-            *self.cache.lock().unwrap() = data;
+        match result {
+            Ok(Ok(data)) => *self.cache.lock().unwrap() = data,
+            Ok(Err(err)) => eprintln!("warning: auth.json 解析失败：{err}"),
+            Err(err) => eprintln!(
+                "warning: 无法读取 auth 配置（{}）：{err}",
+                self.backend_path_display()
+            ),
+        }
+    }
+
+    /// Best-effort path for diagnostics (file backend only).
+    fn backend_path_display(&self) -> String {
+        match &self.backend {
+            AuthStorageBackend::File(backend) => backend.path.display().to_string(),
+            AuthStorageBackend::InMemory(_) => "<in-memory>".to_string(),
         }
     }
 
@@ -328,7 +350,7 @@ impl AuthStorage {
             } else {
                 (Ok(false), None)
             }
-        })?;
+        })??;
         if removed {
             self.reload();
         }
@@ -351,7 +373,7 @@ impl AuthStorage {
             } else {
                 (Ok(false), None)
             }
-        })?;
+        })??;
         if cleared {
             self.reload();
         }
@@ -394,7 +416,7 @@ impl AuthStorage {
             }
         });
 
-        result?;
+        result??;
         self.reload();
         Ok(())
     }
@@ -417,7 +439,7 @@ impl AuthStorage {
             let updated = f(data);
             let content = serde_json::to_string_pretty(&updated).unwrap();
             (Ok(()), Some(content))
-        })?;
+        })??;
 
         self.reload();
         Ok(())
@@ -464,4 +486,24 @@ pub fn modify_credential(
     f: impl FnOnce(Option<AuthCredential>) -> Option<AuthCredential>,
 ) -> anyhow::Result<()> {
     default_storage().modify(provider, f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 打开/加锁失败时返回错误与空缓存，不得 panic。
+    #[test]
+    fn unopenable_auth_path_returns_error_instead_of_panicking() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 父路径是普通文件 → open(auth.json) 必然失败（即使以 root 运行）。
+        let blocker = tmp.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let path = blocker.join("auth.json");
+
+        let storage = AuthStorage::with_path(path);
+        assert!(storage.api_key("deepseek").is_none());
+        assert!(storage.set_api_key("deepseek", "sk-test").is_err());
+        assert!(storage.remove("deepseek").is_err());
+    }
 }
