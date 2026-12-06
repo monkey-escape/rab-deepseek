@@ -57,9 +57,39 @@ pub struct MemoryEntry {
     pub body: String,
     /// 可选过期时间（RFC3339）；过期后不再进入 active/recall/pinned。
     pub expires_at: Option<String>,
-    /// 可选稳定性："stable" / "volatile"；volatile 召回时降权。
+    /// 可选稳定性："evergreen" / "stable" / "volatile"。
     pub volatility: Option<String>,
+    /// 可选最后确认时间（RFC3339）；与 updated_at 取较新者计算新鲜度。
+    pub last_verified_at: Option<String>,
     pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    Fresh,
+    Current,
+    Stale,
+    Expired,
+}
+
+impl Freshness {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fresh => "新鲜",
+            Self::Current => "有效",
+            Self::Stale => "陈旧",
+            Self::Expired => "已过期",
+        }
+    }
+
+    pub fn recall_weight(self) -> f64 {
+        match self {
+            Self::Fresh => 1.0,
+            Self::Current => 0.9,
+            Self::Stale => 0.65,
+            Self::Expired => 0.0,
+        }
+    }
 }
 
 impl MemoryEntry {
@@ -70,6 +100,49 @@ impl MemoryEntry {
     pub fn is_volatile(&self) -> bool {
         self.volatility.as_deref() == Some("volatile")
     }
+
+    /// 基于内容更新时间/最后确认时间与 volatility 年龄带计算新鲜度。
+    pub fn freshness(&self) -> Freshness {
+        self.freshness_at(chrono::Local::now())
+    }
+
+    pub fn freshness_at(&self, now: chrono::DateTime<chrono::Local>) -> Freshness {
+        if self.is_expired() {
+            return Freshness::Expired;
+        }
+        let volatility = self.volatility.as_deref().unwrap_or("stable");
+        if volatility == "evergreen" {
+            return Freshness::Fresh;
+        }
+        let reference = self
+            .last_verified_at
+            .as_deref()
+            .and_then(parse_local_time)
+            .into_iter()
+            .chain(parse_local_time(&self.updated_at))
+            .max();
+        let Some(reference) = reference else {
+            return Freshness::Fresh;
+        };
+        let age_days = now.signed_duration_since(reference).num_days().max(0);
+        let (fresh_days, current_days) = match volatility {
+            "volatile" => (7, 30),
+            _ => (90, 365),
+        };
+        if age_days < fresh_days {
+            Freshness::Fresh
+        } else if age_days < current_days {
+            Freshness::Current
+        } else {
+            Freshness::Stale
+        }
+    }
+}
+
+fn parse_local_time(value: &str) -> Option<chrono::DateTime<chrono::Local>> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|time| time.with_timezone(&chrono::Local))
 }
 
 fn expires_at_in_past(value: Option<&str>) -> bool {
@@ -102,6 +175,8 @@ pub struct MemorySnapshot {
     pub expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volatility: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified_at: Option<String>,
 }
 
 impl From<&MemoryEntry> for MemorySnapshot {
@@ -113,6 +188,7 @@ impl From<&MemoryEntry> for MemorySnapshot {
             body: entry.body.clone(),
             expires_at: entry.expires_at.clone(),
             volatility: entry.volatility.clone(),
+            last_verified_at: entry.last_verified_at.clone(),
         }
     }
 }
@@ -234,9 +310,9 @@ impl MemoryStore {
             anyhow::bail!("expires_at 必须是 RFC3339 时间：{value}");
         }
         if let Some(ref value) = meta.volatility
-            && !matches!(value.as_str(), "stable" | "volatile")
+            && !matches!(value.as_str(), "evergreen" | "stable" | "volatile")
         {
-            anyhow::bail!("volatility 只能是 stable 或 volatile：{value}");
+            anyhow::bail!("volatility 只能是 evergreen、stable 或 volatile：{value}");
         }
 
         let dir = scope.dir(self);
@@ -274,6 +350,7 @@ impl MemoryStore {
             body: existing.map(|e| e.body.clone()).unwrap_or_default(),
             expires_at,
             volatility,
+            last_verified_at: None,
             path,
         };
         write_entry(&entry)?;
@@ -336,6 +413,16 @@ impl MemoryStore {
             Some(&before),
             Some(&entry),
         );
+        Ok(entry)
+    }
+
+    /// 标记条目已确认：刷新 freshness 时钟，不修改内容与 updated_at。
+    pub fn verify(&self, target: &str) -> anyhow::Result<MemoryEntry> {
+        let before = self.find(target)?;
+        let mut entry = before.clone();
+        entry.last_verified_at = Some(chrono::Local::now().to_rfc3339());
+        write_entry(&entry)?;
+        self.record_revision("verify", Some(&before), Some(&entry));
         Ok(entry)
     }
 
@@ -405,14 +492,30 @@ impl MemoryStore {
                 if entry.is_expired() {
                     return true;
                 }
+                // evergreen 永不老化，也不参与按年龄清理。
+                if entry.volatility.as_deref() == Some("evergreen") {
+                    return false;
+                }
+                // 条目自身的 volatility 年龄带已是 stale 时，无需等全局天数。
+                if entry.freshness_at(now) == Freshness::Stale {
+                    return true;
+                }
                 if days == 0 {
                     return false;
                 }
-                let Ok(updated) = chrono::DateTime::parse_from_rfc3339(&entry.updated_at) else {
+                // 年龄基准与 freshness 一致：取 last_verified_at 与 updated_at
+                // 的较新者，因此 /memory verify 能保护条目不被按年龄清理。
+                let reference = entry
+                    .last_verified_at
+                    .as_deref()
+                    .and_then(parse_local_time)
+                    .into_iter()
+                    .chain(parse_local_time(&entry.updated_at))
+                    .max();
+                let Some(reference) = reference else {
                     return false;
                 };
-                let age = now.signed_duration_since(updated.with_timezone(&chrono::Local));
-                age.num_days() >= days as i64
+                now.signed_duration_since(reference).num_days() >= days as i64
             })
             .cloned()
             .collect()
@@ -467,12 +570,19 @@ impl MemoryStore {
     }
 }
 
-/// 条目距今天数；解析失败返回 None。
+/// 条目距今天数（以 `last_verified_at` 与 `updated_at` 的较新者为基准）；
+/// 解析失败返回 None。
 pub fn age_days(entry: &MemoryEntry) -> Option<i64> {
-    let updated = chrono::DateTime::parse_from_rfc3339(&entry.updated_at).ok()?;
+    let reference = entry
+        .last_verified_at
+        .as_deref()
+        .and_then(parse_local_time)
+        .into_iter()
+        .chain(parse_local_time(&entry.updated_at))
+        .max()?;
     Some(
         chrono::Local::now()
-            .signed_duration_since(updated.with_timezone(&chrono::Local))
+            .signed_duration_since(reference)
             .num_days(),
     )
 }
@@ -575,7 +685,7 @@ pub fn recall(entries: &[MemoryEntry], query: &str, config: &RecallConfig) -> Ve
 
     let documents: Vec<Document<'_>> = entries
         .iter()
-        .filter(|entry| !entry.pinned && !entry.description.is_empty())
+        .filter(|entry| !entry.pinned && !entry.description.is_empty() && !entry.is_expired())
         .map(|entry| {
             let haystack = format!(
                 "{} {} {} {}",
@@ -635,9 +745,7 @@ pub fn recall(entries: &[MemoryEntry], query: &str, config: &RecallConfig) -> Ve
             if !phrase.is_empty() && doc.haystack.contains(&phrase) {
                 score += 1.0;
             }
-            if doc.entry.is_volatile() {
-                score *= 0.75;
-            }
+            score *= doc.entry.freshness().recall_weight();
             Some((score, doc.entry))
         })
         .collect();
@@ -802,11 +910,18 @@ pub fn render_index(entries: &[MemoryEntry], budget_chars: usize) -> Option<Stri
     let mut skipped = 0usize;
     for entry in candidates {
         let (description, _) = crate::util::truncate::truncate_chars(&entry.description, 100);
+        let freshness = entry.freshness();
+        let marker = if freshness == Freshness::Fresh {
+            String::new()
+        } else {
+            format!("[{}]", freshness.label())
+        };
         let line = format!(
-            "- [{}] {}（{}）：{}",
+            "- [{}] {}（{}）{}：{}",
             entry.scope.label(),
             entry.name,
             entry.subject_key,
+            marker,
             description
         );
         let cost = line.chars().count() + 1;
@@ -855,18 +970,14 @@ pub fn format_list(entries: &[MemoryEntry]) -> String {
     for entry in entries {
         let scope = entry.scope.label();
         let pin = if entry.pinned { " [已固定]" } else { "" };
-        let expired = if entry.is_expired() {
-            " [已过期]"
+        let freshness = entry.freshness();
+        let freshness_marker = if freshness == Freshness::Fresh {
+            String::new()
         } else {
-            ""
-        };
-        let volatile = if entry.is_volatile() {
-            " [volatile]"
-        } else {
-            ""
+            format!(" [{}]", freshness.label())
         };
         text.push_str(&format!(
-            "- [{scope}] {}{pin}{expired}{volatile}\n  键：{}\n  说明：{}\n",
+            "- [{scope}] {}{pin}{freshness_marker}\n  键：{}\n  说明：{}\n",
             entry.name, entry.subject_key, entry.description
         ));
         if let Some(ref expires_at) = entry.expires_at {
@@ -874,6 +985,9 @@ pub fn format_list(entries: &[MemoryEntry]) -> String {
         }
         if let Some(ref volatility) = entry.volatility {
             text.push_str(&format!("  稳定性：{volatility}\n"));
+        }
+        if let Some(ref verified) = entry.last_verified_at {
+            text.push_str(&format!("  最后确认：{verified}\n"));
         }
     }
     text.trim_end().to_string()
@@ -892,6 +1006,7 @@ fn parse_entry(path: &Path, scope: MemoryScope) -> Result<MemoryEntry, String> {
     let mut updated_at: Option<String> = None;
     let mut expires_at: Option<String> = None;
     let mut volatility: Option<String> = None;
+    let mut last_verified_at: Option<String> = None;
 
     for line in frontmatter.lines() {
         let Some((key, value)) = line.split_once(':') else {
@@ -906,6 +1021,7 @@ fn parse_entry(path: &Path, scope: MemoryScope) -> Result<MemoryEntry, String> {
             "updated_at" => updated_at = Some(value),
             "expires_at" => expires_at = Some(value).filter(|v| !v.trim().is_empty()),
             "volatility" => volatility = Some(value).filter(|v| !v.trim().is_empty()),
+            "last_verified_at" => last_verified_at = Some(value).filter(|v| !v.trim().is_empty()),
             _ => {}
         }
     }
@@ -931,6 +1047,7 @@ fn parse_entry(path: &Path, scope: MemoryScope) -> Result<MemoryEntry, String> {
         body: body.trim().to_string(),
         expires_at,
         volatility,
+        last_verified_at,
         path: path.to_path_buf(),
     })
 }
@@ -988,6 +1105,12 @@ fn write_entry(entry: &MemoryEntry) -> anyhow::Result<()> {
     }
     if let Some(ref volatility) = entry.volatility {
         content.push_str(&format!("volatility: {}\n", frontmatter_scalar(volatility)));
+    }
+    if let Some(ref verified) = entry.last_verified_at {
+        content.push_str(&format!(
+            "last_verified_at: {}\n",
+            frontmatter_scalar(verified)
+        ));
     }
     content.push_str("---\n");
     if !entry.body.is_empty() {
@@ -1097,6 +1220,148 @@ mod tests {
     }
 
     #[test]
+    fn freshness_bands_and_verify() {
+        let (_root, _agent, store) = store();
+        let set_age = |key: &str, days: i64| {
+            let mut entry = store.find(key).unwrap();
+            entry.updated_at = (chrono::Local::now() - chrono::Duration::days(days)).to_rfc3339();
+            write_entry(&entry).unwrap();
+        };
+
+        store
+            .upsert_with_meta(
+                MemoryScope::Project,
+                "fact.stable",
+                "稳定事实",
+                false,
+                MemoryMeta {
+                    volatility: Some("stable".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        set_age("fact.stable", 100);
+        assert_eq!(
+            store.find("fact.stable").unwrap().freshness(),
+            Freshness::Current
+        );
+        set_age("fact.stable", 400);
+        assert_eq!(
+            store.find("fact.stable").unwrap().freshness(),
+            Freshness::Stale
+        );
+        store.verify("fact.stable").unwrap();
+        assert_eq!(
+            store.find("fact.stable").unwrap().freshness(),
+            Freshness::Fresh,
+            "verify 应刷新新鲜度"
+        );
+
+        store
+            .upsert_with_meta(
+                MemoryScope::Project,
+                "fact.evergreen",
+                "长期事实",
+                false,
+                MemoryMeta {
+                    volatility: Some("evergreen".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        set_age("fact.evergreen", 1000);
+        assert_eq!(
+            store.find("fact.evergreen").unwrap().freshness(),
+            Freshness::Fresh
+        );
+
+        store
+            .upsert_with_meta(
+                MemoryScope::Project,
+                "fact.volatile",
+                "易变事实",
+                false,
+                MemoryMeta {
+                    volatility: Some("volatile".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        set_age("fact.volatile", 10);
+        assert_eq!(
+            store.find("fact.volatile").unwrap().freshness(),
+            Freshness::Current
+        );
+        set_age("fact.volatile", 40);
+        assert_eq!(
+            store.find("fact.volatile").unwrap().freshness(),
+            Freshness::Stale
+        );
+    }
+
+    #[test]
+    fn stale_entries_protect_evergreen_and_verified() {
+        let (_root, _agent, store) = store();
+        let set_age = |key: &str, days: i64| {
+            let mut entry = store.find(key).unwrap();
+            entry.updated_at = (chrono::Local::now() - chrono::Duration::days(days)).to_rfc3339();
+            write_entry(&entry).unwrap();
+        };
+
+        store
+            .upsert_with_meta(
+                MemoryScope::Project,
+                "fact.verified",
+                "刚确认的旧事实",
+                false,
+                MemoryMeta {
+                    volatility: Some("stable".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        set_age("fact.verified", 400);
+        store.verify("fact.verified").unwrap();
+        let (all, _) = store.load_all();
+        assert!(
+            !store
+                .stale_entries(90, &all)
+                .iter()
+                .any(|e| e.subject_key == "fact.verified"),
+            "verify 后不应再按年龄列入 stale"
+        );
+
+        store
+            .upsert_with_meta(
+                MemoryScope::Project,
+                "fact.evergreen",
+                "长期事实",
+                false,
+                MemoryMeta {
+                    volatility: Some("evergreen".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        set_age("fact.evergreen", 1000);
+        let (all, _) = store.load_all();
+        assert!(
+            !store
+                .stale_entries(90, &all)
+                .iter()
+                .any(|e| e.subject_key == "fact.evergreen"),
+            "evergreen 不应参与年龄清理"
+        );
+        assert!(
+            !store
+                .stale_entries(0, &all)
+                .iter()
+                .any(|e| e.subject_key == "fact.evergreen"),
+            "days=0 也不应清理 evergreen"
+        );
+    }
+
+    #[test]
     fn volatile_entries_rank_below_stable() {
         let (_root, _agent, store) = store();
         store
@@ -1123,6 +1388,10 @@ mod tests {
                 },
             )
             .unwrap();
+
+        let mut volatile = store.find("deploy.volatile").unwrap();
+        volatile.updated_at = (chrono::Local::now() - chrono::Duration::days(10)).to_rfc3339();
+        write_entry(&volatile).unwrap();
 
         let hits = recall(&store.active(), "部署区域", &RecallConfig::default());
         assert_eq!(hits.len(), 2);

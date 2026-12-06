@@ -30,6 +30,7 @@ fn usage() -> String {
   /memory pin <名称|键>                      固定（下次会话注入提示词）
   /memory unpin <名称|键>
   /memory show <名称|键>
+  /memory verify <名称|键>                    标记已确认并刷新新鲜度
   /memory rm <名称|键>
   /memory history [名称|键] [--limit N]       查看修订记录
   /memory stale [--days N]                   列出过期条目（默认 90 天）
@@ -151,20 +152,34 @@ pub(crate) fn execute(
                 })
                 .unwrap_or_else(|| "-".to_string());
             Ok(format!(
-                "名称：{}\n作用域：{}\n键：{}\n已固定：{}\n更新时间：{}\n过期时间：{}\n稳定性：{}\n文件：{}\n说明：{}",
+                "名称：{}\n作用域：{}\n键：{}\n已固定：{}\n新鲜度：{}\n更新时间：{}\n最后确认：{}\n过期时间：{}\n稳定性：{}\n文件：{}\n说明：{}",
                 entry.name,
                 entry.scope.label(),
                 entry.subject_key,
                 if entry.pinned { "是" } else { "否" },
+                entry.freshness().label(),
                 if entry.updated_at.is_empty() {
                     "-"
                 } else {
                     &entry.updated_at
                 },
+                entry.last_verified_at.as_deref().unwrap_or("-"),
                 expiry,
                 entry.volatility.as_deref().unwrap_or("stable"),
                 entry.path.display(),
                 entry.description
+            ))
+        }
+        "verify" => {
+            let Some(target) = parts.next() else {
+                return Ok(usage());
+            };
+            let entry = store.verify(target)?;
+            Ok(format!(
+                "已确认 [{}] {}（新鲜度：{}）",
+                entry.scope.label(),
+                entry.description,
+                entry.freshness().label()
             ))
         }
         "rm" | "remove" => {
@@ -243,13 +258,7 @@ pub(crate) fn execute(
 
             let mut lines = Vec::new();
             for entry in &candidates {
-                let reason = if entry.is_expired() {
-                    "已过期".to_string()
-                } else {
-                    crate::memory::age_days(entry)
-                        .map(|days| format!("{days} 天前"))
-                        .unwrap_or_else(|| "时间未知".to_string())
-                };
+                let reason = freshness_reason(entry);
                 if dry_run {
                     lines.push(format!(
                         "将删除 [{}] {}（{}，{}）",
@@ -302,6 +311,7 @@ fn op_label(op: &str) -> &'static str {
         "unpin" => "取消固定",
         "remove" => "删除",
         "prune" => "清理",
+        "verify" => "确认",
         _ => "修订",
     }
 }
@@ -349,6 +359,13 @@ fn format_revisions(revisions: &[crate::memory::MemoryRevision]) -> String {
     lines.join("\n")
 }
 
+fn freshness_reason(entry: &crate::memory::MemoryEntry) -> String {
+    let age = crate::memory::age_days(entry)
+        .map(|days| format!("{days} 天前"))
+        .unwrap_or_else(|| "时间未知".to_string());
+    format!("{}，{age}", entry.freshness().label())
+}
+
 fn format_stale(entries: &[crate::memory::MemoryEntry], days: u64) -> String {
     if entries.is_empty() {
         return if days == 0 {
@@ -366,13 +383,7 @@ fn format_stale(entries: &[crate::memory::MemoryEntry], days: u64) -> String {
         )]
     };
     for entry in entries {
-        let reason = if entry.is_expired() {
-            "已过期".to_string()
-        } else {
-            crate::memory::age_days(entry)
-                .map(|days| format!("{days} 天前"))
-                .unwrap_or_else(|| "时间未知".to_string())
-        };
+        let reason = freshness_reason(entry);
         lines.push(format!(
             "- [{}] {}（{}，{}）{}",
             entry.scope.label(),
@@ -485,6 +496,20 @@ mod tests {
         let shown = run(&store, "show temp.fact");
         assert!(shown.contains("稳定性：volatile"), "{shown}");
         assert!(shown.contains("过期时间："), "{shown}");
+    }
+
+    #[test]
+    fn verify_refreshes_freshness() {
+        let (_root, _agent, store) = store();
+        write_aged_entry(&store, "old.key", false, 400);
+        let before = run(&store, "show old.key");
+        assert!(before.contains("陈旧"), "{before}");
+        let verified = run(&store, "verify old.key");
+        assert!(verified.contains("已确认"), "{verified}");
+        let after = run(&store, "show old.key");
+        assert!(after.contains("新鲜度：新鲜"), "{after}");
+        let history = run(&store, "history old.key");
+        assert!(history.contains("确认"), "{history}");
     }
 
     #[test]

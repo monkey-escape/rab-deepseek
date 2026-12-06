@@ -71,16 +71,18 @@ impl AgentTool for MemoryTool {
         let (body, body_truncated) =
             crate::util::truncate::truncate_chars(&entry.body, MAX_BODY_CHARS);
         let mut text = format!(
-            "名称：{}\n作用域：{}\n键：{}\n已固定：{}\n更新时间：{}\n过期时间：{}\n稳定性：{}\n说明：{}",
+            "名称：{}\n作用域：{}\n键：{}\n已固定：{}\n新鲜度：{}\n更新时间：{}\n最后确认：{}\n过期时间：{}\n稳定性：{}\n说明：{}",
             entry.name,
             entry.scope.label(),
             entry.subject_key,
             if entry.pinned { "是" } else { "否" },
+            entry.freshness().label(),
             if entry.updated_at.is_empty() {
                 "-"
             } else {
                 &entry.updated_at
             },
+            entry.last_verified_at.as_deref().unwrap_or("-"),
             entry
                 .expires_at
                 .as_deref()
