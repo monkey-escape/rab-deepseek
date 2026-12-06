@@ -11,6 +11,8 @@ use url::Url;
 use crate::settings::Settings;
 
 const DEFAULT_FIRECRAWL_BASE: &str = "https://api.firecrawl.dev";
+const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
+const TAVILY_ENDPOINT: &str = "https://api.tavily.com/search";
 const MAX_LIMIT: usize = 10;
 const SNIPPET_CHARS: usize = 300;
 
@@ -219,10 +221,28 @@ pub async fn search(
             search_searxng(client, base_url, query, options, limit, max_bytes).await
         }
         SearchBackend::Brave { api_key } => {
-            search_brave(client, api_key, query, options, limit, max_bytes).await
+            search_brave(
+                client,
+                BRAVE_ENDPOINT,
+                api_key,
+                query,
+                options,
+                limit,
+                max_bytes,
+            )
+            .await
         }
         SearchBackend::Tavily { api_key } => {
-            search_tavily(client, api_key, query, options, limit, max_bytes).await
+            search_tavily(
+                client,
+                TAVILY_ENDPOINT,
+                api_key,
+                query,
+                options,
+                limit,
+                max_bytes,
+            )
+            .await
         }
         SearchBackend::Firecrawl { api_key, base_url } => {
             search_firecrawl(
@@ -305,6 +325,7 @@ async fn search_searxng(
 
 async fn search_brave(
     client: &Client,
+    endpoint: &str,
     api_key: &str,
     query: &str,
     options: &SearchOptions,
@@ -318,7 +339,7 @@ async fn search_brave(
     }
 
     let response = client
-        .get("https://api.search.brave.com/res/v1/web/search")
+        .get(endpoint)
         .header("X-Subscription-Token", api_key)
         .header("Accept", "application/json")
         .query(&params)
@@ -366,6 +387,7 @@ async fn search_brave(
 
 async fn search_tavily(
     client: &Client,
+    endpoint: &str,
     api_key: &str,
     query: &str,
     options: &SearchOptions,
@@ -387,7 +409,7 @@ async fn search_tavily(
     }
 
     let response = client
-        .post("https://api.tavily.com/search")
+        .post(endpoint)
         .json(&body)
         .send()
         .await
@@ -738,5 +760,120 @@ mod tests {
             request.contains("site%3Agithub.com"),
             "request must carry site filter: {request}"
         );
+    }
+
+    async fn serve_json_once(body: &'static str) -> (u16, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+        (port, rx)
+    }
+
+    fn test_client() -> Client {
+        Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap()
+    }
+
+    fn no_filters(limit: usize) -> SearchOptions {
+        SearchOptions {
+            limit,
+            recency: None,
+            site: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn brave_backend_sends_key_and_parses_results() {
+        let (port, rx) = serve_json_once(
+            r#"{"web":{"results":[{"title":"Rust","url":"https://www.rust-lang.org/","description":"lang"}]}}"#,
+        )
+        .await;
+        let client = test_client();
+        let hits = search_brave(
+            &client,
+            &format!("http://127.0.0.1:{port}/search"),
+            "KEY",
+            "rust",
+            &no_filters(3),
+            3,
+            4096,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://www.rust-lang.org/");
+
+        let request = rx.await.unwrap().to_ascii_lowercase();
+        assert!(
+            request.contains("x-subscription-token: key"),
+            "brave 必须携带 API key：{request}"
+        );
+        assert!(request.contains("q=rust"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn tavily_backend_posts_query_and_parses_results() {
+        let (port, rx) = serve_json_once(
+            r#"{"results":[{"title":"T","url":"https://t.example","content":"snip"}]}"#,
+        )
+        .await;
+        let client = test_client();
+        let hits = search_tavily(
+            &client,
+            &format!("http://127.0.0.1:{port}/search"),
+            "KEY",
+            "rust",
+            &no_filters(3),
+            3,
+            4096,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].snippet, "snip");
+
+        let request = rx.await.unwrap();
+        assert!(request.starts_with("POST "), "{request}");
+        assert!(request.contains("\"query\":\"rust\""), "{request}");
+    }
+
+    #[tokio::test]
+    async fn firecrawl_backend_uses_v2_search_and_parses_results() {
+        let (port, rx) = serve_json_once(
+            r#"{"success":true,"data":{"web":[{"title":"F","url":"https://f.example","description":"d"}]}}"#,
+        )
+        .await;
+        let client = test_client();
+        let hits = search_firecrawl(
+            &client,
+            None,
+            &format!("http://127.0.0.1:{port}"),
+            "rust",
+            &no_filters(3),
+            3,
+            4096,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "F");
+
+        let request = rx.await.unwrap();
+        assert!(request.starts_with("POST /v2/search "), "{request}");
+        assert!(request.contains("\"query\":\"rust\""), "{request}");
     }
 }

@@ -351,6 +351,7 @@ impl WebFetcher {
         let source_url = data
             .pointer("/metadata/sourceURL")
             .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or(url)
             .to_string();
         let (markdown, truncated) = truncate_chars(&markdown, self.config.max_output_chars);
@@ -828,6 +829,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_fetch_rejects_too_many_redirects() {
+        let redirect = "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n";
+        let port = serve_responses(vec![redirect; 6]).await;
+
+        let fetcher = test_fetcher(local_config(64 * 1024));
+        let err = fetcher
+            .fetch_local(Url::parse(&format!("http://127.0.0.1:{port}/start")).unwrap())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("重定向次数过多"), "{err}");
+    }
+
+    #[tokio::test]
     async fn firecrawl_response_is_parsed_and_bounded() {
         let port = serve_responses(vec![
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\
@@ -850,6 +864,30 @@ mod tests {
             .unwrap();
         assert_eq!(page.title.as_deref(), Some("T"));
         assert_eq!(page.markdown, "# hi");
+        assert_eq!(page.url, "https://example.com/x");
+    }
+
+    #[tokio::test]
+    async fn firecrawl_empty_source_url_falls_back_to_request_url() {
+        let port = serve_responses(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n\
+             {\"success\":true,\"data\":{\"markdown\":\"# hi\",\"metadata\":{\"title\":\"T\",\"sourceURL\":\"  \"}}}",
+        ])
+        .await;
+
+        let config = FetchConfig {
+            engine: FetchEngine::Firecrawl,
+            firecrawl_base_url: format!("http://127.0.0.1:{port}"),
+            firecrawl_api_key: None,
+            allow_private_hosts: true,
+            max_bytes: 64 * 1024,
+            max_output_chars: 4096,
+        };
+        let fetcher = test_fetcher(config);
+        let page = fetcher
+            .fetch_firecrawl("https://example.com/x")
+            .await
+            .unwrap();
         assert_eq!(page.url, "https://example.com/x");
     }
 }
