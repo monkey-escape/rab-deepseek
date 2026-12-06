@@ -178,8 +178,9 @@ pub async fn run_print_mode(
     });
     let _ = req_tx.send(vec![agent_message]);
 
-    // Persist user prompt via AgentSession
-    agent_session.send_user_message_obj(&AgentMessage::Llm(user_message));
+    // 用户消息由 `agent_session.on_agent_event` 在 `MessageEnd` 时持久化（与 TUI
+    // 一致）。这里不能再 append 一次：Agent 会为每条 prompt 消息发出 MessageEnd，
+    // 双写会让同一条提问在会话文件里出现两次。
 
     let mut thinking_prefix_printed = false;
     const PRINT_MODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -355,6 +356,7 @@ pub async fn run_print_mode(
 
                 // Stop 闸门：扩展要求继续时，把原因作为新用户消息再跑一回合。
                 // 供应商错误时不触发，避免在错误之上继续追加。
+                let mut continuation_requested = false;
                 if !error_reported {
                     let mut last_text = String::new();
                     let mut stop_reason = String::new();
@@ -387,7 +389,7 @@ pub async fn run_print_mode(
                                 crate::agent::types::user_message_with_images(&reason, &[]),
                             );
                             let _ = req_tx.send(vec![msg]);
-                            continue;
+                            continuation_requested = true;
                         }
                         eprintln!(
                             "{} 停止闸门「{}」连续 {} 次未放行，允许本轮结束。",
@@ -396,6 +398,12 @@ pub async fn run_print_mode(
                             MAX_CONTINUATIONS
                         );
                     }
+                }
+
+                // Agent 每轮结束时只发一次 AgentEnd：除停止闸门要求续跑外，
+                // 本轮到此为止。继续等事件只会白等到空闲超时（默认 120 秒）。
+                if !continuation_requested {
+                    break;
                 }
             }
             yoagent::types::AgentEvent::MessageEnd { message } => {
