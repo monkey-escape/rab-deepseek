@@ -5,6 +5,7 @@ use crate::tui::Style;
 use crate::tui::components::StyledSegment;
 use crate::tui::visual_truncate::truncate_to_visual_lines;
 use crate::tui::{Component, Theme};
+use crate::util::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, truncate_tail};
 use async_trait::async_trait;
 
 use std::collections::HashMap;
@@ -77,8 +78,7 @@ struct BashTool {
 
 // ── Constants ────────────────────────────────────────────────────
 
-const DEFAULT_MAX_LINES: usize = 2000;
-const DEFAULT_MAX_BYTES: usize = 50 * 1024; // 50KB
+// 截断上限来自 `util::truncate`，与 read/grep/find 共用。
 const BASH_TEMP_FILE_PREFIX: &str = "rab-bash";
 
 /// Maximum age before stale temp files are cleaned up (24 hours).
@@ -223,81 +223,9 @@ fn sanitize_output(text: &str) -> String {
     result
 }
 
-/// Truncation result for tail-based truncation (keep last N lines/bytes).
-struct TailTruncation {
-    content: String,
-    truncated: bool,
-    total_lines: usize,
-    output_lines: usize,
-    output_bytes: usize,
-    truncated_by: &'static str,
-    last_line_partial: bool,
-}
-
-/// Truncate content from the tail, keeping complete lines that fit within limits.
-fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> TailTruncation {
-    let total_bytes = content.len();
-    let lines: Vec<&str> = content.lines().collect();
-    let total_lines = lines.len();
-
-    if total_lines <= max_lines && total_bytes <= max_bytes {
-        return TailTruncation {
-            content: content.to_string(),
-            truncated: false,
-            total_lines,
-            output_lines: total_lines,
-            output_bytes: total_bytes,
-            truncated_by: "",
-            last_line_partial: false,
-        };
-    }
-
-    let mut output: Vec<&str> = Vec::new();
-    let mut byte_count: usize = 0;
-    let mut truncated_by = "lines";
-    let mut last_line_partial = false;
-
-    for line in lines.iter().rev().take(max_lines) {
-        let line_bytes = line.len();
-        let with_newline = if output.is_empty() {
-            line_bytes
-        } else {
-            line_bytes + 1
-        };
-
-        if byte_count + with_newline > max_bytes {
-            truncated_by = "bytes";
-            if output.is_empty() {
-                let end_start = line.len().saturating_sub(max_bytes);
-                let truncated_line = &line[end_start..];
-                output.push(truncated_line);
-                byte_count = truncated_line.len();
-                last_line_partial = true;
-            }
-            break;
-        }
-
-        output.push(line);
-        byte_count += with_newline;
-    }
-
-    if output.len() >= max_lines && byte_count <= max_bytes {
-        truncated_by = "lines";
-    }
-
-    output.reverse();
-    TailTruncation {
-        content: output.join("\n"),
-        truncated: true,
-        total_lines,
-        output_lines: output.len(),
-        output_bytes: byte_count,
-        truncated_by,
-        last_line_partial,
-    }
-}
-
 // ── Result formatting ────────────────────────────────────────────
+
+// tail 截断由 `crate::util::truncate::truncate_tail` 提供。
 
 fn finish_bash_execution(
     combined: &str,
@@ -309,7 +237,7 @@ fn finish_bash_execution(
     let trunc = truncate_tail(combined, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
 
     let mut result_text = if trunc.content.is_empty() {
-        "(no output)".to_string()
+        "(无输出)".to_string()
     } else {
         trunc.content.clone()
     };
@@ -327,9 +255,9 @@ fn finish_bash_execution(
         let start_line = trunc.total_lines - trunc.output_lines + 1;
         let end_line = trunc.total_lines;
 
-        let notice = if trunc.truncated_by == "lines" {
+        let notice = if trunc.truncated_by == Some(TruncatedBy::Lines) {
             format!(
-                "\n\n[Showing lines {}-{} of {}. Full output: {}]",
+                "\n\n[显示第 {}-{} 行，共 {} 行。完整输出：{}]",
                 start_line,
                 end_line,
                 trunc.total_lines,
@@ -340,7 +268,7 @@ fn finish_bash_execution(
             )
         } else {
             format!(
-                "\n\n[Showing lines {}-{} of {} ({} limit). Full output: {}]",
+                "\n\n[显示第 {}-{} 行，共 {} 行（{} 上限）。完整输出：{}]",
                 start_line,
                 end_line,
                 trunc.total_lines,
@@ -362,7 +290,7 @@ fn finish_bash_execution(
         Some(serde_json::json!({
             "truncation": {
                 "truncated": trunc.truncated,
-                "truncatedBy": trunc.truncated_by,
+                "truncatedBy": trunc.truncated_by.map(TruncatedBy::as_str),
                 "totalLines": trunc.total_lines,
                 "outputLines": trunc.output_lines,
                 "outputBytes": trunc.output_bytes,
@@ -485,7 +413,7 @@ impl ToolRenderer for BashRenderer {
                         style: Some(dim_style.clone()),
                     },
                     StyledSegment {
-                        text: " to expand)".to_string(),
+                        text: " 展开)".to_string(),
                         style: Some(muted_style.clone()),
                     },
                 ];
@@ -529,9 +457,9 @@ impl ToolRenderer for BashRenderer {
         // ── Truncation warning ──
         if ctx.was_truncated {
             let warning_text = if let Some(ref path) = ctx.full_output_path {
-                format!("Output truncated. Full output: {}", path)
+                format!("输出已截断。完整输出：{}", path)
             } else {
-                "Output truncated.".to_string()
+                "输出已截断。".to_string()
             };
             container.add_child(std::boxed::Box::new(crate::tui::components::Text::new(
                 warning_text,
@@ -555,10 +483,7 @@ fn strip_context_truncation_footer(output: &str) -> String {
         return output.to_string();
     }
     let last = lines.last().map_or("", |v| v).trim();
-    if last.starts_with('[')
-        && (last.contains("Showing lines") || last.contains("Showing last"))
-        && last.contains("Full output:")
-    {
+    if last.starts_with('[') && (last.contains("显示第")) && last.contains("完整输出：") {
         let before: Vec<&str> = lines[..lines.len() - 1].to_vec();
         if !before.is_empty() && before[before.len() - 1].is_empty() {
             before[..before.len() - 1].join("\n")
@@ -852,7 +777,7 @@ fn temp_output_dir() -> PathBuf {
 
 /// Format a status message (cancelled/timeout/exit code) with optional preceding output.
 fn format_status_output(result_text: &str, status_msg: &str) -> String {
-    if result_text.is_empty() || result_text == "(no output)" {
+    if result_text.is_empty() || result_text == "(无输出)" {
         status_msg.to_string()
     } else {
         format!("{}\n\n{}", result_text, status_msg)
@@ -1090,7 +1015,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            yo_msg_text(&output.content).contains("(no output)"),
+            yo_msg_text(&output.content).contains("(无输出)"),
             "got: {}",
             yo_msg_text(&output.content)
         );
@@ -1279,12 +1204,12 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            yo_msg_text(&output.content).contains("Showing lines"),
+            yo_msg_text(&output.content).contains("显示第"),
             "got: {}",
             yo_msg_text(&output.content)
         );
         assert!(
-            yo_msg_text(&output.content).contains("Full output:"),
+            yo_msg_text(&output.content).contains("完整输出："),
             "got: {}",
             yo_msg_text(&output.content)
         );
@@ -1297,8 +1222,8 @@ mod tests {
             .execute(serde_json::json!({"command": "echo hello"}), tool_ctx())
             .await
             .unwrap();
-        assert!(!yo_msg_text(&output.content).contains("Output truncated"));
-        assert!(!yo_msg_text(&output.content).contains("Full output:"));
+        assert!(!yo_msg_text(&output.content).contains("输出已截断"));
+        assert!(!yo_msg_text(&output.content).contains("完整输出："));
     }
 
     #[tokio::test]
@@ -1327,7 +1252,7 @@ mod tests {
         let content: String = (1..=10000).map(|i| format!("{}\n", i)).collect();
         let result = truncate_tail(&content, 2000, 50000);
         assert!(result.truncated);
-        assert_eq!(result.truncated_by, "lines");
+        assert_eq!(result.truncated_by, Some(TruncatedBy::Lines));
         assert_eq!(result.output_lines, 2000);
         assert!(
             result.content.starts_with("8001"),
@@ -1343,7 +1268,7 @@ mod tests {
             .collect();
         let result = truncate_tail(&content, 2000, 30000);
         assert!(result.truncated);
-        assert_eq!(result.truncated_by, "bytes");
+        assert_eq!(result.truncated_by, Some(TruncatedBy::Bytes));
         assert!(result.output_lines < 2000);
     }
 

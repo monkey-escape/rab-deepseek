@@ -10,6 +10,7 @@ use crate::extension::{Extension, ToolDefinition, ToolRenderContext, ToolRendere
 use crate::tui::Style;
 use crate::tui::components::StyledSegment;
 use crate::tui::{Component, Theme};
+use crate::util::truncate::{DEFAULT_MAX_BYTES, GREP_MAX_LINE_LENGTH, truncate_head};
 use async_trait::async_trait;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -220,10 +221,9 @@ impl Extension for FileSearchExtension {
 // ── 常量 ────────────────────────────────────────────────────────
 
 const GREP_DEFAULT_LIMIT: u64 = 100;
-const GREP_MAX_LINE_LENGTH: usize = 500;
 const FIND_DEFAULT_LIMIT: u64 = 1000;
 const LS_DEFAULT_LIMIT: u64 = 500;
-const DEFAULT_MAX_BYTES: usize = 50 * 1024;
+// 字节与单行上限来自 `util::truncate`，与 read/bash 共用。
 
 // =====================================================================
 // grep 工具
@@ -615,36 +615,32 @@ fn resolve_path(path: &str, cwd: &Path) -> PathBuf {
 }
 
 fn format_size(bytes: usize) -> String {
-    crate::builtin::format_size(bytes)
+    crate::util::truncate::format_size(bytes)
 }
 
 /// 截断单行到指定字符数（按字符而非字节，避免多字节边界 panic）。
 fn truncate_line(line: &str, max_chars: usize, truncated: &mut bool) -> String {
-    let mut out = String::with_capacity(line.len().min(max_chars));
-    for (index, ch) in line.chars().enumerate() {
-        if index == max_chars {
-            *truncated = true;
-            out.push_str("...[已截断]");
-            break;
-        }
-        out.push(ch);
-    }
-    out
+    let (text, was_truncated) = crate::util::truncate::truncate_line(line, max_chars);
+    *truncated |= was_truncated;
+    text
 }
 
-/// 应用总字节预算；返回保留的行与是否发生截断。
+/// 应用总字节预算；返回保留的完整行与是否发生截断。
 fn cap_bytes(lines: Vec<String>, max_bytes: usize) -> (Vec<String>, bool) {
-    let mut kept = Vec::with_capacity(lines.len());
-    let mut used = 0usize;
-    for line in lines {
-        let cost = line.len() + 1;
-        if used + cost > max_bytes {
-            return (kept, true);
-        }
-        used += cost;
-        kept.push(line);
+    if lines.is_empty() {
+        return (lines, false);
     }
-    (kept, false)
+    let joined = lines.join("\n");
+    let result = truncate_head(&joined, lines.len(), max_bytes);
+    if !result.truncated {
+        return (lines, false);
+    }
+    let kept = if result.content.is_empty() {
+        Vec::new()
+    } else {
+        result.content.split('\n').map(str::to_string).collect()
+    };
+    (kept, true)
 }
 
 fn shorten_path_str(path: &str) -> String {
@@ -804,12 +800,9 @@ impl ToolRenderer for ListRenderer {
         }
         if remaining > 0 {
             let hint = if !ctx.expand_key.is_empty() {
-                format!(
-                    "... ({} more lines, {} to expand)",
-                    remaining, ctx.expand_key
-                )
+                format!("...（还有 {} 行，{} 展开）", remaining, ctx.expand_key)
             } else {
-                format!("... ({} more lines)", remaining)
+                format!("...（还有 {} 行）", remaining)
             };
             segments.push(StyledSegment {
                 text: hint,

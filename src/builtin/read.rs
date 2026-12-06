@@ -4,10 +4,10 @@ use crate::extension::{ToolRenderContext, ToolRenderer};
 use crate::tui::Style;
 use crate::tui::components::StyledSegment;
 use crate::tui::{Component, Theme};
+use crate::util::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, truncate_head};
 
 use std::path::Path;
 use std::sync::Arc;
-use unicode_normalization::UnicodeNormalization;
 use yoagent::types::{AgentTool, Content, ToolContext, ToolError, ToolResult};
 
 // ── ReadOperations (pluggable) ───────────────────────────────────
@@ -74,8 +74,7 @@ struct ReadTool {
 
 // ── Constants ────────────────────────────────────────────────────
 
-const DEFAULT_MAX_LINES: usize = 2000;
-const DEFAULT_MAX_BYTES: usize = 50 * 1024; // 50KB
+// 截断上限来自 `util::truncate`，与 bash/grep/find 共用。
 
 // ── Helpers ──────────────────────────────────────────────────────
 
@@ -88,80 +87,16 @@ fn trim_trailing_empty_lines<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
     &lines[..end]
 }
 
-// ── macOS path variant resolution (matching pi's resolveReadPathAsync) ──
+// ── Path resolution ─────────────────────────────────────────────
 
-/// Try macOS filename variant: narrow no-break space before AM/PM.
-fn try_macos_am_pm_variant(path: &str) -> Option<String> {
-    // macOS screenshot names: "Screen Shot 2023-01-01 at 10.30.00 AM.png"
-    // Users type "10.30.00 AM" with regular space, macOS stores with narrow no-break space.
-    let narrow_nbsp = "\u{202F}";
-    if path.contains(" AM") || path.contains(" PM") {
-        let variant = path
-            .replace(" AM", &format!("{}AM", narrow_nbsp))
-            .replace(" PM", &format!("{}PM", narrow_nbsp));
-        if variant != path && std::path::Path::new(&variant).exists() {
-            return Some(variant);
-        }
-    }
-    None
-}
-
-/// Try macOS NFD filename variant.
-fn try_nfd_variant(path: &str) -> Option<String> {
-    // macOS stores filenames in NFD (decomposed) form.
-    // Try converting the user input to NFD.
-    let nfd: String = path.nfkd().collect();
-    if nfd != path && std::path::Path::new(&nfd).exists() {
-        return Some(nfd);
-    }
-    None
-}
-
-/// Try curly quote variant for macOS screenshot names.
-fn try_curly_quote_variant(path: &str) -> Option<String> {
-    // macOS uses U+2019 (right single quotation mark) in screenshot names like "Capture d'écran"
-    // Users typically type U+0027 (straight apostrophe)
-    let variant = path.replace('\'', "\u{2019}");
-    if variant != path && std::path::Path::new(&variant).exists() {
-        return Some(variant);
-    }
-    None
-}
-
-/// Resolve a read path trying macOS filename variants if the direct path doesn't exist.
-/// Matching pi's `resolveReadPath` (sync version).
+/// Resolve a read path relative to the working directory.
 fn resolve_read_path(path: &str, cwd: &Path) -> std::path::PathBuf {
-    let resolved = {
-        let p = std::path::Path::new(path);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            cwd.join(p)
-        }
-    };
-
-    if resolved.exists() {
-        return resolved;
+    let p = std::path::Path::new(path);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
     }
-
-    let resolved_str = resolved.to_string_lossy();
-
-    // Try macOS AM/PM variant
-    if let Some(variant) = try_macos_am_pm_variant(&resolved_str) {
-        return std::path::PathBuf::from(variant);
-    }
-
-    // Try NFD variant
-    if let Some(variant) = try_nfd_variant(&resolved_str) {
-        return std::path::PathBuf::from(variant);
-    }
-
-    // Try curly quote variant
-    if let Some(variant) = try_curly_quote_variant(&resolved_str) {
-        return std::path::PathBuf::from(variant);
-    }
-
-    resolved
 }
 
 // ── Image detection (magic bytes) ─────────────────────────────────────
@@ -230,85 +165,7 @@ fn get_compact_read_classification(path: &str, cwd: &Path) -> Option<(CompactRea
 
 // ── Truncation ──────────────────────────────────────────────────
 
-/// Truncation result, mirroring pi's `TruncationResult`.
-struct TruncationResult {
-    content: String,
-    truncated: bool,
-    truncated_by: Option<&'static str>, // None | "lines" | "bytes"
-    output_lines: usize,
-    total_lines: usize,
-    first_line_exceeds_limit: bool,
-}
-
-/// Truncate content from the head, keeping complete lines that fit within limits.
-/// Never returns partial lines. If first line exceeds the byte limit,
-/// returns empty content with `first_line_exceeds_limit = true`.
-fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> TruncationResult {
-    let total_bytes = content.len();
-    let lines: Vec<&str> = content.lines().collect();
-    let total_lines = lines.len();
-
-    // Check if no truncation needed
-    if total_lines <= max_lines && total_bytes <= max_bytes {
-        return TruncationResult {
-            content: content.to_string(),
-            truncated: false,
-            truncated_by: None,
-            output_lines: total_lines,
-            total_lines,
-            first_line_exceeds_limit: false,
-        };
-    }
-
-    // Check if first line alone exceeds the byte limit
-    if let Some(first) = lines.first()
-        && first.len() > max_bytes
-    {
-        return TruncationResult {
-            content: String::new(),
-            truncated: true,
-            truncated_by: Some("bytes"),
-            output_lines: 0,
-            total_lines,
-            first_line_exceeds_limit: true,
-        };
-    }
-
-    // Accumulate complete lines that fit within both limits
-    let mut output: Vec<&str> = Vec::new();
-    let mut byte_count: usize = 0;
-    let mut truncated_by = "lines";
-
-    for line in lines.iter().take(max_lines) {
-        let line_bytes = line.len();
-        let with_newline = if output.is_empty() {
-            line_bytes
-        } else {
-            line_bytes + 1 // +1 for the preceding newline
-        };
-
-        if byte_count + with_newline > max_bytes {
-            truncated_by = "bytes";
-            break;
-        }
-
-        output.push(line);
-        byte_count += with_newline;
-    }
-
-    if output.len() >= max_lines && byte_count <= max_bytes {
-        truncated_by = "lines";
-    }
-
-    TruncationResult {
-        content: output.join("\n"),
-        truncated: true,
-        truncated_by: Some(truncated_by),
-        output_lines: output.len(),
-        total_lines,
-        first_line_exceeds_limit: false,
-    }
-}
+// head 截断由 `crate::util::truncate::truncate_head` 提供，与 bash/grep 共用。
 
 #[async_trait::async_trait]
 impl AgentTool for ReadTool {
@@ -395,17 +252,25 @@ impl AgentTool for ReadTool {
                     } else {
                         format!("\n{}", processed.hints.join(" "))
                     };
-                    let msg = format!(
-                        "已读取图片文件 [{mime}] - {file_name}（{size_text}）{hint}\n{}:{};base64,{}",
-                        processed.mime_type, file_name, processed.data_base64,
-                    );
+                    let summary =
+                        format!("已读取图片文件 [{mime}] - {file_name}（{size_text}）{hint}");
+                    let mime_type = processed.mime_type;
+                    let image_data = processed.data_base64;
+                    // 图片走独立的 Content::Image：provider 会序列化为
+                    // image_url，避免把数 MB 的 base64 当作普通文本注入上下文。
                     return Ok(ToolResult {
-                        content: vec![Content::Text { text: msg }],
+                        content: vec![
+                            Content::Text { text: summary },
+                            Content::Image {
+                                data: image_data.clone(),
+                                mime_type: mime_type.clone(),
+                            },
+                        ],
                         details: serde_json::json!({
-                            "mimeType": processed.mime_type,
+                            "mimeType": mime_type,
                             "fileName": file_name,
                             "fileSize": file_len,
-                            "imageData": processed.data_base64,
+                            "imageData": image_data,
                             "hints": processed.hints,
                         }),
                     });
@@ -469,7 +334,7 @@ impl AgentTool for ReadTool {
         if trunc.first_line_exceeds_limit {
             let first_line_bytes = crate::builtin::format_size(all_lines[start_line].len());
             let msg = format!(
-                "[Line {} is {}, exceeds {} limit. Use bash: sed -n '{}p' {} | head -c {}]",
+                "[第 {} 行大小为 {}，超过 {} 上限。请使用 bash：sed -n '{}p' {} | head -c {}]",
                 start_line + 1,
                 first_line_bytes,
                 crate::builtin::format_size(DEFAULT_MAX_BYTES),
@@ -501,14 +366,14 @@ impl AgentTool for ReadTool {
             let end_display = start_display + trunc.output_lines - 1;
             let next_offset = end_display + 1;
 
-            if trunc.truncated_by == Some("lines") {
+            if trunc.truncated_by == Some(TruncatedBy::Lines) {
                 output = format!(
-                    "{}\n\n[Showing lines {}-{} of {}. Use offset={} to continue.]",
+                    "{}\n\n[显示第 {}-{} 行，共 {} 行。使用 offset={} 继续。]",
                     trunc.content, start_display, end_display, total_file_lines, next_offset,
                 );
             } else {
                 output = format!(
-                    "{}\n\n[Showing lines {}-{} of {} ({} limit). Use offset={} to continue.]",
+                    "{}\n\n[显示第 {}-{} 行，共 {} 行（{} 上限）。使用 offset={} 继续。]",
                     trunc.content,
                     start_display,
                     end_display,
@@ -520,7 +385,7 @@ impl AgentTool for ReadTool {
             details = Some(serde_json::json!({
                 "truncation": {
                     "truncated": true,
-                    "truncatedBy": trunc.truncated_by,
+                    "truncatedBy": trunc.truncated_by.map(TruncatedBy::as_str),
                     "totalLines": trunc.total_lines,
                     "outputLines": trunc.output_lines,
                     "firstLineExceedsLimit": false,
@@ -533,7 +398,7 @@ impl AgentTool for ReadTool {
                 let remaining = total_file_lines - (start_line + ul);
                 let next_offset = start_line + ul + 1;
                 output = format!(
-                    "{}\n\n[{} more lines in file. Use offset={} to continue.]",
+                    "{}\n\n[文件还有 {} 行。使用 offset={} 继续。]",
                     trunc.content, remaining, next_offset,
                 );
             } else {
@@ -608,7 +473,7 @@ impl ToolRenderer for ReadRenderer {
                     // [skill] in customMessageLabel bold, name in customMessageText
                     let mut segments = Vec::new();
                     segments.push(StyledSegment {
-                        text: "[skill] ".to_string(),
+                        text: "[技能] ".to_string(),
                         style: Some(
                             Style::new()
                                 .fg(theme.fg_ansi(color::CustomMessageLabel).to_string())
@@ -642,7 +507,7 @@ impl ToolRenderer for ReadRenderer {
                     // "read resource" in bold toolTitle, path in accent
                     let mut segments = Vec::new();
                     segments.push(StyledSegment {
-                        text: "read resource ".to_string(),
+                        text: "读取资源 ".to_string(),
                         style: Some(
                             Style::new()
                                 .fg(theme.fg_ansi(color::ToolTitle).to_string())
@@ -822,12 +687,9 @@ impl ToolRenderer for ReadRenderer {
         // Pi: remaining lines hint
         if remaining > 0 {
             let hint = if !ctx.expand_key.is_empty() {
-                format!(
-                    "... ({} more lines, {} to expand)",
-                    remaining, ctx.expand_key
-                )
+                format!("...（还有 {} 行，{} 展开）", remaining, ctx.expand_key)
             } else {
-                format!("... ({} more lines)", remaining)
+                format!("...（还有 {} 行）", remaining)
             };
             result.push(muted_style.apply(&hint));
         }
@@ -852,7 +714,7 @@ impl ToolRenderer for ReadRenderer {
                         .unwrap_or(DEFAULT_MAX_BYTES as u64)
                         as usize;
                     result.push(warning_style.apply(&format!(
-                        "[First line exceeds {} limit]",
+                        "[首行超过 {} 上限]",
                         crate::builtin::format_size(max_bytes),
                     )));
                 } else if let Some(truncated_by) =
@@ -974,7 +836,7 @@ mod tests {
         let content: String = (1..=5000).map(|i| format!("line {}\n", i)).collect();
         let result = truncate_head(&content, 2000, 50000);
         assert!(result.truncated);
-        assert_eq!(result.truncated_by, Some("lines"));
+        assert_eq!(result.truncated_by, Some(TruncatedBy::Lines));
         assert_eq!(result.output_lines, 2000);
         assert!(result.content.ends_with("line 2000"));
     }
@@ -986,7 +848,7 @@ mod tests {
             .collect();
         let result = truncate_head(&content, 2000, 50000);
         assert!(result.truncated);
-        assert_eq!(result.truncated_by, Some("bytes"));
+        assert_eq!(result.truncated_by, Some(TruncatedBy::Bytes));
         assert!(result.output_lines < 100);
     }
 
@@ -1098,6 +960,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_image_returns_image_block_not_base64_text() {
+        use base64::Engine as _;
+
+        let (tool, tmp) = make_tool();
+        let path = tmp.join("tiny.png");
+        let png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+            .unwrap();
+        std::fs::write(&path, png).unwrap();
+
+        let result = exec_full(&tool, serde_json::json!({"path": path.to_str().unwrap()})).await;
+        let text = yo_msg_text(&result.content);
+        assert!(text.contains("已读取图片文件"), "summary missing: {text}");
+        assert!(
+            !text.contains("base64"),
+            "base64 must not be injected as text: {text}"
+        );
+
+        let (data, mime_type) = result
+            .content
+            .iter()
+            .find_map(|c| match c {
+                Content::Image { data, mime_type } => Some((data, mime_type)),
+                _ => None,
+            })
+            .expect("image content block");
+        assert_eq!(mime_type, "image/png");
+        assert!(!data.is_empty());
+    }
+
+    #[tokio::test]
     async fn read_respects_offset() {
         let (tool, tmp) = make_tool();
         let path = tmp.join("test.txt");
@@ -1171,9 +1064,9 @@ mod tests {
 
         let result = exec_ok(&tool, serde_json::json!({"path": path.to_str().unwrap()})).await;
 
-        assert!(result.contains("Showing lines 1-"));
+        assert!(result.contains("显示第 1-"));
         assert!(result.contains("offset="));
-        assert!(result.contains("of 5000."));
+        assert!(result.contains("共 5000 行。"));
     }
 
     #[tokio::test]
@@ -1187,7 +1080,7 @@ mod tests {
 
         let result = exec_ok(&tool, serde_json::json!({"path": path.to_str().unwrap()})).await;
 
-        assert!(result.contains("KB limit"));
+        assert!(result.contains("上限"));
         assert!(result.contains("offset="));
     }
 
@@ -1221,7 +1114,7 @@ mod tests {
         assert!(result.contains("line 1"));
         assert!(result.contains("line 5"));
         assert!(!result.contains("line 6"));
-        assert!(result.contains("more lines"));
+        assert!(result.contains("还有"));
     }
 
     #[tokio::test]
@@ -1240,7 +1133,7 @@ mod tests {
         assert!(result.contains("line 1"));
         assert!(result.contains("line 2"));
         assert!(result.contains("line 3"));
-        assert!(!result.contains("more lines"));
+        assert!(!result.contains("还有"));
     }
 
     #[tokio::test]
