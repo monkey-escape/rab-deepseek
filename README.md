@@ -19,6 +19,10 @@ rab uses [yoagent](https://crates.io/crates/yoagent) as its core agentic loop an
 Model metadata comes from the official DeepSeek `/models` endpoint and is synced with
 `rab sync-models --provider deepseek` — see [Generating models](#-generating-models) below.
 
+> **Personal fork:** rab-deepseek is a personal fork for Linux + zsh, wired to the direct
+> DeepSeek provider with API-key auth only. There is no sandbox or permission layer;
+> `bash` runs commands as given.
+
 ## Features
 
 - **DeepSeek only** — this fork's built-in catalog contains only the direct

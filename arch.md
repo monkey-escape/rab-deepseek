@@ -7,6 +7,12 @@ file search tools (grep/find/ls), file mutation queue, lifecycle management, a *
 layer** with a model registry and rich OpenAI-compatible streaming support, a **tree-sitter**
 extension for AST-aware code analysis, and a **Rhai scripting** extension for dynamic plugins.
 
+> **Personal fork note:** rab-deepseek is a personal fork specialized for Linux + zsh and the
+> direct DeepSeek provider (API-key auth only). This document is inherited from upstream and
+> still contains upstream sections about OAuth, other providers, non-Linux platforms, and
+> sandboxing; those are not part of this fork. The destructive-command guard has also been
+> removed: there is no sandbox or permission layer.
+
 The project is a **Cargo workspace** with two crates:
 
 | Crate | Directory | Lines | Purpose |
@@ -355,13 +361,8 @@ The project is a **Cargo workspace** with two crates:
   tools: `list_symbols`, `find_definition`, `find_callers`, `get_symbol_body`,
   `find_callees`. 20 language adapters (Rust, TypeScript, Python, Go, Java, C, C++,
   C#, Scala, Swift, Zig, Bash, Clojure, Dart, Elixir, Kotlin, Lua, PHP, Ruby, etc.).
-  Native crate grammars (no WASM). Registers before-hooks on
-  `write` and `edit` tools for syntax validation (delimiter balance + tree-sitter parse).
-
-- **OAuth support** — `src/provider/oauth/` implements pi's `OAuthProviderInterface`
-  with device code flow (RFC 8628) for headless authentication. The GitHub Copilot
-  OAuth provider fetches available models after login and auto-enables them. OAuth
-  tokens are refreshed on each agent turn.
+  Native crate grammars (no WASM). Registers a before-hook on `write` for syntax
+  validation (delimiter balance + tree-sitter parse); `edit` validation is not implemented yet.
 
 - **Agent loop lives in yoagent** — rab has no `loop.rs`. yoagent's `Agent`
   struct handles streaming, tool execution, and event emission. rab subscribes
@@ -393,13 +394,13 @@ The project is a **Cargo workspace** with two crates:
 
 | pi component | rab equivalent | Status |
 |---|---|---|
-| `pi-tui` (terminal UI, components, editor) | `tui/src/` + `src/agent/ui/` | ✅ Complete — ~60 modules, ~29K lines (tui/src ~15.3K + agent/ui ~13.8K). Direct Rust port on crossterm 0.29. Includes Image (Kitty), kill ring, undo stack, TerminalColors (OSC 11), TreeSelector, ConfirmOverlay, LoginDialog, OAuthSelector, ScopedModelsSelector, ForkSelector, SettingsList, SettingsSelector, ExtensionsSelector, SessionPicker, header, footer, tool/assistant/user message renders. |
+| `pi-tui` (terminal UI, components, editor) | `tui/src/` + `src/agent/ui/` | ✅ Complete — ~60 modules, ~29K lines (tui/src ~15.3K + agent/ui ~13.8K). Direct Rust port on crossterm 0.29. Includes Image (Kitty), kill ring, undo stack, TerminalColors (OSC 11), TreeSelector, ConfirmOverlay, ScopedModelsSelector, ForkSelector, SettingsList, SettingsSelector, ExtensionsSelector, SessionPicker, header, footer, tool/assistant/user message renders. |
 | `pi-agent-core` (agent loop, session, compaction, skills) | Delegated to **yoagent** (agent loop, types, provider, session tree, skills) + rab's `AgentSession` (session lifecycle, compaction, branching) | ✅ Agent loop in yoagent (`yoagent::agent::Agent`). ✅ Session in `agent/session.rs` (~1835 lines), wraps `yoagent::Session`. ✅ Compaction in `compaction.rs` (~930 lines) with branch summarization merged in. ✅ Skills loaded via `yoagent::skills::SkillSet`. |
 | `coding-agent` (CLI, extensions, tools, settings, commands) | `main.rs`, `cli/`, `builtin/`, `extensions/`, `settings.rs`, `provider/auth.rs`, `src/extension/` | ✅ CLI args in `cli/args.rs`, startup in `cli/run.rs`, print mode in `cli/print_mode.rs`. ✅ Tools (read/write/edit/bash/grep/find/ls), settings, auth, CLI done. ✅ 22 slash commands including `/export`, `/import`, `/settings`, `/extensions`, `/follow-up`, `/stop`. ✅ Prompt templates as `/name` commands. ✅ Extension trait with tools, commands, renderers, skills, hooks. |
 | `GrepTool`, `FindTool`, `LsTool` (pi agent tools) | `src/extensions/file_search.rs` | ✅ grep (ripgrep/grep fallback), find (fd/find fallback), ls — all with pluggable operations. |
-| provider registry + model catalog | `src/provider/` | ✅ `ProviderRegistry` loading built-in + user models.json. ✅ `RabOpenAiCompatProvider` for rich OpenAI-compatible streaming. ✅ Anthropic via yoagent's native `Agent::from_config()`. ✅ OAuth support (device code flow, GitHub Copilot). ✅ `rab generate-models` subcommand. |
+| provider registry + model catalog | `src/provider/` | ✅ `ProviderRegistry` loading built-in + user models.json. ✅ `RabOpenAiCompatProvider` for rich OpenAI-compatible streaming. ✅ Direct `deepseek` provider only (no OAuth, no other built-in providers). ✅ `rab sync-models` / `rab generate-models` subcommands. |
 | MCP adapter (pi-mcp-adapter) | `src/extensions/mcp/` (6 modules) | ✅ Proxy `mcp` tool, direct tool adapters, config loading (global+project merge), server lifecycle (lazy connect, idle timeout), persistent metadata cache, tool renderers. |
-| tree-sitter tools (pi-tree-sitter) | `src/extensions/tree_sitter/` (12 modules, 20 adapters) | ✅ `list_symbols`, `find_definition`, `find_callers`, `get_symbol_body`, `find_callees`. 20 language adapters. Native crate grammars (no WASM). Before-hooks for write/edit syntax validation. |
+| tree-sitter tools (pi-tree-sitter) | `src/extensions/tree_sitter/` (12 modules, 20 adapters) | ✅ `list_symbols`, `find_definition`, `find_callers`, `get_symbol_body`, `find_callees`. 20 language adapters. Native crate grammars (no WASM). Before-hook for write syntax validation (`edit` not implemented). |
 | provider | `yoagent::provider::*` + `rab::provider::RabOpenAiCompatProvider` | ✅ Multi-protocol: RabOpenAiCompatProvider (OpenAiCompletions), others via `Agent::from_config()`. Auto-detection by model config's `ApiProtocol`. |
 | Rhai scripting | `src/extensions/script/` (2 modules) | ✅ Dynamic extensions via Rhai scripts. Tools, commands, hooks, skills definable in `.rhai` files. |
 | `validateToolArguments` | `src/extension/coerce::validate_tool_arguments()` | ✅ Full JSON Schema validation with pi-compatible error paths |
@@ -415,7 +416,6 @@ The project is a **Cargo workspace** with two crates:
 | Export/Import | `src/builtin/export.rs` | ✅ `/export` (HTML/JSONL), `/import` with embedded template assets |
 | Prompt templates | `src/agent/prompt_templates.rs` | ✅ `/name` commands from `.md` files, frontmatter, placeholder expansion |
 | Path utilities | `src/util/paths.rs` | ✅ Canonicalization, resolution, display (cross-platform) |
-| OAuth | `src/provider/oauth/` | ✅ Device code flow (RFC 8628), GitHub Copilot provider, credential storage. Token refresh on each turn. |
 | Interactive fork /settings menu | `fork_selector.rs`, `settings_list.rs`, `settings_selector.rs` | ✅ `/fork` with interactive message selector overlay. `/settings` with SettingsSelector overlay listing all configurable fields. |
 | Settings deep merge | `settings.rs` — `DeepMerge` trait, nested config structs | ✅ Full pi-compatible settings with nested blocks. `ExtensionsConfig` for extension enable/disable. |
 | Auth backend pattern | `src/provider/auth.rs` — `AuthStorageBackend` enum (File/InMemory) | ✅ Lock-based read-modify-write semantics, pi-compatible `AuthStorageBackend` pattern. |
@@ -552,7 +552,7 @@ pub enum CommandResult {
     NewSession, SessionSwitched, SessionInfo, OpenSessionSelector,
     SessionNamed, OpenSettings, ScopedModels, ExportSession,
     ImportSession, CopyLastMessage, ShowChangelog, ForkSession,
-    CloneSession, SessionTree, TrustDecision, Login, Logout,
+    CloneSession, SessionTree, TrustDecision,
     CompactSession, Stop, FollowUp, ExtensionsToggle,
     ...
 }
@@ -908,8 +908,6 @@ Provides a simple text-based display for tool calls and results.
 | `/tree` | `SessionTree` | Navigate session tree |
 | `/session` | `SessionInfo { ... }` | Show session info and stats |
 | `/name <name>` | `SessionNamed { name }` | Set session display name |
-| `/login [provider] [api-key]` | `Login { provider, api_key }` | Configure provider auth |
-| `/logout [provider]` | `Logout { provider }` | Remove provider auth |
 | `/new` | `NewSession` | Clear conversation |
 | `/compact [instructions]` | `CompactSession(Option<String>)` | Manually compact session context with optional custom instructions |
 | `/resume` | `OpenSessionSelector` | Open session selector |
@@ -1019,7 +1017,7 @@ Built via `SystemPromptBuilder`:
 ## Auth (`src/provider/auth.rs`)
 
 Pi-compatible credential store using the `AuthStorageBackend` pattern
-(File / InMemory variants) with file locking and OAuth auto-refresh.
+(File / InMemory variants) with file locking.
 Moved from the old `src/auth.rs` to `src/provider/auth.rs`.
 
 ---
@@ -1043,7 +1041,7 @@ The former monolithic `app.rs` (~5K+ lines) was split into:
 | `handlers.rs` | 620 | Keyboard input handling and event dispatch |
 | `command_handlers.rs` | 651 | Slash command dispatch and result handling |
 | `chat.rs` | 470 | Chat rendering utilities (message layout, scrolling, rendering) |
-| `auth.rs` | 548 | Authentication dialogs and login/logout flows |
+| `auth.rs` | 548 | API-key auth storage and provider credential handling |
 | `agent.rs` | 503 | Agent lifecycle (submission, agent creation, compaction trigger) |
 | `overlays.rs` | 868 | Overlay openers (model selector, settings selector, fork selector, etc.) |
 | `helpers.rs` | 132 | `parse_bang_command()`, `xml_escape()`, `strip_frontmatter()`, skill formatting |
@@ -1171,7 +1169,7 @@ directories containing `main.rhai` (for multi-file namespaced plugins).
 ~/.rab/
 ├── agent/
 │   ├── settings.json          # global settings (pi-compatible nested format)
-│   ├── auth.json              # API keys and OAuth credentials
+│   ├── auth.json              # API keys (api_key entries only)
 │   ├── models.json            # user provider/model overrides (merged with built-in)
 │   ├── SYSTEM.md              # custom system prompt (full override)
 │   ├── APPEND_SYSTEM.md       # appended to system prompt
@@ -1308,9 +1306,9 @@ for details.
 ## Open questions
 
 - **Image paste in TUI** — clipboard integration differs per platform
-  (wl-paste, pbpaste, PowerShell). Kitty protocol covers display; input TBD.
-- **Command deny-list** — bash tool currently runs anything. A deny-list or
-  sandbox (bubblewrap, landlock) should be configurable.
+  (Linux: wl-paste / xclip). Kitty protocol covers display; input TBD.
+- **Command deny-list** — decided: this personal fork has no sandbox or permission
+  layer; the former destructive-command guard was removed deliberately.
 - **Provider fallback** — if the primary provider fails, should rab retry
   with another? yoagent handles basic retry; full fallback chain TBD.
 - **Multi-model cycling** — Ctrl+P model switching uses a scoped-models list.

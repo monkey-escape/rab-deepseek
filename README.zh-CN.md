@@ -19,6 +19,9 @@ rab 使用 [yoagent](https://crates.io/crates/yoagent) 作为核心代理循环�
 模型元数据来自 DeepSeek 官方 `/models` 接口，通过 `rab sync-models --provider deepseek` 同步
 —— 详见下文[生成模型](#-生成模型)。
 
+> **个人分支**：rab-deepseek 是针对 Linux + zsh 的个人分支，只接入直连 DeepSeek 供应商并使用
+> API Key 认证。没有沙箱或权限层，`bash` 按原样执行命令。
+
 ## 功能特性
 
 - **仅 DeepSeek** — 本分支的内置目录只包含直连的 `deepseek` 供应商（`deepseek-flash`、

@@ -1,5 +1,7 @@
 # Steering & Follow-up: rab vs pi — Gap Analysis
 
+> 本文件是与上游 pi 的通用差距分析，仅作参考，不代表本 fork 的路线。
+
 ## What's Aligned (after quick wins in c02f63c)
 
 | Feature | pi | rab | Status |
