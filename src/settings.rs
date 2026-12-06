@@ -545,8 +545,19 @@ impl Settings {
         cwd: &std::path::Path,
     ) -> anyhow::Result<Self> {
         let global = Self::load_file(&global_path)?;
-        let project = Self::load_file(&cwd.join(".rab").join("settings.json")).unwrap_or_default();
+        let project = Self::load_project(cwd);
         Ok(Self::merge(global, project))
+    }
+
+    /// 项目级设置：解析失败时告警后退回默认值，而不是静默忽略。
+    fn load_project(cwd: &std::path::Path) -> Settings {
+        match Self::load_file(&cwd.join(".rab").join("settings.json")) {
+            Ok(settings) => settings,
+            Err(err) => {
+                eprintln!("warning: 项目 .rab/settings.json 解析失败，已忽略：{err}");
+                Settings::default()
+            }
+        }
     }
 
     fn global_path() -> anyhow::Result<PathBuf> {
@@ -697,7 +708,7 @@ impl Settings {
     pub fn reload(&mut self, cwd: &std::path::Path) -> anyhow::Result<()> {
         let global_path = Self::global_path()?;
         let global = Self::load_file(&global_path)?;
-        let project = Self::load_file(&cwd.join(".rab").join("settings.json")).unwrap_or_default();
+        let project = Self::load_project(cwd);
         let merged = Self::merge(global, project);
         // Copy all fields from merged into self
         *self = merged;
@@ -825,7 +836,32 @@ fn compute_merged_content(
     let mut current: serde_json::Value = if path.exists() {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
-        serde_json::from_str(&content).unwrap_or(serde_json::Value::Object(serde_json::Map::new()))
+        match serde_json::from_str(&content) {
+            Ok(value) => value,
+            Err(err) => {
+                // 损坏文件先备份再写入：既不丢用户手写内容，也不让保存操作
+                // 直接失败（保留可回滚副本）。
+                let file_name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "settings.json".to_string());
+                let backup = path.with_file_name(format!(
+                    "{file_name}.bak-{}",
+                    chrono::Local::now().format("%Y%m%d%H%M%S")
+                ));
+                std::fs::copy(path, &backup).with_context(|| {
+                    format!(
+                        "现有配置不是合法 JSON（{err}），备份到 {} 失败",
+                        backup.display()
+                    )
+                })?;
+                eprintln!(
+                    "warning: 现有配置不是合法 JSON（{err}），已备份到 {}；本次只写入修改项",
+                    backup.display()
+                );
+                serde_json::Value::Object(serde_json::Map::new())
+            }
+        }
     } else {
         serde_json::Value::Object(serde_json::Map::new())
     };
@@ -963,6 +999,52 @@ mod tests {
         assert_eq!(loaded.collapse_tool_output, Some(false));
         assert_eq!(loaded.default_thinking_level.as_deref(), Some("medium"));
 
+        cleanup(&path);
+    }
+
+    /// 现有配置文件损坏时必须先备份再写入，不得静默丢失用户手写内容。
+    #[test]
+    fn test_save_backs_up_corrupt_file() {
+        let path = tmp_path("corrupt_save.json");
+        cleanup(&path);
+        for entry in fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("rab_settings_test_corrupt_save.json.bak-")
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let corrupt = "{ \"web\": { ";
+        fs::write(&path, corrupt).unwrap();
+
+        let mut settings = Settings::default();
+        settings.set_default_thinking_level(Some("high".into()));
+        settings.save_to(path.clone()).unwrap();
+
+        // 损坏文件被备份为 `<file>.bak-<时间>`，内容原样保留。
+        let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let backup_dir = path.parent().unwrap();
+        let backup = fs::read_dir(backup_dir)
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{file_name}.bak-"))
+            })
+            .expect("corrupt settings should be backed up");
+        assert_eq!(fs::read_to_string(backup.path()).unwrap(), corrupt);
+
+        // 新文件合法且只含本次修改项。
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(json["defaultThinkingLevel"], "high");
+        assert_eq!(settings.modified_fields.len(), 0);
+
+        let _ = fs::remove_file(backup.path());
         cleanup(&path);
     }
 
