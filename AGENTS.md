@@ -99,9 +99,8 @@
 - Limits are 2000 lines / 50KB by default (grep lines 500 chars); whichever limit is hit first wins, and normal lines are never cut in half.
 
 ## Bash safety
-- `bash` runs a built-in guard (`deny_destructive_command`) before execution. It blocks: recursive forced removal of `/`, `/*`, `~`, `$HOME`; `mkfs*` on `/dev/*`; `dd` with `of=/dev/*`; `chmod -R 777 /`; and `git push --force`/`-f` to `main`/`master` (`--force-with-lease` is allowed).
-- The guard peels `VAR=value`, `sudo`, `env`, `command`/`exec`/`nohup`/`time`, `timeout`, and `nice`/`ionice`/`stdbuf` prefixes, then matches per `&&`/`||`/`;`/`|` segment. It does not parse subshells, backticks, or `&`.
-- Keep this list narrow: it is a safety net against accidental LLM commands, not a permission system. Do not grow it into an allow/ask/deny engine.
+- This personal fork has no sandbox, permission engine, or destructive-command guard: `bash` executes commands as given. The former `deny_destructive_command` net was removed deliberately.
+- Do not reintroduce an allow/ask/deny permission layer or a command blocklist unless explicitly asked.
 
 ## Background tasks, doctor, stop gate
 - `bash` accepts `background: true` and returns a task ID immediately. Background output is memory-only (last 256 KiB per task, at most 32 retained tasks), never persisted; `task_output` reads it (optional `timeout_ms`, capped at 1 hour) and `task_kill` sends SIGTERM to the process group. All background tasks are killed on TUI exit and at the end of print mode.
