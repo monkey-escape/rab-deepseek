@@ -295,12 +295,20 @@ impl Extension for RhaiPluginExtension {
             .map(|h| {
                 let before: Option<BeforeHook> = h.before.clone().map(|fn_ptr| {
                     let fn_ptr = Arc::new(fn_ptr);
-                    make_before_hook(fn_ptr, inner.clone())
+                    make_before_hook(
+                        fn_ptr,
+                        inner.clone(),
+                        format!("{}.{}.before", self.name, h.tool_name),
+                    )
                 });
 
                 let after: Option<AfterHook> = h.after.clone().map(|fn_ptr| {
                     let fn_ptr = Arc::new(fn_ptr);
-                    make_after_hook(fn_ptr, inner.clone())
+                    make_after_hook(
+                        fn_ptr,
+                        inner.clone(),
+                        format!("{}.{}.after", self.name, h.tool_name),
+                    )
                 });
 
                 HookRegistration {
@@ -317,9 +325,12 @@ impl Extension for RhaiPluginExtension {
         self.stop_hooks_data
             .iter()
             .enumerate()
-            .map(|(i, fn_ptr)| StopHookRegistration {
-                name: Cow::Owned(format!("{}.stop[{}]", self.name, i)),
-                hook: make_stop_hook(Arc::new(fn_ptr.clone()), inner.clone()),
+            .map(|(i, fn_ptr)| {
+                let name = format!("{}.stop[{}]", self.name, i);
+                StopHookRegistration {
+                    name: Cow::Owned(name.clone()),
+                    hook: make_stop_hook(Arc::new(fn_ptr.clone()), inner.clone(), name),
+                }
             })
             .collect()
     }
@@ -334,7 +345,10 @@ impl Extension for RhaiPluginExtension {
 /// Wraps a Rhai `FnPtr` and its `EngineAst` so hook closures can be
 /// `Send + Sync`. With Rhai's `sync` feature, `FnPtr` is thread-safe,
 /// but the compiler may not infer this for complex nested types.
-struct RhaiHookFn(Arc<FnPtr>, Arc<EngineAst>);
+///
+/// 第三个字段是日志用标签（`<插件>.<工具>.before/after` 或 `<插件>.stop[i]`），
+/// 脚本执行失败时用它定位具体 hook。
+struct RhaiHookFn(Arc<FnPtr>, Arc<EngineAst>, String);
 
 // SAFETY: FnPtr is Send+Sync when Rhai's `sync` feature is enabled
 // (all internal types: ImmutableString, Dynamic via Arc, etc. are Send+Sync).
@@ -346,11 +360,24 @@ impl RhaiHookFn {
     /// 调用脚本里的 stop 闸门。返回非空字符串即「阻止结束 + 继续指令」；
     /// 也接受 `#{ block: true, reason: "…" }` 形式。
     fn call_stop(&self, ctx: &StopContext) -> Option<String> {
-        let ctx_dynamic = rhai::serde::to_dynamic(ctx).ok()?;
-        let result: Dynamic = self
-            .0
-            .call::<Dynamic>(&self.1.engine, &self.1.ast, (ctx_dynamic,))
-            .ok()?;
+        let ctx_dynamic = match rhai::serde::to_dynamic(ctx) {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(hook = %self.2, error = %err, "Rhai stop hook 参数转换失败，已跳过");
+                return None;
+            }
+        };
+        let result: Dynamic =
+            match self
+                .0
+                .call::<Dynamic>(&self.1.engine, &self.1.ast, (ctx_dynamic,))
+            {
+                Ok(value) => value,
+                Err(err) => {
+                    tracing::warn!(hook = %self.2, error = %err, "Rhai stop hook 执行失败，已跳过");
+                    return None;
+                }
+            };
         if let Ok(text) = result.clone().into_string() {
             let text = text.trim().to_string();
             return (!text.is_empty()).then_some(text);
@@ -372,11 +399,24 @@ impl RhaiHookFn {
     }
 
     fn call_before(&self, args: &serde_json::Value) -> Option<BeforeToolCallResult> {
-        let args_dynamic = rhai::serde::to_dynamic(args).ok()?;
-        let result: Dynamic = self
-            .0
-            .call::<Dynamic>(&self.1.engine, &self.1.ast, (args_dynamic,))
-            .ok()?;
+        let args_dynamic = match rhai::serde::to_dynamic(args) {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(hook = %self.2, error = %err, "Rhai before hook 参数转换失败，已跳过");
+                return None;
+            }
+        };
+        let result: Dynamic = match self.0.call::<Dynamic>(
+            &self.1.engine,
+            &self.1.ast,
+            (args_dynamic,),
+        ) {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(hook = %self.2, error = %err, "Rhai before hook 执行失败，已跳过");
+                return None;
+            }
+        };
         let map = result.as_map_ref().ok()?;
         let blocked = map
             .get("block")
@@ -418,10 +458,13 @@ impl RhaiHookFn {
                 .collect(),
         );
         let args = (result_dynamic, rhai::Dynamic::from_bool(is_error));
-        let response: Dynamic = self
-            .0
-            .call::<Dynamic>(&self.1.engine, &self.1.ast, args)
-            .ok()?;
+        let response: Dynamic = match self.0.call::<Dynamic>(&self.1.engine, &self.1.ast, args) {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(hook = %self.2, error = %err, "Rhai after hook 执行失败，已跳过");
+                return None;
+            }
+        };
         let map = response.as_map_ref().ok()?;
         let mut out = AfterToolCallResult {
             content: None,
@@ -441,28 +484,32 @@ impl RhaiHookFn {
 }
 
 /// Create a `BeforeHook` from a Rhai `FnPtr` and engine.
-fn make_before_hook(fn_ptr: Arc<FnPtr>, inner: Arc<EngineAst>) -> BeforeHook {
+fn make_before_hook(fn_ptr: Arc<FnPtr>, inner: Arc<EngineAst>, label: String) -> BeforeHook {
     Arc::new(
         move |args: &serde_json::Value| -> Option<BeforeToolCallResult> {
-            let handler = RhaiHookFn(fn_ptr.clone(), inner.clone());
+            let handler = RhaiHookFn(fn_ptr.clone(), inner.clone(), label.clone());
             handler.call_before(args)
         },
     )
 }
 
 /// Create a stop-gate hook from a Rhai `FnPtr` and engine.
-fn make_stop_hook(fn_ptr: Arc<FnPtr>, inner: Arc<EngineAst>) -> crate::extension::StopHook {
+fn make_stop_hook(
+    fn_ptr: Arc<FnPtr>,
+    inner: Arc<EngineAst>,
+    label: String,
+) -> crate::extension::StopHook {
     Arc::new(move |ctx: &StopContext| -> Option<String> {
-        let handler = RhaiHookFn(fn_ptr.clone(), inner.clone());
+        let handler = RhaiHookFn(fn_ptr.clone(), inner.clone(), label.clone());
         handler.call_stop(ctx)
     })
 }
 
 /// Create an `AfterHook` from a Rhai `FnPtr` and engine.
-fn make_after_hook(fn_ptr: Arc<FnPtr>, inner: Arc<EngineAst>) -> AfterHook {
+fn make_after_hook(fn_ptr: Arc<FnPtr>, inner: Arc<EngineAst>, label: String) -> AfterHook {
     Arc::new(
         move |result: &yoagent::types::ToolResult, is_error: bool| -> Option<AfterToolCallResult> {
-            let handler = RhaiHookFn(fn_ptr.clone(), inner.clone());
+            let handler = RhaiHookFn(fn_ptr.clone(), inner.clone(), label.clone());
             handler.call_after(result, is_error)
         },
     )
