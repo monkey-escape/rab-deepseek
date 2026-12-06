@@ -180,6 +180,10 @@ pub struct CompactionSettings {
     pub mode: CompactionMode,
     /// 二次压缩的最小收益比例；0 表示不检查。
     pub min_reduction_ratio: f64,
+    /// 上下文溢出时是否自动压缩并重发本轮。
+    pub overflow_recovery: bool,
+    /// 每个用户回合最多自动恢复次数（0 等同关闭）。
+    pub overflow_retry_limit: u32,
 }
 
 impl Default for CompactionSettings {
@@ -190,6 +194,8 @@ impl Default for CompactionSettings {
             keep_recent_tokens: 20_000,
             mode: CompactionMode::Summary,
             min_reduction_ratio: 0.10,
+            overflow_recovery: true,
+            overflow_retry_limit: 1,
         }
     }
 }

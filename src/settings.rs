@@ -29,6 +29,15 @@ pub struct CompactionConfig {
     /// 二次压缩的最小收益比例（默认 0.10）；低于该比例跳过。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_reduction_ratio: Option<f64>,
+
+    /// 上下文溢出时是否自动压缩并重发本轮（默认 `true`）。
+    /// 关闭后溢出错误直接展示给用户，仍需手动 `/compact`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_recovery: Option<bool>,
+
+    /// 每个用户回合最多自动恢复次数（默认 `1`，`0` 等同关闭）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_retry_limit: Option<u32>,
 }
 
 /// Terminal display settings (pi's `terminal` block).
@@ -155,6 +164,8 @@ impl_deep_merge!(CompactionConfig, {
     keep_recent_tokens => merge_opt,
     mode => merge_opt,
     min_reduction_ratio => merge_opt,
+    overflow_recovery => merge_opt,
+    overflow_retry_limit => merge_opt,
 });
 
 impl_deep_merge!(TerminalConfig, {
@@ -1047,6 +1058,15 @@ mod tests {
         assert_eq!(merged.hide_thinking, Some(false));
         assert_eq!(merged.default_thinking_level.as_deref(), Some("high"));
         assert!(merged.modified_fields.is_empty());
+    }
+
+    #[test]
+    fn test_compaction_overflow_recovery_config() {
+        let json = r#"{"compaction":{"overflowRecovery":false,"overflowRetryLimit":2}}"#;
+        let loaded: Settings = serde_json::from_str(json).unwrap();
+        let compaction = loaded.compaction.expect("compaction block");
+        assert_eq!(compaction.overflow_recovery, Some(false));
+        assert_eq!(compaction.overflow_retry_limit, Some(2));
     }
 
     #[test]

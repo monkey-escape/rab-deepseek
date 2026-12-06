@@ -231,11 +231,15 @@ pub async fn start_agent_loop(
         return;
     }
 
-    // 真实用户回合重置闸门计数；闸门自身的续跑不重置（否则会无限循环）。
+    // 真实用户回合重置闸门与溢出恢复计数；闸门/溢出重试的续跑不重置
+    // （否则会无限循环）。
     if app.stop_gate_submission {
         app.stop_gate_submission = false;
+    } else if app.overflow_retry_submission {
+        app.overflow_retry_submission = false;
     } else {
         app.stop_gate_retries = 0;
+        app.overflow_recoveries = 0;
     }
 
     // 图片附件随本轮发送：先加载并校验能力，失败时不启动本轮。
@@ -520,6 +524,57 @@ pub async fn handle_compact_command(app: &mut App, custom_instructions: Option<S
             app.status_text = None;
             show_status(app, format!("压缩失败：{}", e));
         }
+    }
+}
+
+/// 上下文溢出恢复：LLM 压缩后重发本轮的用戶输入。
+///
+/// 只在 `check_overflow_compact` 成功且能定位到本轮 user 消息时重发；
+/// `compaction.overflowRecovery` / `overflowRetryLimit` 决定是否自动恢复以及次数。
+pub async fn handle_overflow_recovery(app: &mut App) {
+    if app.session.is_none() {
+        return;
+    }
+
+    // 压缩会重写历史，先把本轮用户输入取出来。
+    let last_user = app.session.as_ref().and_then(|s| {
+        s.session()
+            .build_context()
+            .messages
+            .iter()
+            .rev()
+            .find_map(|msg| match msg {
+                yoagent::types::AgentMessage::Llm(yoagent::types::Message::User {
+                    content,
+                    ..
+                }) => {
+                    let text = crate::agent::types::content_text(content);
+                    (!text.trim().is_empty()).then_some(text)
+                }
+                _ => None,
+            })
+    });
+
+    // 溢出恢复会重写历史，随后的阈值压缩没有必要再跑一次。
+    app.pending_auto_compact = false;
+
+    let agent_session = app.session.as_mut().unwrap();
+    match agent_session.check_overflow_compact(true).await {
+        Ok(true) => {
+            app.rebuild_from_session_context();
+            if let Some(text) = last_user {
+                show_status(app, "上下文已压缩，正在重试…".to_string());
+                app.pending_submit = Some(text);
+                app.overflow_retry_submission = true;
+            } else {
+                show_status(app, "上下文已压缩，请重新发送上一条消息。".to_string());
+            }
+        }
+        Ok(false) => show_status(
+            app,
+            "上下文溢出，且没有可压缩的历史；请 /compact 或新开会话。".to_string(),
+        ),
+        Err(e) => show_status(app, format!("溢出恢复失败：{e}")),
     }
 }
 

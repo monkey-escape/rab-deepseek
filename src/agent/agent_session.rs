@@ -6,7 +6,7 @@ pub use crate::agent::compaction::CompactionResult;
 pub use crate::agent::compaction::CompactionSettings;
 use crate::agent::session::MessageCost;
 use crate::agent::session::Session;
-use crate::agent::types::{message_text, user_message};
+use crate::agent::types::{message_error, message_text, user_message};
 use crate::provider::ProviderRegistry;
 use yoagent::types::{AgentMessage, Content, Message};
 
@@ -225,6 +225,12 @@ impl AgentSession {
         if let Some(ratio) = config.min_reduction_ratio {
             self.compaction_settings.min_reduction_ratio = ratio.clamp(0.0, 1.0);
         }
+        if let Some(enabled) = config.overflow_recovery {
+            self.compaction_settings.overflow_recovery = enabled;
+        }
+        if let Some(limit) = config.overflow_retry_limit {
+            self.compaction_settings.overflow_retry_limit = limit;
+        }
     }
 
     /// Enable or disable auto-compaction.
@@ -301,8 +307,15 @@ impl AgentSession {
 
     /// Check if a provider error indicates context overflow.
     /// Matches pi's context overflow detection patterns.
+    ///
+    /// provider 的错误文本存放在 assistant 消息的 `error_message` 字段里，
+    /// 不一定出现在 `content` 中，两者必须一起检查。
     pub fn is_context_overflow_error(msg: &AgentMessage) -> bool {
-        let text = message_text(msg);
+        let mut text = message_text(msg);
+        if let Some(err) = message_error(msg) {
+            text.push('\n');
+            text.push_str(err);
+        }
         let lower = text.to_lowercase();
         lower.contains("413")
             || lower.contains("request_too_large")
@@ -975,5 +988,54 @@ impl AgentSession {
     /// Set the session_dir after construction (for cases where it wasn't known initially).
     pub fn set_session_dir(&mut self, session_dir: PathBuf) {
         self.session_dir = Some(session_dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yoagent::types::Usage;
+
+    fn assistant_error(message: &str) -> AgentMessage {
+        AgentMessage::Llm(
+            Message::assistant(
+                vec![],
+                yoagent::types::StopReason::Error,
+                "deepseek-flash",
+                "deepseek",
+                Usage::default(),
+            )
+            .with_error_message(message),
+        )
+    }
+
+    /// provider 的错误文本在 `error_message` 里，不在 `content` 中。
+    #[test]
+    fn detects_overflow_from_error_message() {
+        assert!(AgentSession::is_context_overflow_error(&assistant_error(
+            "HTTP 413: request_too_large"
+        )));
+        assert!(AgentSession::is_context_overflow_error(&assistant_error(
+            "prompt too long: maximum context length is 1048576 tokens"
+        )));
+        assert!(!AgentSession::is_context_overflow_error(&assistant_error(
+            "HTTP 401: unauthorized"
+        )));
+    }
+
+    /// 溢出恢复的开关与次数来自设置（默认开启、最多 1 次）。
+    #[test]
+    fn applies_overflow_recovery_config() {
+        let mut session = AgentSession::in_memory(Path::new("/tmp"));
+        assert!(session.compaction_settings().overflow_recovery);
+        assert_eq!(session.compaction_settings().overflow_retry_limit, 1);
+
+        session.apply_compaction_config(&crate::settings::CompactionConfig {
+            overflow_recovery: Some(false),
+            overflow_retry_limit: Some(3),
+            ..Default::default()
+        });
+        assert!(!session.compaction_settings().overflow_recovery);
+        assert_eq!(session.compaction_settings().overflow_retry_limit, 3);
     }
 }

@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 
 use super::agent::handle_auto_compact;
 use super::agent::handle_compact_command;
+use super::agent::handle_overflow_recovery;
 use super::agent::start_agent_loop;
 use super::chat::chat_add;
 use super::chat::rebuild_chat_from_messages;
@@ -255,6 +256,12 @@ pub struct App {
     pub stop_gate_submission: bool,
     /// 用户主动停止（/stop、Ctrl+C）时置位，抑制本轮 stop 闸门。
     pub suppress_stop_gate: bool,
+    /// 本轮因上下文溢出失败，主循环待执行“压缩 + 重发”。
+    pub pending_overflow_compact: bool,
+    /// 本用户回合已执行的溢出恢复次数（与 `overflowRetryLimit` 比较）。
+    pub overflow_recoveries: u32,
+    /// 当前 `pending_submit` 是否来自溢出恢复（避免误重置恢复计数）。
+    pub overflow_retry_submission: bool,
 }
 
 impl App {
@@ -570,6 +577,9 @@ impl App {
             stop_gate_retries: 0,
             stop_gate_submission: false,
             suppress_stop_gate: false,
+            pending_overflow_compact: false,
+            overflow_recoveries: 0,
+            overflow_retry_submission: false,
         };
 
         // Set resource data on header (pi-style loaded resources display)
@@ -625,6 +635,9 @@ impl App {
         self.pending_submit = None;
         self.pending_preloaded_msgs = None;
         self.saved_queued_msgs.clear();
+        self.pending_overflow_compact = false;
+        self.overflow_recoveries = 0;
+        self.overflow_retry_submission = false;
         self.stop_requested.store(false, Ordering::Relaxed);
     }
 
@@ -1164,6 +1177,13 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
         // Handle pending manual compaction (async)
         if let Some(custom_instructions) = app.pending_compact.take() {
             handle_compact_command(&mut app, custom_instructions).await;
+            dirty = true;
+        }
+
+        // 上下文溢出：先压缩再重发本轮，而不是把错误直接展示给用户。
+        if app.pending_overflow_compact {
+            app.pending_overflow_compact = false;
+            handle_overflow_recovery(&mut app).await;
             dirty = true;
         }
 

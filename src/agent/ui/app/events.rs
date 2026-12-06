@@ -260,6 +260,32 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
                 }) = msg.as_llm()
                     && stop_reason != &yoagent::types::StopReason::ToolUse
                 {
+                    if crate::agent::AgentSession::is_context_overflow_error(msg) {
+                        // 自动恢复受 `compaction.overflowRecovery` 与
+                        // `compaction.overflowRetryLimit` 控制。
+                        let (enabled, limit) = app
+                            .session
+                            .as_ref()
+                            .map(|s| {
+                                (
+                                    s.compaction_settings().overflow_recovery,
+                                    s.compaction_settings().overflow_retry_limit,
+                                )
+                            })
+                            .unwrap_or((false, 0));
+                        if !enabled || app.overflow_recoveries >= limit {
+                            super::show_status(
+                                app,
+                                "上下文溢出：自动恢复已关闭或已达上限，请 /compact 或新开会话。"
+                                    .to_string(),
+                            );
+                        } else {
+                            app.overflow_recoveries += 1;
+                            app.pending_overflow_compact = true;
+                            super::show_status(app, "上下文溢出，正在压缩后重试…".to_string());
+                        }
+                        break;
+                    }
                     if let Some(err) = error_message {
                         super::show_status(
                             app,

@@ -176,7 +176,7 @@ pub async fn run_print_mode(
             agent.prompt_messages_with_sender(msgs, yo_tx.clone()).await;
         }
     });
-    let _ = req_tx.send(vec![agent_message]);
+    let _ = req_tx.send(vec![agent_message.clone()]);
 
     // 用户消息由 `agent_session.on_agent_event` 在 `MessageEnd` 时持久化（与 TUI
     // 一致）。这里不能再 append 一次：Agent 会为每条 prompt 消息发出 MessageEnd，
@@ -196,273 +196,333 @@ pub async fn run_print_mode(
     // stop 闸门连续续跑次数（上限，防止死循环）。
     let mut gate_continuations: u32 = 0;
 
+    // 溢出恢复的次数与开关来自 `compaction.overflowRecovery` /
+    // `overflowRetryLimit`（TUI 共用同一配置）。
+    let (overflow_recovery, overflow_retry_limit) = {
+        let settings = agent_session.compaction_settings();
+        (settings.overflow_recovery, settings.overflow_retry_limit)
+    };
+    let mut overflow_retries: u32 = 0;
+
     // Process events from yoagent with a timeout.
-    loop {
-        let event = tokio::time::timeout(PRINT_MODE_TIMEOUT, yo_rx.recv()).await;
+    'turns: loop {
+        let mut overflow_detected = false;
+        loop {
+            let event = tokio::time::timeout(PRINT_MODE_TIMEOUT, yo_rx.recv()).await;
 
-        let event = match event {
-            Ok(Some(event)) => event,
-            Ok(None) => break,
-            Err(_) => {
-                agent_handle.abort();
-                let timeout_msg = "print 模式超时（120 秒）——供应商可能已无响应。";
-                eprintln!(
-                    "{}{}",
-                    colored::Colorize::red("✗ "),
-                    colored::Colorize::red(timeout_msg)
-                );
-                report.error = Some(timeout_msg.to_string());
-                break;
-            }
-        };
-
-        agent_session.on_agent_event(&event);
-
-        match &event {
-            yoagent::types::AgentEvent::MessageUpdate { delta, .. } => {
-                use yoagent::types::StreamDelta;
-                match delta {
-                    StreamDelta::Text { delta } => {
-                        if json_output {
-                            report.text.push_str(delta);
-                        } else {
-                            print!("{}", delta);
-                            let _ = std::io::stdout().flush();
-                        }
-                    }
-                    StreamDelta::Thinking { delta } => {
-                        if !thinking_prefix_printed {
-                            eprint!("{}", colored::Colorize::dimmed("… "));
-                            thinking_prefix_printed = true;
-                        }
-                        eprint!("{}", colored::Colorize::dimmed(delta.as_str()));
-                        let _ = std::io::stderr().flush();
-                        if json_output {
-                            report.thinking.push_str(delta);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            yoagent::types::AgentEvent::ToolExecutionStart {
-                tool_call_id,
-                tool_name,
-                args,
-            } => {
-                eprintln!(
-                    "\n{} {} {}",
-                    colored::Colorize::dimmed("⚙"),
-                    colored::Colorize::bold(tool_name.as_str()),
-                    colored::Colorize::dimmed(
-                        serde_json::to_string(args).unwrap_or_default().as_str()
-                    )
-                );
-                thinking_prefix_printed = false;
-                if json_output {
-                    tool_starts.insert(tool_call_id.clone(), Instant::now());
-                    report.tools.push(ToolRecord {
-                        id: tool_call_id.clone(),
-                        name: tool_name.clone(),
-                        ok: None,
-                        error: None,
-                        duration_ms: None,
-                    });
-                }
-            }
-            yoagent::types::AgentEvent::ToolExecutionEnd {
-                tool_call_id,
-                result,
-                is_error,
-                ..
-            } => {
-                let content: String = result
-                    .content
-                    .iter()
-                    .filter_map(|c| {
-                        if let yoagent::types::Content::Text { text } = c {
-                            Some(text.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("");
-                if *is_error {
+            let event = match event {
+                Ok(Some(event)) => event,
+                Ok(None) => break,
+                Err(_) => {
+                    agent_handle.abort();
+                    let timeout_msg = "print 模式超时（120 秒）——供应商可能已无响应。";
                     eprintln!(
-                        "{} {}",
-                        colored::Colorize::red("✗"),
-                        colored::Colorize::red(content.as_str())
+                        "{}{}",
+                        colored::Colorize::red("✗ "),
+                        colored::Colorize::red(timeout_msg)
                     );
-                } else {
-                    let truncated: String = content.chars().take(500).collect();
-                    eprintln!(
-                        "{} {}",
-                        colored::Colorize::dimmed("✓"),
-                        colored::Colorize::dimmed(truncated.as_str())
-                    );
-                    if content.chars().count() > 500 {
-                        eprintln!("{}", colored::Colorize::dimmed("…（已截断）"));
+                    report.error = Some(timeout_msg.to_string());
+                    break;
+                }
+            };
+
+            agent_session.on_agent_event(&event);
+
+            match &event {
+                yoagent::types::AgentEvent::MessageUpdate { delta, .. } => {
+                    use yoagent::types::StreamDelta;
+                    match delta {
+                        StreamDelta::Text { delta } => {
+                            if json_output {
+                                report.text.push_str(delta);
+                            } else {
+                                print!("{}", delta);
+                                let _ = std::io::stdout().flush();
+                            }
+                        }
+                        StreamDelta::Thinking { delta } => {
+                            if !thinking_prefix_printed {
+                                eprint!("{}", colored::Colorize::dimmed("… "));
+                                thinking_prefix_printed = true;
+                            }
+                            eprint!("{}", colored::Colorize::dimmed(delta.as_str()));
+                            let _ = std::io::stderr().flush();
+                            if json_output {
+                                report.thinking.push_str(delta);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                if json_output
-                    && let Some(start) = tool_starts.remove(tool_call_id)
-                    && let Some(record) = report
-                        .tools
-                        .iter_mut()
-                        .rev()
-                        .find(|t| t.id == *tool_call_id)
-                {
-                    record.ok = Some(!*is_error);
-                    record.duration_ms = Some(start.elapsed().as_millis() as u64);
+                yoagent::types::AgentEvent::ToolExecutionStart {
+                    tool_call_id,
+                    tool_name,
+                    args,
+                } => {
+                    eprintln!(
+                        "\n{} {} {}",
+                        colored::Colorize::dimmed("⚙"),
+                        colored::Colorize::bold(tool_name.as_str()),
+                        colored::Colorize::dimmed(
+                            serde_json::to_string(args).unwrap_or_default().as_str()
+                        )
+                    );
+                    thinking_prefix_printed = false;
+                    if json_output {
+                        tool_starts.insert(tool_call_id.clone(), Instant::now());
+                        report.tools.push(ToolRecord {
+                            id: tool_call_id.clone(),
+                            name: tool_name.clone(),
+                            ok: None,
+                            error: None,
+                            duration_ms: None,
+                        });
+                    }
+                }
+                yoagent::types::AgentEvent::ToolExecutionEnd {
+                    tool_call_id,
+                    result,
+                    is_error,
+                    ..
+                } => {
+                    let content: String = result
+                        .content
+                        .iter()
+                        .filter_map(|c| {
+                            if let yoagent::types::Content::Text { text } = c {
+                                Some(text.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("");
                     if *is_error {
-                        record.error = Some(content.clone());
+                        eprintln!(
+                            "{} {}",
+                            colored::Colorize::red("✗"),
+                            colored::Colorize::red(content.as_str())
+                        );
+                    } else {
+                        let truncated: String = content.chars().take(500).collect();
+                        eprintln!(
+                            "{} {}",
+                            colored::Colorize::dimmed("✓"),
+                            colored::Colorize::dimmed(truncated.as_str())
+                        );
+                        if content.chars().count() > 500 {
+                            eprintln!("{}", colored::Colorize::dimmed("…（已截断）"));
+                        }
+                    }
+                    if json_output
+                        && let Some(start) = tool_starts.remove(tool_call_id)
+                        && let Some(record) = report
+                            .tools
+                            .iter_mut()
+                            .rev()
+                            .find(|t| t.id == *tool_call_id)
+                    {
+                        record.ok = Some(!*is_error);
+                        record.duration_ms = Some(start.elapsed().as_millis() as u64);
+                        if *is_error {
+                            record.error = Some(content.clone());
+                        }
                     }
                 }
-            }
-            yoagent::types::AgentEvent::ProgressMessage {
-                text, tool_name, ..
-            } => {
-                if tool_name.is_empty() {
-                    eprint!("{}", text);
-                    let _ = std::io::stderr().flush();
-                } else if json_output {
-                    // Keep stdout clean for the JSON result object.
-                    eprintln!("{}", text);
-                } else {
-                    print!("{}", text);
-                    let _ = std::io::stdout().flush();
+                yoagent::types::AgentEvent::ProgressMessage {
+                    text, tool_name, ..
+                } => {
+                    if tool_name.is_empty() {
+                        eprint!("{}", text);
+                        let _ = std::io::stderr().flush();
+                    } else if json_output {
+                        // Keep stdout clean for the JSON result object.
+                        eprintln!("{}", text);
+                    } else {
+                        print!("{}", text);
+                        let _ = std::io::stdout().flush();
+                    }
                 }
-            }
-            yoagent::types::AgentEvent::AgentEnd { messages } => {
-                // Provider errors that exhaust retries may only surface on
-                // the final assistant message here (no MessageEnd error was
-                // printed): scan like the TUI does instead of swallowing it.
-                if !error_reported {
-                    for msg in messages.iter().rev() {
-                        if let Some(err) = crate::agent::types::message_error(msg) {
-                            let text = crate::agent::types::humanize_provider_error(err);
+                yoagent::types::AgentEvent::AgentEnd { messages } => {
+                    // Provider errors that exhaust retries may only surface on
+                    // the final assistant message here (no MessageEnd error was
+                    // printed): scan like the TUI does instead of swallowing it.
+                    if !error_reported {
+                        for msg in messages.iter().rev() {
+                            if let Some(err) = crate::agent::types::message_error(msg) {
+                                if crate::agent::AgentSession::is_context_overflow_error(msg) {
+                                    overflow_detected = true;
+                                    error_reported = true;
+                                    break;
+                                }
+                                let text = crate::agent::types::humanize_provider_error(err);
+                                eprintln!(
+                                    "{}{}",
+                                    colored::Colorize::red("✗ "),
+                                    colored::Colorize::red(text.as_str())
+                                );
+                                report.error = Some(text);
+                                error_reported = true;
+                                break;
+                            }
+                        }
+                    }
+                    eprintln!();
+
+                    // Stop 闸门：扩展要求继续时，把原因作为新用户消息再跑一回合。
+                    // 供应商错误时不触发，避免在错误之上继续追加。
+                    let mut continuation_requested = false;
+                    if !error_reported {
+                        let mut last_text = String::new();
+                        let mut stop_reason = String::new();
+                        for msg in messages.iter().rev() {
+                            if let Some(yoagent::types::Message::Assistant {
+                                stop_reason: reason,
+                                ..
+                            }) = msg.as_llm()
+                            {
+                                last_text = crate::agent::types::message_text(msg);
+                                stop_reason = format!("{reason:?}");
+                                break;
+                            }
+                        }
+                        let ctx = crate::extension::StopContext {
+                            last_assistant_text: last_text,
+                            stop_reason,
+                            continuation_count: gate_continuations,
+                        };
+                        if let Some((hook, reason)) = crate::extension::run_stop_hooks(&ctx) {
+                            const MAX_CONTINUATIONS: u32 = 8;
+                            if gate_continuations < MAX_CONTINUATIONS {
+                                gate_continuations += 1;
+                                eprintln!(
+                                    "{} 停止闸门「{}」未放行，继续…",
+                                    colored::Colorize::dimmed("↻"),
+                                    hook
+                                );
+                                let msg = AgentMessage::Llm(
+                                    crate::agent::types::user_message_with_images(&reason, &[]),
+                                );
+                                let _ = req_tx.send(vec![msg]);
+                                continuation_requested = true;
+                            } else {
+                                eprintln!(
+                                    "{} 停止闸门「{}」连续 {} 次未放行，允许本轮结束。",
+                                    colored::Colorize::yellow("!"),
+                                    hook,
+                                    MAX_CONTINUATIONS
+                                );
+                            }
+                        }
+                    }
+
+                    // Agent 每轮结束时只发一次 AgentEnd：除停止闸门要求续跑外，
+                    // 本轮到此为止。继续等事件只会白等到空闲超时（默认 120 秒）。
+                    if !continuation_requested {
+                        break;
+                    }
+                }
+                yoagent::types::AgentEvent::MessageEnd { message } => {
+                    if let Some(err) = crate::agent::types::message_error(message) {
+                        if crate::agent::AgentSession::is_context_overflow_error(message) {
+                            overflow_detected = true;
+                            error_reported = true;
+                            eprintln!(
+                                "{} 上下文溢出，准备压缩后重试…",
+                                colored::Colorize::yellow("!")
+                            );
+                        } else {
+                            let msg = if err.is_empty() {
+                                "供应商错误：助手遇到问题并已停止。".to_string()
+                            } else {
+                                crate::agent::types::humanize_provider_error(err)
+                            };
                             eprintln!(
                                 "{}{}",
                                 colored::Colorize::red("✗ "),
-                                colored::Colorize::red(text.as_str())
+                                colored::Colorize::red(msg.as_str())
                             );
-                            report.error = Some(text);
                             error_reported = true;
-                            break;
+                            report.error = Some(msg);
                         }
-                    }
-                }
-                eprintln!();
-
-                // Stop 闸门：扩展要求继续时，把原因作为新用户消息再跑一回合。
-                // 供应商错误时不触发，避免在错误之上继续追加。
-                let mut continuation_requested = false;
-                if !error_reported {
-                    let mut last_text = String::new();
-                    let mut stop_reason = String::new();
-                    for msg in messages.iter().rev() {
-                        if let Some(yoagent::types::Message::Assistant {
-                            stop_reason: reason,
-                            ..
-                        }) = msg.as_llm()
-                        {
-                            last_text = crate::agent::types::message_text(msg);
-                            stop_reason = format!("{reason:?}");
-                            break;
-                        }
-                    }
-                    let ctx = crate::extension::StopContext {
-                        last_assistant_text: last_text,
-                        stop_reason,
-                        continuation_count: gate_continuations,
-                    };
-                    if let Some((hook, reason)) = crate::extension::run_stop_hooks(&ctx) {
-                        const MAX_CONTINUATIONS: u32 = 8;
-                        if gate_continuations < MAX_CONTINUATIONS {
-                            gate_continuations += 1;
-                            eprintln!(
-                                "{} 停止闸门「{}」未放行，继续…",
-                                colored::Colorize::dimmed("↻"),
-                                hook
-                            );
-                            let msg = AgentMessage::Llm(
-                                crate::agent::types::user_message_with_images(&reason, &[]),
-                            );
-                            let _ = req_tx.send(vec![msg]);
-                            continuation_requested = true;
-                        }
+                    } else if crate::agent::types::message_is_system_stop(message) {
+                        let text = crate::agent::types::message_text(message);
                         eprintln!(
-                            "{} 停止闸门「{}」连续 {} 次未放行，允许本轮结束。",
-                            colored::Colorize::yellow("!"),
-                            hook,
-                            MAX_CONTINUATIONS
+                            "{}{}",
+                            colored::Colorize::red("✗ "),
+                            colored::Colorize::red(text.as_str())
+                        );
+                        report.error = Some(text);
+                    } else if let Some(text) = crate::agent::types::message_extension_text(message)
+                    {
+                        eprintln!(
+                            "{}{}",
+                            colored::Colorize::dimmed("· "),
+                            colored::Colorize::dimmed(text.as_str())
                         );
                     }
+                    // Roll up usage and the final stop reason across turns.
+                    if json_output
+                        && let AgentMessage::Llm(Message::Assistant {
+                            usage,
+                            model,
+                            provider,
+                            stop_reason,
+                            ..
+                        }) = message
+                    {
+                        report.add_usage(usage);
+                        report.model = model.clone();
+                        report.provider = provider.clone();
+                        report.stop_reason = serde_json::to_value(stop_reason).ok();
+                    }
                 }
-
-                // Agent 每轮结束时只发一次 AgentEnd：除停止闸门要求续跑外，
-                // 本轮到此为止。继续等事件只会白等到空闲超时（默认 120 秒）。
-                if !continuation_requested {
-                    break;
-                }
-            }
-            yoagent::types::AgentEvent::MessageEnd { message } => {
-                if let Some(err) = crate::agent::types::message_error(message) {
-                    let msg = if err.is_empty() {
-                        "供应商错误：助手遇到问题并已停止。".to_string()
-                    } else {
-                        crate::agent::types::humanize_provider_error(err)
-                    };
+                yoagent::types::AgentEvent::InputRejected { reason } => {
                     eprintln!(
                         "{}{}",
-                        colored::Colorize::red("✗ "),
-                        colored::Colorize::red(msg.as_str())
+                        colored::Colorize::yellow("! "),
+                        colored::Colorize::yellow(reason.as_str())
                     );
-                    error_reported = true;
-                    report.error = Some(msg);
-                } else if crate::agent::types::message_is_system_stop(message) {
-                    let text = crate::agent::types::message_text(message);
-                    eprintln!(
-                        "{}{}",
-                        colored::Colorize::red("✗ "),
-                        colored::Colorize::red(text.as_str())
-                    );
-                    report.error = Some(text);
-                } else if let Some(text) = crate::agent::types::message_extension_text(message) {
-                    eprintln!(
-                        "{}{}",
-                        colored::Colorize::dimmed("· "),
-                        colored::Colorize::dimmed(text.as_str())
-                    );
+                    if json_output {
+                        report.rejected.push(reason.clone());
+                    }
                 }
-                // Roll up usage and the final stop reason across turns.
-                if json_output
-                    && let AgentMessage::Llm(Message::Assistant {
-                        usage,
-                        model,
-                        provider,
-                        stop_reason,
-                        ..
-                    }) = message
-                {
-                    report.add_usage(usage);
-                    report.model = model.clone();
-                    report.provider = provider.clone();
-                    report.stop_reason = serde_json::to_value(stop_reason).ok();
-                }
+                _ => {}
             }
-            yoagent::types::AgentEvent::InputRejected { reason } => {
-                eprintln!(
-                    "{}{}",
-                    colored::Colorize::yellow("! "),
-                    colored::Colorize::yellow(reason.as_str())
-                );
-                if json_output {
-                    report.rejected.push(reason.clone());
-                }
-            }
-            _ => {}
         }
+
+        // 上下文溢出：压缩后重发本轮（次数受配置限制），避免直接把 413 抛给用户。
+        if overflow_detected && overflow_recovery && overflow_retries < overflow_retry_limit {
+            match agent_session.check_overflow_compact(true).await {
+                Ok(true) => {
+                    overflow_retries += 1;
+                    error_reported = false;
+                    report.error = None;
+                    report.text.clear();
+                    report.thinking.clear();
+                    report.tools.clear();
+                    report.stop_reason = None;
+                    eprintln!("{} 上下文已压缩，正在重试…", colored::Colorize::yellow("!"));
+                    let _ = req_tx.send(vec![agent_message.clone()]);
+                    continue 'turns;
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!(
+                    "{}",
+                    colored::Colorize::yellow(format!("溢出恢复失败：{e}").as_str())
+                ),
+            }
+        } else if overflow_detected {
+            // 自动恢复关闭或已达上限：明确告知用户，而不是只留一条“准备重试”。
+            let msg = "上下文溢出：自动恢复已关闭或已达上限，请先 /compact 或新开会话。";
+            eprintln!(
+                "{}{}",
+                colored::Colorize::red("✗ "),
+                colored::Colorize::red(msg)
+            );
+            report.error = Some(msg.to_string());
+        }
+        break 'turns;
     }
 
     // 关闭驱动通道并等待 Agent 任务退出（超时分支已 abort，这里忽略错误）。
