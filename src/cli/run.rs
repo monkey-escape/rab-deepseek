@@ -65,6 +65,17 @@ pub fn build_session(
     cwd: &std::path::Path,
     session_dir: Option<&std::path::Path>,
 ) -> crate::agent::AgentSession {
+    // 相对 --session-dir 必须转绝对：--session 解析出的路径是绝对的，
+    // 若目录保持相对，flush 里 existing.parent() 比较会失败并另建副本。
+    let session_dir_owned: Option<std::path::PathBuf> = session_dir.map(|dir| {
+        if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            cwd.join(dir)
+        }
+    });
+    let session_dir = session_dir_owned.as_deref();
+
     if let Some(ref fork_arg) = args.fork_source {
         let resolved = match resolve_session_arg(fork_arg, cwd, session_dir) {
             Ok(r) => r,
@@ -114,7 +125,7 @@ pub fn build_session(
                 let path = resolved.path().to_path_buf();
                 // 未显式指定 --session-dir 时，会话文件所在目录即 session_dir，
                 // 否则归档压缩会因 session_dir 缺失而静默退化。
-                crate::agent::AgentSession::open(&path, session_dir.or(path.parent()), None)
+                crate::agent::AgentSession::open(&path, session_dir.or(path.parent()), Some(cwd))
             }
             Err(e) => {
                 eprintln!("Error: {}", e);
@@ -132,7 +143,7 @@ pub fn build_session(
         if let Some(s) = existing {
             // 传已解析的 sessions_dir，否则 archive 压缩会因为 session_dir
             // 缺失而静默退化为 LLM 摘要。
-            crate::agent::AgentSession::open(&s.path, Some(sessions_dir.as_path()), None)
+            crate::agent::AgentSession::open(&s.path, Some(sessions_dir.as_path()), Some(cwd))
         } else {
             crate::agent::AgentSession::create(cwd, Some(sessions_dir.as_path()))
         }

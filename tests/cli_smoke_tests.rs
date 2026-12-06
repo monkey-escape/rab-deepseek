@@ -324,3 +324,49 @@ fn session_prune_images_dry_run_then_rewrite() {
     assert_eq!(rewritten.matches("[图片已清理]").count(), 2);
     assert!(rewritten.contains("msg-3"));
 }
+
+/// 相对 `--session-dir` 与相对 `--session` 组合时仍必须写回原文件。
+#[test]
+fn relative_session_dir_keeps_the_original_file() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("x.jsonl");
+    let mut body =
+        String::from("{\"id\":\"rel-1\",\"cwd\":\"/x\",\"createdAt\":\"2026-12-01T00:00:00Z\"}\n");
+    for index in 1..=2 {
+        body.push_str(&format!(
+            "{{\"id\":\"e{index}\",\"parent_id\":null,\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"m{index}\"}},{{\"type\":\"image\",\"data\":\"QUJD\",\"mimeType\":\"image/png\"}}],\"timestamp\":{index}}},\"timestamp\":{index}}}\n"
+        ));
+    }
+    std::fs::write(&path, &body).unwrap();
+
+    let output = rab(
+        home.path(),
+        &[
+            "--session-dir",
+            "sessions",
+            "--session",
+            "sessions/x.jsonl",
+            "/session prune-images --keep 1",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("清理 1 张"),
+        "stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        jsonl_files(&dir).len(),
+        1,
+        "relative dir created a copy: {:?}",
+        jsonl_files(&dir)
+    );
+    let rewritten = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(rewritten.matches("\"type\":\"image\"").count(), 1);
+}

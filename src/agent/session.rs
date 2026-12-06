@@ -172,14 +172,18 @@ impl Session {
             let head = self.inner.head().map(str::to_string);
             let new_inner = YoagentSession::from_jsonl(&new_jsonl)
                 .map_err(|e| anyhow::anyhow!("清理后的会话无法重建，已中止：{e}"))?;
+            let new_entries = new_inner.entries().len();
+
+            // 先落盘，成功后再替换内存与持久化状态：写失败时内存保持原样，
+            // 后续 flush 会因 entry 数变化走全量重写，盘/内存不会永久分叉。
+            write_session_atomic(&path, &format!("{meta_line}\n{new_jsonl}\n"))?;
+
             self.inner = new_inner;
             if let Some(head) = head {
                 let _ = self.inner.seek(&head);
             }
-            // 全量重写后从当前状态重新计数，避免下次 flush 误判为“只增”。
-            self.persisted_entries = self.inner.entries().len();
+            self.persisted_entries = new_entries;
             self.persisted_meta = Some(meta_line.clone());
-            write_session_atomic(&path, &format!("{meta_line}\n{new_jsonl}\n"))?;
             bytes_after = fs::metadata(&path).map(|m| m.len()).unwrap_or(bytes_after);
         }
 
@@ -194,15 +198,56 @@ impl Session {
     }
 }
 
-/// 解析失败时的备份路径：`<原名>.corrupt-<时间戳>`（同目录，不覆盖原文件）。
-fn corrupt_backup_path(path: &Path) -> PathBuf {
-    let stamp = Utc::now().format("%Y%m%d%H%M%S");
+/// 解析失败后的空会话：保留原路径，`persisted_meta = None` 让下一次 flush
+/// 全量重建文件（损坏内容已备份）。meta 行本身损坏时新建元数据。
+fn recovered_session(cwd: &Path, path: &Path, meta: Option<SessionMeta>) -> Session {
+    let mut session = match meta {
+        Some(meta) => {
+            Session::from_parts(YoagentSession::default(), meta, Some(path.to_path_buf()))
+        }
+        None => Session::new(cwd),
+    };
+    session.file_path = Some(path.to_path_buf());
+    session.persisted_entries = 0;
+    session.persisted_meta = None;
+    session
+}
+
+/// 把损坏的会话备份为 `<原名>.corrupt-<sha8>`；相同内容只备份一次。
+fn backup_corrupt_file(path: &Path, bytes: &[u8], reason: &str) {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let mut name = path
         .file_name()
         .map(|s| s.to_os_string())
         .unwrap_or_default();
-    name.push(format!(".corrupt-{stamp}"));
-    path.with_file_name(name)
+    name.push(format!(".corrupt-{}", &digest[..8]));
+    let backup = path.with_file_name(name);
+
+    if backup.exists() {
+        eprintln!(
+            "warning: 会话文件解析失败（{reason}）；已有备份 {}，下次写入时重建。",
+            backup.display()
+        );
+        return;
+    }
+    match fs::copy(path, &backup) {
+        Ok(_) => eprintln!(
+            "warning: 会话文件解析失败（{reason}），已备份到 {}；下次写入时重建。",
+            backup.display()
+        ),
+        Err(err) => eprintln!(
+            "warning: 会话文件解析失败（{reason}），备份失败（{err}）；原文件保持不变，下次写入时重建。"
+        ),
+    }
 }
 
 /// 原子替换会话文件，避免清理中途失败留下半截 JSONL。
@@ -306,50 +351,69 @@ impl Session {
     }
 
     /// Open an existing session file. Falls back to a new session on error.
+    ///
+    /// 解析失败时不静默丢数据：先把原文件备份为 `<name>.corrupt-<hash8>`，
+    /// 保留 `file_path`、清空条目，并强制下一次 flush 全量重建文件。
     pub fn open(path: &Path, cwd_override: Option<&Path>) -> Self {
+        let cwd = cwd_override.unwrap_or(Path::new("/"));
+
         let content = match fs::read_to_string(path) {
-            Ok(c) => c,
-            Err(_) => {
-                let cwd = cwd_override.unwrap_or(Path::new("/"));
+            Ok(content) => content,
+            Err(err) => {
+                if path.exists() {
+                    eprintln!(
+                        "warning: 无法读取会话文件 {}（{err}）；原文件保持不变，本次以空会话继续。",
+                        path.display()
+                    );
+                }
                 return Self::new(cwd);
             }
         };
 
         let (meta, jsonl) = match content.split_once('\n') {
-            Some((first, rest)) => {
-                let meta: SessionMeta = match serde_json::from_str(first.trim()) {
-                    Ok(m) => m,
-                    Err(_) => {
-                        let cwd = cwd_override.unwrap_or(Path::new("/"));
-                        return Self::new(cwd);
-                    }
-                };
-                (meta, rest)
-            }
+            Some((first, rest)) => match serde_json::from_str::<SessionMeta>(first.trim()) {
+                Ok(meta) => (meta, rest),
+                Err(err) => {
+                    backup_corrupt_file(
+                        path,
+                        content.as_bytes(),
+                        &format!("meta 行解析失败（{err}）"),
+                    );
+                    return recovered_session(cwd, path, None);
+                }
+            },
+            // 单行文件：空文件是正常新会话；否则必须是合法 meta（允许没有条目）。
             None => {
-                let cwd = cwd_override.unwrap_or(Path::new("/"));
-                return Self::new(cwd);
+                if content.trim().is_empty() {
+                    return Self::new(cwd);
+                }
+                match serde_json::from_str::<SessionMeta>(content.trim()) {
+                    Ok(meta) => (meta, ""),
+                    Err(err) => {
+                        backup_corrupt_file(
+                            path,
+                            content.as_bytes(),
+                            &format!("缺少 meta 行（{err}）"),
+                        );
+                        return recovered_session(cwd, path, None);
+                    }
+                }
             }
         };
 
-        // 解析失败不能静默清空：先备份原文件再以空会话继续，至少数据可找回。
         let inner = match YoagentSession::from_jsonl(jsonl) {
             Ok(inner) => inner,
             Err(err) => {
                 if !jsonl.trim().is_empty() {
-                    let backup = corrupt_backup_path(path);
-                    match fs::copy(path, &backup) {
-                        Ok(_) => eprintln!(
-                            "warning: 会话文件解析失败（{err}），已备份到 {}；本次以空会话继续。",
-                            backup.display()
-                        ),
-                        Err(copy_err) => eprintln!(
-                            "warning: 会话文件解析失败（{err}），备份失败（{copy_err}）；\
-                             原文件保持不变，本次以空会话继续。"
-                        ),
-                    }
+                    backup_corrupt_file(
+                        path,
+                        content.as_bytes(),
+                        &format!("条目行解析失败（{err}）"),
+                    );
                 }
-                YoagentSession::default()
+                // 保留已解析的 meta（会话 id 不变），但强制下一次 flush 全量重写，
+                // 避免把新条目追加到坏行后面。
+                return recovered_session(cwd, path, Some(meta));
             }
         };
 
@@ -2286,6 +2350,29 @@ mod tests {
         names
     }
 
+    fn backup_names(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".corrupt-"))
+            .collect()
+    }
+
+    fn image_count(session: &Session) -> usize {
+        session
+            .get_entries()
+            .iter()
+            .filter_map(|entry| entry.message.as_llm())
+            .map(|message| match message {
+                Message::User { content, .. } | Message::ToolResult { content, .. } => {
+                    crate::util::image::count_images(content)
+                }
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// `--session <自定义文件名>` 必须写回原文件，而不是按元数据另建副本。
     #[test]
     fn flush_writes_back_to_opened_path_and_appends() {
@@ -2322,18 +2409,97 @@ mod tests {
         let meta = "{\"id\":\"broken-1\",\"cwd\":\"/tmp\",\"createdAt\":\"2026-12-01T00:00:00Z\"}";
         std::fs::write(&path, format!("{meta}\n{{\"id\":\"e1\",broken\n")).unwrap();
 
-        let s = Session::open(&path, None);
+        let mut s = Session::open(&path, None);
         assert!(s.get_entries().is_empty());
-
-        let backups: Vec<String> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.contains(".corrupt-"))
-            .collect();
-        assert_eq!(backups.len(), 1, "expected one backup, got {backups:?}");
-        // 原文件保持不变。
+        assert_eq!(backup_names(tmp.path()).len(), 1);
+        // 写入前原文件保持不变（只备份）。
         assert!(std::fs::read_to_string(&path).unwrap().contains("broken"));
+
+        // 首次写入必须全量重建：坏行消失，文件可再次解析，且不追加到坏行之后。
+        s.append_message(user_msg("recovered"));
+        s.flush(Some(tmp.path())).unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(!body.contains("\"e1\",broken"), "bad line survived: {body}");
+        assert!(body.contains("recovered"), "body: {body}");
+        let reopened = Session::open(&path, None);
+        assert_eq!(reopened.get_entries().len(), 1);
+    }
+
+    /// meta 行损坏同样要备份并可在下次写入时自愈。
+    #[test]
+    fn open_recovers_corrupt_meta() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("badmeta.jsonl");
+        let entry = "{\"id\":\"e1\",\"parent_id\":null,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"timestamp\":1},\"timestamp\":1}";
+        std::fs::write(&path, format!("{{NOT-META\n{entry}\n")).unwrap();
+
+        let mut s = Session::open(&path, None);
+        assert!(s.get_entries().is_empty());
+        assert_eq!(backup_names(tmp.path()).len(), 1);
+
+        s.append_message(user_msg("after-recovery"));
+        s.flush(Some(tmp.path())).unwrap();
+        let reopened = Session::open(&path, None);
+        assert_eq!(reopened.get_entries().len(), 1);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .contains("\"id\""),
+            "meta line should be rebuilt"
+        );
+    }
+
+    /// 同一份损坏内容重复打开只产生一个备份。
+    #[test]
+    fn corrupt_backup_is_deduplicated() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("broken.jsonl");
+        let meta = "{\"id\":\"broken-1\",\"cwd\":\"/tmp\",\"createdAt\":\"2026-12-01T00:00:00Z\"}";
+        std::fs::write(&path, format!("{meta}\n{{\"id\":\"e1\",broken\n")).unwrap();
+
+        let _ = Session::open(&path, None);
+        let _ = Session::open(&path, None);
+        assert_eq!(backup_names(tmp.path()).len(), 1);
+    }
+
+    /// prune 写盘失败时内存与持久化状态必须保持原样。
+    #[test]
+    fn prune_write_failure_keeps_memory_and_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("s");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("images.jsonl");
+        let meta = "{\"id\":\"img-1\",\"cwd\":\"/tmp\",\"createdAt\":\"2026-12-01T00:00:00Z\"}";
+        let mut body = String::from(meta);
+        body.push('\n');
+        for index in 1..=2 {
+            body.push_str(&format!(
+                "{{\"id\":\"e{index}\",\"parent_id\":null,\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"m{index}\"}},{{\"type\":\"image\",\"data\":\"QUJD\",\"mimeType\":\"image/png\"}}],\"timestamp\":{index}}},\"timestamp\":{index}}}\n"
+            ));
+        }
+        std::fs::write(&path, &body).unwrap();
+
+        let mut session = Session::open(&path, None);
+        assert_eq!(image_count(&session), 2);
+        assert_eq!(session.persisted_entries, 2);
+
+        // 用目录顶替文件，让原子 rename 失败。
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        assert!(session.prune_images(1, false).is_err());
+        assert_eq!(
+            image_count(&session),
+            2,
+            "memory must not change on failure"
+        );
+        assert_eq!(
+            session.persisted_entries, 2,
+            "persisted state must not advance"
+        );
     }
 
     /// fork 后的会话必须记录目标项目目录，而不是 "."。

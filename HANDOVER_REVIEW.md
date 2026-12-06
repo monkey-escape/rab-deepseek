@@ -18,7 +18,7 @@
 - `cargo fmt --all -- --check`：通过
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 595、tui 297、cli_smoke 12、其余集成全过
+- `cargo test --workspace`：lib 598、tui 297、cli_smoke 13、其余集成全过
 
 ---
 
@@ -52,11 +52,13 @@
 - [x] **P0-1** `Session::flush` 按元数据重命名，`--session <路径>` / `/import` 产生副本，prune/压缩作用在副本上。
   已解决（2026-12-06；`flush` 优先写回已打开路径，仅新建/换目录时按元数据命名；回归测试 `flush_writes_back_to_opened_path_and_appends`）。
 - [x] **P0-2** 每条消息整文件重写且非原子；解析失败静默清空历史。
-  已解决（2026-12-06；meta 不变且只增时原子追加，否则 `write_session_atomic`；解析失败备份 `<name>.corrupt-<ts>` 并告警；回归测试 `open_backs_up_corrupt_session`）。
+  已解决（2026-12-06；meta 不变且只增时原子追加，否则 `write_session_atomic`；解析失败备份 `<name>.corrupt-<sha8>` 并告警，相同内容去重；回归测试 `open_backs_up_corrupt_session`）。
 - [x] **P0-3** `--fork` 未给 `--session-dir` 时直接失败。
   已解决（2026-12-06；fork 分支自行解析 `sessions_dir` 并传入）。
 - [x] **P0-4** `/session prune-images` 流式中可执行；dry-run 写文件；print/TUI 判断不一致。
   已解决（2026-12-06；共用 `session_cmd::prune`；dry-run 不写不 flush；TUI 流式拒绝并重建聊天区；回归测试覆盖 dry-run 不产生副本）。
+- [x] **P0-20** 损坏会话备份后仍走追加路径：坏行保留、新条目 id 冲突、文件无法自愈（P0-2 回归）。
+  已解决（2026-12-06；解析失败时 `persisted_meta=None` 强制下次全量重建，备份名改为 `<name>.corrupt-<sha8>` 且同内容去重；回归测试 `open_backs_up_corrupt_session`）。
 
 ### P1（前缀缓存、预算与目录语义）
 
@@ -68,6 +70,12 @@
   （第 4 点“bytes_after 直接取 bytes_before”经复核不成立。）
 - [x] **P1-9** `/history` 的“继续”提示对跨项目命中不可用。
   已解决（2026-12-06；`SessionHit.path` + 跨目录输出绝对路径；回归测试 `cross_project_hits_use_absolute_path`）。
+- [x] **P1-21** meta 行损坏仍静默新建会话（无备份/告警）。
+  已解决（2026-12-06；meta 损坏与条目损坏统一走备份 + 告警 + 原路径自愈；回归测试 `open_recovers_corrupt_meta`、`corrupt_backup_is_deduplicated`）。
+- [x] **P1-22** 相对 `--session-dir` 仍触发 P0-1 副本。
+  已解决（2026-12-06；`build_session` 入口把相对目录规范化为 `cwd.join(dir)`；回归测试 `relative_session_dir_keeps_the_original_file`）。
+- [x] **P1-23** `prune_images` 先推进持久化状态再写盘，写失败后盘/内存分叉。
+  已解决（2026-12-06；改为写盘成功后再替换内存与状态；回归测试 `prune_write_failure_keeps_memory_and_state`）。
 
 ### P2（效率 / 一致性 / 健壮性）
 
