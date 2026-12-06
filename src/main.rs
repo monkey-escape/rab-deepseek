@@ -218,10 +218,9 @@ async fn main() -> anyhow::Result<()> {
     for warning in &memory_warnings {
         eprintln!("warning: memory: {warning}");
     }
-    let memory_block = rab::memory::render_pinned(
-        &rab::memory::active_entries(&memory_entries),
-        settings.memory_pinned_budget(),
-    );
+    let active_memory = rab::memory::active_entries(&memory_entries);
+    let memory_block = rab::memory::render_pinned(&active_memory, settings.memory_pinned_budget());
+    let memory_index = rab::memory::render_index(&active_memory, settings.memory_index_budget());
 
     // Build system prompt. Freeze the session creation timestamp verbatim
     // so resumed sessions keep a byte-stable prefix.
@@ -237,6 +236,7 @@ async fn main() -> anyhow::Result<()> {
         .skills(skill_set.clone())
         .has_read_tool(has_read_tool)
         .memory(memory_block)
+        .memory_index(memory_index)
         .cwd(&cwd)
         .build();
 

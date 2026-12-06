@@ -43,6 +43,9 @@ pub struct SystemPromptBuilder {
     /// Pinned memory block (`<memory>...</memory>`), injected before the
     /// session timestamp so it stays inside the cached prompt prefix.
     memory_block: Option<String>,
+    /// Non-pinned memory index (`<memory-index>...`), also inside the
+    /// cached prefix; details are fetched on demand with the `memory` tool.
+    memory_index: Option<String>,
     /// Working directory.
     cwd: Option<String>,
     /// Frozen session creation timestamp (RFC 3339, verbatim from the
@@ -88,6 +91,11 @@ impl SystemPromptBuilder {
     /// Pinned memory block; `None` or empty omits the section.
     pub fn memory(mut self, block: Option<String>) -> Self {
         self.memory_block = block;
+        self
+    }
+
+    pub fn memory_index(mut self, block: Option<String>) -> Self {
+        self.memory_index = block;
         self
     }
 
@@ -168,6 +176,12 @@ impl SystemPromptBuilder {
 
         // ── 5. Pinned memory (stable prefix, before the timestamp) ─
         if let Some(ref block) = self.memory_block
+            && !block.is_empty()
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(block);
+        }
+        if let Some(ref block) = self.memory_index
             && !block.is_empty()
         {
             prompt.push_str("\n\n");
@@ -341,6 +355,20 @@ mod tests {
             "memory must stay inside the cached prefix"
         );
         assert!(prompt.contains("部署到 eu-central-1"));
+    }
+
+    #[test]
+    fn test_memory_index_sits_before_timestamp() {
+        let prompt = SystemPromptBuilder::new()
+            .memory(Some("<memory>\n- pinned\n</memory>".to_string()))
+            .memory_index(Some(
+                "<memory-index>\n- [项目] note（note.key）：未固定\n</memory-index>".to_string(),
+            ))
+            .build();
+        let pinned = prompt.find("<memory>").expect("pinned block");
+        let index = prompt.find("<memory-index>").expect("index block");
+        let ts = prompt.find("会话创建时间：").expect("timestamp");
+        assert!(pinned < index && index < ts);
     }
 
     #[test]

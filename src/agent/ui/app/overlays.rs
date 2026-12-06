@@ -459,10 +459,11 @@ pub fn refresh_agent_config(app: &mut App) {
     for warning in &memory_warnings {
         eprintln!("warning: memory: {warning}");
     }
-    let memory_block = crate::memory::render_pinned(
-        &crate::memory::active_entries(&memory_entries),
-        app.settings.memory_pinned_budget(),
-    );
+    let active_memory = crate::memory::active_entries(&memory_entries);
+    let memory_block =
+        crate::memory::render_pinned(&active_memory, app.settings.memory_pinned_budget());
+    let memory_index =
+        crate::memory::render_index(&active_memory, app.settings.memory_index_budget());
 
     // ── Build system prompt ──────────────────────────────────────
     let new_system_prompt = crate::agent::SystemPromptBuilder::new()
@@ -475,6 +476,7 @@ pub fn refresh_agent_config(app: &mut App) {
         .skills(all_skills)
         .has_read_tool(has_read_tool)
         .memory(memory_block)
+        .memory_index(memory_index)
         .cwd(&app.cwd)
         .build();
     // Push to running agent so the next turn uses them

@@ -5,6 +5,7 @@ pub mod export;
 pub mod extension;
 pub mod file_mutation_queue;
 pub mod memory_cmd;
+pub mod memory_read;
 pub mod read;
 pub mod remember;
 pub mod session_search;

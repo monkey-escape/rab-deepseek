@@ -7,6 +7,7 @@ use crate::builtin::bash::{BashToolOptions, make_bash_tool};
 use crate::builtin::commands::make_commands;
 use crate::builtin::edit::{EditOperations, make_edit_tool};
 use crate::builtin::memory_cmd::MemoryCommand;
+use crate::builtin::memory_read::make_memory_tool;
 use crate::builtin::read::{ReadOperations, make_read_tool};
 use crate::builtin::remember::make_remember_tool;
 use crate::builtin::session_search::make_session_search_tool;
@@ -190,6 +191,7 @@ impl Extension for BuiltinExtension {
                 self.bash_options.operations.clone(),
             ),
             make_session_search_tool(self.cwd.clone()),
+            make_memory_tool(self.cwd.clone(), self.agent_dir.clone()),
         ];
         if let Some(remember) = make_remember_tool(
             self.cwd.clone(),

@@ -277,6 +277,14 @@ pub struct Settings {
     )]
     pub memory_pinned_budget_chars: Option<usize>,
 
+    /// 未固定记忆索引的字符预算（默认 1200，0 关闭索引）。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "memoryIndexBudgetChars"
+    )]
+    pub memory_index_budget_chars: Option<usize>,
+
     /// 每轮自动召回的记忆条数上限（默认 4）。
     #[serde(
         default,
@@ -593,6 +601,7 @@ impl Settings {
             compaction: n!(compaction),
             memory_proactive: m!(memory_proactive),
             memory_pinned_budget_chars: m!(memory_pinned_budget_chars),
+            memory_index_budget_chars: m!(memory_index_budget_chars),
             memory_recall_limit: m!(memory_recall_limit),
             memory_recall_max_chars: m!(memory_recall_max_chars),
             memory_stale_after_days: m!(memory_stale_after_days),
@@ -707,6 +716,11 @@ impl Settings {
     /// pinned 记忆注入预算（字符数），0 表示不限制。
     pub fn memory_pinned_budget(&self) -> usize {
         self.memory_pinned_budget_chars.unwrap_or(4000)
+    }
+
+    /// 未固定记忆索引预算（默认 1200，0 关闭）。
+    pub fn memory_index_budget(&self) -> usize {
+        self.memory_index_budget_chars.unwrap_or(1200)
     }
 
     /// 每轮召回条数上限（0 表示关闭召回）。

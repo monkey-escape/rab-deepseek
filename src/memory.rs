@@ -781,6 +781,60 @@ pub fn render_pinned(entries: &[MemoryEntry], budget_chars: usize) -> Option<Str
     Some(block)
 }
 
+/// 渲染未固定记忆的紧凑索引；`budget_chars = 0` 表示关闭索引。
+///
+/// 索引只含名称、subject_key 与截短描述，让模型知道有哪些记忆可按需读取；
+/// 详情由 `memory` 工具提供。输出不含时间戳，保证会话前缀稳定。
+pub fn render_index(entries: &[MemoryEntry], budget_chars: usize) -> Option<String> {
+    if budget_chars == 0 {
+        return None;
+    }
+    let candidates: Vec<&MemoryEntry> = entries
+        .iter()
+        .filter(|entry| !entry.pinned && !entry.description.is_empty() && !entry.is_expired())
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut lines = Vec::new();
+    let mut used = 0usize;
+    let mut skipped = 0usize;
+    for entry in candidates {
+        let (description, _) = crate::util::truncate::truncate_chars(&entry.description, 100);
+        let line = format!(
+            "- [{}] {}（{}）：{}",
+            entry.scope.label(),
+            entry.name,
+            entry.subject_key,
+            description
+        );
+        let cost = line.chars().count() + 1;
+        if used + cost > budget_chars {
+            skipped += 1;
+            continue;
+        }
+        used += cost;
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        return None;
+    }
+
+    let mut block = String::from(
+        "<memory-index note=\"未固定记忆索引；需要详情时用 memory 工具按名称或 subject_key 读取\">\n",
+    );
+    for line in &lines {
+        block.push_str(line);
+        block.push('\n');
+    }
+    if skipped > 0 {
+        block.push_str(&format!("（另有 {skipped} 条因预算省略）\n"));
+    }
+    block.push_str("</memory-index>");
+    Some(block)
+}
+
 /// 由描述生成默认 subject_key（机器可读的稳定键）。
 pub fn default_subject_key(description: &str) -> String {
     let slug = sanitize_slug(description);
@@ -1182,6 +1236,27 @@ mod tests {
         // 预算极小：只保留一条并提示省略。
         let tiny = render_pinned(&store.active(), 10).unwrap();
         assert!(tiny.contains("因预算省略"));
+    }
+
+    #[test]
+    fn index_lists_unpinned_entries_and_respects_budget() {
+        let (_root, _agent, store) = store();
+        store
+            .upsert(MemoryScope::Project, "project.pinned", "固定事实", true)
+            .unwrap();
+        store
+            .upsert(MemoryScope::Project, "project.note", "未固定事实", false)
+            .unwrap();
+
+        let index = render_index(&store.active(), 2000).expect("index");
+        assert!(index.starts_with("<memory-index"));
+        assert!(index.contains("project.note"));
+        assert!(index.contains("未固定事实"));
+        assert!(!index.contains("project.pinned"), "pinned 不应重复进入索引");
+
+        assert!(render_index(&store.active(), 0).is_none());
+        let tiny = render_index(&store.active(), 10);
+        assert!(tiny.is_none(), "预算装不下时索引应为空");
     }
 
     #[test]
