@@ -51,7 +51,7 @@ impl Extension for TreeSitterExtension {
     }
 
     fn default_state(&self) -> ExtensionDefault {
-        ExtensionDefault::Disabled
+        ExtensionDefault::Enabled
     }
 
     fn tools(&self) -> Vec<ToolDefinition> {
