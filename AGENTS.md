@@ -115,7 +115,7 @@
 - `zsh` must be installed in the WSL distro; bash-tool tests spawn it.
 - Prefer script files over long inline one-liners when a command needs quoting, pipelines, or loops.
 - Offline CLI contract smoke: `cargo test --test cli_smoke_tests`. Live smoke (real API cost): `RAB_LIVE=1 RAB_BIN=/root/rab-target/debug/rab bash scripts/live-smoke.sh`.
-- Network/path probe (no API cost by default): `bash scripts/probe-large-upload.sh --sizes 8192,65536,131072`. It uploads large bodies with an invalid key and reports TLS/HTTP failures such as `bad record mac`, 550 or empty replies; use it before blaming rab for provider errors.
+- Network/path probe: `bash scripts/probe-large-upload.sh --sizes 65536,262144 --yes` sends real DeepSeek requests (`max_tokens=1`; without `--yes` it prints a cost estimate and exits) and reports TLS/HTTP failures such as `bad record mac`, 550 or empty replies. Use `--no-auth` for a zero-cost transport-only check. Run it before blaming rab for provider errors.
 
 ## Line endings
 - The repository is LF-only: `.gitattributes` sets `* text=auto eol=lf`, which overrides Windows `core.autocrlf=true`. Never commit CRLF.
