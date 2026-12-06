@@ -17,7 +17,7 @@ use super::chat::show_status;
 use crate::tui::components::Text;
 
 /// Maximum images queued for one message.
-const MAX_PENDING_IMAGES: usize = 8;
+const MAX_PENDING_IMAGES: usize = crate::util::image::DEFAULT_MAX_IMAGES_PER_MESSAGE;
 
 /// Built-in `/image` command: queue an attachment for the next submission.
 fn handle_image_command(app: &mut App, args: &str) {
@@ -305,6 +305,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                             .any(|m| m.eq_ignore_ascii_case("image"))
                     })
                     .unwrap_or(true);
+                let session_dir = app.session.as_ref().map(|s| s.session_dir().to_path_buf());
                 app.extensions = crate::cli::run::rebuild_extensions(
                     &app.cwd,
                     &app.agent_dir,
@@ -312,7 +313,10 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                     &models,
                     &provider_models,
                     supports_images,
+                    session_dir.as_deref(),
                 );
+                // 工具钩子与 stop 闸门都挂在全局注册表上，重建扩展后必须重新注册。
+                crate::cli::run::register_hooks(&app.extensions, &app.settings);
                 reload_parts.push("扩展");
             }
 
@@ -413,7 +417,9 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             chat_add(app, std::boxed::Box::new(Text::new(styled, 1, 1, None)));
         }
         CommandResult::SessionSwitched { path } => {
-            let new_session = crate::agent::AgentSession::open(&path, None, Some(&app.cwd));
+            // 会话文件所在目录即其 session_dir，否则归档压缩会静默退化。
+            let session_dir = path.parent();
+            let new_session = crate::agent::AgentSession::open(&path, session_dir, Some(&app.cwd));
             app.switch_to_session(new_session);
             app.status_text = Some(format!("已切换到会话：{}", path.display()));
         }
@@ -425,6 +431,35 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                 .map(|s| crate::agent::session::format_session_info(s.session()))
                 .unwrap_or_else(|| "当前没有活动会话".to_string());
             show_status(app, info);
+        }
+        CommandResult::SessionPruneImages { keep, dry_run } => {
+            // slash 命令在流式判断之前分发，这里必须自己拒绝：
+            // 清理会重置上下文，与正在运行的 agent 事件流冲突。
+            if app.is_streaming {
+                show_status(
+                    app,
+                    "当前回合仍在运行；请先停止（Esc 或 /stop）再清理图片。".to_string(),
+                );
+            } else {
+                let result = match app.session.as_mut() {
+                    None => Err(anyhow::anyhow!("当前没有活动会话")),
+                    Some(session) => crate::builtin::session_cmd::prune(session, keep, dry_run),
+                };
+                match result {
+                    Ok(report) => {
+                        // 清理后当前 agent 与聊天区仍持有旧图片，必须重建。
+                        if !dry_run && report.removed > 0 {
+                            app.agent = None;
+                            app.rebuild_from_session_context();
+                        }
+                        show_status(
+                            app,
+                            crate::builtin::session_cmd::format_prune_report(&report),
+                        );
+                    }
+                    Err(e) => show_status(app, format!("清理失败：{e}")),
+                }
+            }
         }
         CommandResult::CacheStats => {
             let info = app
@@ -589,6 +624,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                         match crate::agent::session::fork_session(
                             source,
                             target_dir,
+                            &cwd,
                             message_id.as_deref(),
                             None,
                         ) {
@@ -608,7 +644,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                                     Some(ref path) => {
                                         let new_session = crate::agent::AgentSession::open(
                                             path,
-                                            None,
+                                            Some(target_dir.as_path()),
                                             Some(&cwd),
                                         );
                                         app.switch_to_session(new_session);
@@ -666,6 +702,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                     match crate::agent::session::fork_session(
                         source,
                         target_dir,
+                        &cwd,
                         Some(&leaf_id),
                         Some("at"),
                     ) {
@@ -683,8 +720,11 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
 
                             match new_path {
                                 Some(ref path) => {
-                                    let new_session =
-                                        crate::agent::AgentSession::open(path, None, Some(&cwd));
+                                    let new_session = crate::agent::AgentSession::open(
+                                        path,
+                                        Some(target_dir.as_path()),
+                                        Some(&cwd),
+                                    );
                                     app.switch_to_session(new_session);
 
                                     let styled = app.theme.fg(

@@ -130,6 +130,8 @@ pub struct App {
     pub pending_submit: Option<String>,
     /// Images attached to the next regular submission (`/image <path>` or CLI).
     pub pending_images: Vec<PathBuf>,
+    /// 暂存的草稿（Ctrl+S 暂存，编辑区为空时按 Ctrl+S 恢复）。
+    pub draft_stash: Option<String>,
     /// Pre-loaded messages for the next agent turn (drained from steer/follow-up queues).
     pub pending_preloaded_msgs: Option<Vec<yoagent::types::AgentMessage>>,
     /// Pending manual compaction (carries optional custom instructions).
@@ -245,6 +247,14 @@ pub struct App {
     pub stop_requested: Arc<AtomicBool>,
     /// Messages saved from steer/follow-up queues when stop was requested.
     pub saved_queued_msgs: Vec<yoagent::types::AgentMessage>,
+    /// Stop 闸门要求继续时暂存的原因，由主循环在压缩检查后提交。
+    pub pending_stop_gate: Option<String>,
+    /// 本用户回合内 stop 闸门已续跑次数。
+    pub stop_gate_retries: u32,
+    /// 当前 `pending_submit` 是否来自 stop 闸门（避免误重置计数）。
+    pub stop_gate_submission: bool,
+    /// 用户主动停止（/stop、Ctrl+C）时置位，抑制本轮 stop 闸门。
+    pub suppress_stop_gate: bool,
 }
 
 impl App {
@@ -507,6 +517,7 @@ impl App {
             is_streaming: false,
             pending_submit: None,
             pending_images: config.initial_images,
+            draft_stash: None,
             pending_preloaded_msgs: None,
             pending_compact: None,
             pending_auto_compact: false,
@@ -555,6 +566,10 @@ impl App {
             pending_label_changes: Rc::new(RefCell::new(Vec::new())),
             stop_requested: Arc::new(AtomicBool::new(false)),
             saved_queued_msgs: Vec::new(),
+            pending_stop_gate: None,
+            stop_gate_retries: 0,
+            stop_gate_submission: false,
+            suppress_stop_gate: false,
         };
 
         // Set resource data on header (pi-style loaded resources display)
@@ -707,6 +722,18 @@ impl App {
 
         self.session = Some(new_session);
         self.agent = None;
+        // 切换会话后同步扩展持有的 session_dir，避免 /history 与 session_search
+        // 继续检索上一个会话目录。
+        if let Some(session_dir) = self
+            .session
+            .as_ref()
+            .map(|s| s.session_dir().to_path_buf())
+            .filter(|dir| !dir.as_os_str().is_empty())
+        {
+            for ext in &mut self.extensions {
+                ext.set_session_dir(&session_dir);
+            }
+        }
         // Refresh the frozen prompt timestamp (and prompt) for this session.
         self.prompt_started_at = started_at;
         super::overlays::refresh_agent_config(self);
@@ -992,6 +1019,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                                 match crate::agent::session::fork_session(
                                     source,
                                     target_dir,
+                                    &cwd,
                                     Some(&entry_id),
                                     None,
                                 ) {
@@ -1011,7 +1039,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                                             Some(ref path) => {
                                                 let new_session = crate::agent::AgentSession::open(
                                                     path,
-                                                    None,
+                                                    Some(target_dir.as_path()),
                                                     Some(&cwd),
                                                 );
                                                 app.switch_to_session(new_session);
@@ -1139,6 +1167,15 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
         if app.pending_auto_compact {
             app.pending_auto_compact = false;
             handle_auto_compact(&mut app).await;
+            dirty = true;
+        }
+
+        // Stop 闸门续跑：放在压缩之后，避免压缩与新回合交错。
+        if !app.is_streaming
+            && let Some(reason) = app.pending_stop_gate.take()
+        {
+            app.stop_gate_submission = true;
+            app.pending_submit = Some(reason);
             dirty = true;
         }
 
@@ -1362,6 +1399,9 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
             break;
         }
     }
+
+    // 退出前清理后台任务，避免留下孤儿进程组。
+    crate::builtin::tasks::kill_all();
 
     tui.finalize(&mut stdout)?;
     term.set_color_scheme_notifications(&mut stdout, false)?;

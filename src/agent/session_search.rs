@@ -8,7 +8,9 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 
-use super::session::{SessionInfo, encode_cwd_for_dir, load_session_info};
+#[cfg(test)]
+use super::session::encode_cwd_for_dir;
+use super::session::{SessionInfo, load_session_info};
 
 /// 单次检索最多读取的会话文件数（按修改时间从新到旧）。
 pub const MAX_FILES: usize = 300;
@@ -38,6 +40,8 @@ impl SearchScope {
 #[derive(Debug, Clone)]
 pub struct SessionHit {
     pub session_id: String,
+    /// 会话文件路径；跨项目命中时用于生成可用的 `--session <path>` 提示。
+    pub path: std::path::PathBuf,
     pub cwd: String,
     pub title: String,
     pub created: DateTime<Utc>,
@@ -59,8 +63,8 @@ pub struct SearchOutcome {
 
 /// 在会话根目录下检索。`sessions_root` 对应 `~/.rab/sessions`。
 pub fn search_sessions(
-    sessions_root: &Path,
-    cwd: &Path,
+    project_dir: &Path,
+    all_root: &Path,
     query: &str,
     scope: SearchScope,
     limit: usize,
@@ -70,7 +74,7 @@ pub fn search_sessions(
         return SearchOutcome::default();
     }
 
-    let files = collect_session_files(sessions_root, cwd, scope);
+    let files = collect_session_files(project_dir, all_root, scope);
     let mut outcome = SearchOutcome {
         truncated: files.len() > MAX_FILES,
         ..SearchOutcome::default()
@@ -102,12 +106,12 @@ pub fn search_sessions(
 }
 
 /// 收集候选 JSONL：项目范围只看对应目录，全局范围遍历各项目目录。
-fn collect_session_files(sessions_root: &Path, cwd: &Path, scope: SearchScope) -> Vec<PathBuf> {
+fn collect_session_files(project_dir: &Path, all_root: &Path, scope: SearchScope) -> Vec<PathBuf> {
     let dirs: Vec<PathBuf> = match scope {
-        SearchScope::Project => vec![sessions_root.join(encode_cwd_for_dir(cwd))],
+        SearchScope::Project => vec![project_dir.to_path_buf()],
         SearchScope::All => {
-            let mut dirs = vec![sessions_root.to_path_buf()];
-            if let Ok(entries) = std::fs::read_dir(sessions_root) {
+            let mut dirs = vec![all_root.to_path_buf()];
+            if let Ok(entries) = std::fs::read_dir(all_root) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.is_dir() {
@@ -160,6 +164,7 @@ fn match_session(info: &SessionInfo, query: &str) -> Option<SessionHit> {
 
     Some(SessionHit {
         session_id: info.id.clone(),
+        path: info.path.clone(),
         cwd: info.cwd.clone(),
         title,
         created: info.created,
@@ -292,8 +297,8 @@ mod tests {
         );
 
         let outcome = search_sessions(
+            &project_dir,
             &root.join("sessions"),
-            &cwd,
             "eu-central-1",
             SearchScope::Project,
             5,
@@ -324,23 +329,11 @@ mod tests {
             "2026-12-02T00:00:00Z",
         );
 
-        let project = search_sessions(
-            &root,
-            Path::new("/project/alpha"),
-            "专属内容",
-            SearchScope::Project,
-            5,
-        );
+        let project = search_sessions(&alpha, &root, "专属内容", SearchScope::Project, 5);
         assert_eq!(project.hits.len(), 1);
         assert_eq!(project.hits[0].session_id, "a1");
 
-        let all = search_sessions(
-            &root,
-            Path::new("/project/alpha"),
-            "专属内容",
-            SearchScope::All,
-            5,
-        );
+        let all = search_sessions(&alpha, &root, "专属内容", SearchScope::All, 5);
         assert_eq!(all.hits.len(), 2);
     }
 
@@ -357,21 +350,9 @@ mod tests {
             "2026-12-01T00:00:00Z",
         );
 
-        let hit = search_sessions(
-            &root,
-            Path::new("/p"),
-            "prefix cache",
-            SearchScope::Project,
-            5,
-        );
+        let hit = search_sessions(&dir, &root, "prefix cache", SearchScope::Project, 5);
         assert_eq!(hit.hits.len(), 1);
-        let miss = search_sessions(
-            &root,
-            Path::new("/p"),
-            "prefix missing",
-            SearchScope::Project,
-            5,
-        );
+        let miss = search_sessions(&dir, &root, "prefix missing", SearchScope::Project, 5);
         assert!(miss.hits.is_empty());
     }
 
@@ -384,7 +365,7 @@ mod tests {
         fs::write(dir.join("bad.jsonl"), "not json\n").unwrap();
         write_session(&dir, "good", "/p", "有效会话内容", "2026-12-01T00:00:00Z");
 
-        let outcome = search_sessions(&root, Path::new("/p"), "有效", SearchScope::Project, 5);
+        let outcome = search_sessions(&dir, &root, "有效", SearchScope::Project, 5);
         assert_eq!(outcome.hits.len(), 1);
         assert_eq!(outcome.skipped, 1);
     }
@@ -403,7 +384,7 @@ mod tests {
                 "2026-12-01T00:00:00Z",
             );
         }
-        let outcome = search_sessions(&root, Path::new("/p"), "关键词", SearchScope::Project, 2);
+        let outcome = search_sessions(&dir, &root, "关键词", SearchScope::Project, 2);
         assert_eq!(outcome.hits.len(), 2);
         assert_eq!(outcome.scanned, 5);
     }

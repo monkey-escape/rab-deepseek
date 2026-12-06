@@ -81,6 +81,171 @@ struct SessionMeta {
     parent_session: Option<String>,
 }
 
+// ── Image prune ──────────────────────────────────────────────────
+
+/// 会话图片清理结果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImagePruneReport {
+    pub found: usize,
+    pub kept: usize,
+    pub removed: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub dry_run: bool,
+}
+
+impl Session {
+    /// 清理会话中较早的图片块：保留最新 `keep` 张，其余替换为文本占位。
+    ///
+    /// 只改内存与当前会话文件；`dry_run` 只统计不写入。分支头保持不变。
+    pub fn prune_images(&mut self, keep: usize, dry_run: bool) -> anyhow::Result<ImagePruneReport> {
+        // dry-run 允许在尚未落盘时只做统计（不写文件）；真正清理必须已有文件。
+        let path = self.file_path.clone();
+        if path.is_none() && !dry_run {
+            anyhow::bail!("当前会话未持久化，无法清理图片");
+        }
+        let meta_line = serde_json::to_string(&self.meta)?;
+        let entries_json = self.inner.to_jsonl();
+        let estimated = (meta_line.len() + entries_json.len()) as u64;
+        let bytes_before = path
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(estimated);
+
+        let mut docs: Vec<serde_json::Value> = Vec::new();
+        for (index, line) in entries_json.lines().enumerate() {
+            let value = serde_json::from_str(line)
+                .map_err(|e| anyhow::anyhow!("会话第 {} 行无法解析，已中止：{e}", index + 2))?;
+            docs.push(value);
+        }
+
+        // 按文件顺序记录图片块位置，后面保留最新的 `keep` 张。
+        let mut locations: Vec<(usize, usize)> = Vec::new();
+        for (line_index, doc) in docs.iter().enumerate() {
+            if let Some(content) = doc.pointer("/message/content").and_then(|v| v.as_array()) {
+                for (block_index, block) in content.iter().enumerate() {
+                    if block.get("type").and_then(|v| v.as_str()) == Some("image") {
+                        locations.push((line_index, block_index));
+                    }
+                }
+            }
+        }
+
+        let found = locations.len();
+        let kept = found.min(keep);
+        let removed = found - kept;
+        if removed == 0 {
+            return Ok(ImagePruneReport {
+                found,
+                kept,
+                removed,
+                bytes_before,
+                bytes_after: bytes_before,
+                dry_run,
+            });
+        }
+
+        for &(line_index, block_index) in &locations[..removed] {
+            if let Some(content) = docs[line_index]
+                .pointer_mut("/message/content")
+                .and_then(|v| v.as_array_mut())
+            {
+                content[block_index] = serde_json::json!({
+                    "type": "text",
+                    "text": "[图片已清理]",
+                });
+            }
+        }
+
+        let new_jsonl = docs
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n");
+        let mut bytes_after = (meta_line.len() + new_jsonl.len() + 2) as u64;
+
+        if !dry_run {
+            let Some(path) = path else {
+                anyhow::bail!("当前会话未持久化，无法清理图片");
+            };
+            let head = self.inner.head().map(str::to_string);
+            let new_inner = YoagentSession::from_jsonl(&new_jsonl)
+                .map_err(|e| anyhow::anyhow!("清理后的会话无法重建，已中止：{e}"))?;
+            self.inner = new_inner;
+            if let Some(head) = head {
+                let _ = self.inner.seek(&head);
+            }
+            // 全量重写后从当前状态重新计数，避免下次 flush 误判为“只增”。
+            self.persisted_entries = self.inner.entries().len();
+            self.persisted_meta = Some(meta_line.clone());
+            write_session_atomic(&path, &format!("{meta_line}\n{new_jsonl}\n"))?;
+            bytes_after = fs::metadata(&path).map(|m| m.len()).unwrap_or(bytes_after);
+        }
+
+        Ok(ImagePruneReport {
+            found,
+            kept,
+            removed,
+            bytes_before,
+            bytes_after,
+            dry_run,
+        })
+    }
+}
+
+/// 解析失败时的备份路径：`<原名>.corrupt-<时间戳>`（同目录，不覆盖原文件）。
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let stamp = Utc::now().format("%Y%m%d%H%M%S");
+    let mut name = path
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".corrupt-{stamp}"));
+    path.with_file_name(name)
+}
+
+/// 原子替换会话文件，避免清理中途失败留下半截 JSONL。
+fn write_session_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("session");
+    let temp_path = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let mut temp = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)?;
+    let written = temp
+        .write_all(contents.as_bytes())
+        .and_then(|_| temp.sync_all());
+    drop(temp);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e.into());
+    }
+    // 保留原文件权限，避免临时文件的 0600 意外收紧/放宽。
+    if let Ok(metadata) = fs::metadata(path) {
+        let _ = fs::set_permissions(&temp_path, metadata.permissions());
+    }
+    if let Err(e) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 // ── Session ───────────────────────────────────────────────────────
 
 /// High-level session: wraps `yoagent::Session`, adds cost tracking and metadata.
@@ -91,6 +256,11 @@ pub struct Session {
     meta: SessionMeta,
     /// File path on disk, if persisted.
     file_path: Option<PathBuf>,
+    /// 已经落盘的 entry 行数；用于判断能否追加写。
+    /// 任何 rewind / prune / 导入都会让它大于当前 entries，从而退回全量重写。
+    persisted_entries: usize,
+    /// 上次写入时的 meta 序列化结果；meta 变化（改名等）时触发全量重写。
+    persisted_meta: Option<String>,
 }
 
 impl Session {
@@ -99,6 +269,8 @@ impl Session {
             inner,
             meta,
             file_path,
+            persisted_entries: 0,
+            persisted_meta: None,
         }
     }
 
@@ -123,6 +295,8 @@ impl Session {
                 parent_session: None,
             },
             file_path: None,
+            persisted_entries: 0,
+            persisted_meta: None,
         }
     }
 
@@ -158,12 +332,36 @@ impl Session {
             }
         };
 
-        let inner = YoagentSession::from_jsonl(jsonl).unwrap_or_default();
+        // 解析失败不能静默清空：先备份原文件再以空会话继续，至少数据可找回。
+        let inner = match YoagentSession::from_jsonl(jsonl) {
+            Ok(inner) => inner,
+            Err(err) => {
+                if !jsonl.trim().is_empty() {
+                    let backup = corrupt_backup_path(path);
+                    match fs::copy(path, &backup) {
+                        Ok(_) => eprintln!(
+                            "warning: 会话文件解析失败（{err}），已备份到 {}；本次以空会话继续。",
+                            backup.display()
+                        ),
+                        Err(copy_err) => eprintln!(
+                            "warning: 会话文件解析失败（{err}），备份失败（{copy_err}）；\
+                             原文件保持不变，本次以空会话继续。"
+                        ),
+                    }
+                }
+                YoagentSession::default()
+            }
+        };
+
+        let persisted_entries = inner.entries().len();
+        let persisted_meta = serde_json::to_string(&meta).ok();
 
         Self {
             inner,
             meta,
             file_path: Some(path.to_path_buf()),
+            persisted_entries,
+            persisted_meta,
         }
     }
 
@@ -236,17 +434,67 @@ impl Session {
                 None => return Ok(()),
             },
         };
-        let file_ts = self.meta.created_at.replace([':', '.'], "-");
-        let file_name = format!("{}_{}.jsonl", file_ts, self.meta.id);
-        let file_path = dir.join(&file_name);
+
+        // 优先写回已打开的文件（`--session <任意文件名>`、`/import`）。
+        // 只有文件不在目标目录时才按元数据另起名字。
+        let file_path = match self.file_path.as_ref() {
+            Some(existing) if existing.parent() == Some(dir.as_path()) => existing.clone(),
+            _ => {
+                let file_ts = self.meta.created_at.replace([':', '.'], "-");
+                dir.join(format!("{}_{}.jsonl", file_ts, self.meta.id))
+            }
+        };
 
         let meta_json = serde_json::to_string(&self.meta).map_err(std::io::Error::other)?;
         let entries_json = self.inner.to_jsonl();
+        let entry_lines: Vec<&str> = entries_json.lines().collect();
+        let total_entries = entry_lines.len();
 
         if let Some(parent) = file_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&file_path, format!("{}\n{}\n", meta_json, entries_json))?;
+
+        // 追加条件：meta 未变、entries 只增不减、文件存在。
+        // 其余情况（改名、rewind、prune、导入）退回原子全量重写。
+        let file_len = file_path.metadata().map(|m| m.len()).unwrap_or(0);
+        let can_append = self.persisted_meta.as_deref() == Some(meta_json.as_str())
+            && total_entries >= self.persisted_entries
+            && file_len > 0;
+
+        if can_append {
+            let new_lines = &entry_lines[self.persisted_entries..];
+            if !new_lines.is_empty() {
+                use std::io::{Seek, SeekFrom, Write as _};
+                let mut file = fs::OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .open(&file_path)?;
+                // 兼容手工编辑/旧版本文件：确保追加前以换行结尾。
+                let needs_newline = file.metadata().map(|m| m.len() > 0).unwrap_or(false) && {
+                    file.seek(SeekFrom::End(-1))?;
+                    let mut last = [0u8; 1];
+                    use std::io::Read as _;
+                    file.read_exact(&mut last).is_ok() && last[0] != b'\n'
+                };
+                if needs_newline {
+                    file.write_all(b"\n")?;
+                }
+                let mut chunk = String::with_capacity(new_lines.iter().map(|l| l.len() + 1).sum());
+                for line in new_lines {
+                    chunk.push_str(line);
+                    chunk.push('\n');
+                }
+                file.write_all(chunk.as_bytes())?;
+                file.flush()?;
+            }
+            self.persisted_entries = total_entries;
+            // meta 已在文件首行，无需再加。
+        } else {
+            write_session_atomic(&file_path, &format!("{}\n{}\n", meta_json, entries_json))
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            self.persisted_meta = Some(meta_json);
+            self.persisted_entries = total_entries;
+        }
 
         self.file_path = Some(file_path);
         Ok(())
@@ -1113,6 +1361,7 @@ pub fn delete_session(path: &Path) -> std::io::Result<()> {
 pub fn fork_session(
     source_path: &Path,
     target_dir: &Path,
+    target_cwd: &Path,
     entry_id: Option<&str>,
     position: Option<&str>,
 ) -> std::io::Result<String> {
@@ -1154,7 +1403,9 @@ pub fn fork_session(
     let created_at = Utc::now().to_rfc3339();
     let meta = SessionMeta {
         id: id.clone(),
-        cwd: ".".to_string(),
+        // 与 Session::fork_from 保持一致：fork 后的会话属于当前项目目录，
+        // 而不是 "."（否则重开会提示 “session from different project: .”）。
+        cwd: target_cwd.to_string_lossy().to_string(),
         created_at,
         name: None,
         parent_session: Some(source_path.to_string_lossy().to_string()),
@@ -1385,6 +1636,65 @@ mod tests {
 
         let ctx = s.build_context();
         assert_eq!(ctx.messages.len(), 2);
+    }
+
+    #[test]
+    fn prune_images_keeps_newest_and_rewrites_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let mut s = Session::create(&cwd, &sessions_dir).unwrap();
+        for index in 1u64..=3 {
+            s.append_message(AgentMessage::Llm(Message::User {
+                content: vec![
+                    Content::Text {
+                        text: format!("msg-{index}"),
+                    },
+                    Content::Image {
+                        data: "QUJD".to_string(),
+                        mime_type: "image/png".to_string(),
+                    },
+                ],
+                timestamp: index,
+            }));
+        }
+        s.flush(Some(&sessions_dir)).unwrap();
+        let path = s.session_file().unwrap().to_path_buf();
+        let before = fs::read_to_string(&path).unwrap();
+        assert_eq!(before.matches("\"type\":\"image\"").count(), 3);
+
+        let dry = s.prune_images(1, true).unwrap();
+        assert_eq!((dry.found, dry.kept, dry.removed), (3, 1, 2));
+        assert_eq!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .matches("\"type\":\"image\"")
+                .count(),
+            3,
+            "dry-run 不得写入"
+        );
+
+        let report = s.prune_images(1, false).unwrap();
+        assert_eq!((report.found, report.kept, report.removed), (3, 1, 2));
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(after.matches("\"type\":\"image\"").count(), 1);
+        assert_eq!(after.matches("[图片已清理]").count(), 2);
+        assert!(after.contains("msg-3"));
+        // 内存上下文同步更新，不依赖下次 flush。
+        let images: usize = s
+            .build_context()
+            .messages
+            .iter()
+            .map(|msg| match msg {
+                AgentMessage::Llm(Message::User { content, .. }) => {
+                    crate::util::image::count_images(content)
+                }
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(images, 1);
     }
 
     #[test]
@@ -1963,5 +2273,101 @@ mod tests {
     fn test_format_cache_stats_empty_session() {
         let session = Session::in_memory(Path::new("/tmp/test"));
         assert!(format_cache_stats(&session, None).contains("暂无缓存统计"));
+    }
+
+    fn jsonl_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".jsonl"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// `--session <自定义文件名>` 必须写回原文件，而不是按元数据另建副本。
+    #[test]
+    fn flush_writes_back_to_opened_path_and_appends() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("s");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("custom.jsonl");
+        let meta =
+            "{\"id\":\"custom-id-1\",\"cwd\":\"/tmp\",\"createdAt\":\"2026-12-01T00:00:00Z\"}";
+        std::fs::write(&path, format!("{meta}\n")).unwrap();
+
+        let mut s = Session::open(&path, None);
+        s.append_message(user_msg("one"));
+        s.flush(Some(&dir)).unwrap();
+        assert_eq!(jsonl_names(&dir), vec!["custom.jsonl".to_string()]);
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("\"one\""), "body: {body}");
+
+        // 第二次 flush 走追加路径：仍只有一个文件，且只有一份 one。
+        s.append_message(user_msg("two"));
+        s.flush(Some(&dir)).unwrap();
+        assert_eq!(jsonl_names(&dir), vec!["custom.jsonl".to_string()]);
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.contains("\"one\""), "body: {body}");
+        assert!(body.contains("\"two\""), "body: {body}");
+        assert_eq!(body.matches("\"one\"").count(), 1, "duplicated: {body}");
+    }
+
+    /// 解析失败时备份原文件并以空会话继续，不能静默丢历史。
+    #[test]
+    fn open_backs_up_corrupt_session() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("broken.jsonl");
+        let meta = "{\"id\":\"broken-1\",\"cwd\":\"/tmp\",\"createdAt\":\"2026-12-01T00:00:00Z\"}";
+        std::fs::write(&path, format!("{meta}\n{{\"id\":\"e1\",broken\n")).unwrap();
+
+        let s = Session::open(&path, None);
+        assert!(s.get_entries().is_empty());
+
+        let backups: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "expected one backup, got {backups:?}");
+        // 原文件保持不变。
+        assert!(std::fs::read_to_string(&path).unwrap().contains("broken"));
+    }
+
+    /// fork 后的会话必须记录目标项目目录，而不是 "."。
+    #[test]
+    fn fork_session_records_target_cwd() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = tmp.path().join("source.jsonl");
+        let meta = "{\"id\":\"src-1\",\"cwd\":\"/old\",\"createdAt\":\"2026-12-01T00:00:00Z\"}";
+        let entry = "{\"id\":\"e1\",\"parent_id\":null,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"timestamp\":1},\"timestamp\":1}";
+        std::fs::write(&source, format!("{meta}\n{entry}\n")).unwrap();
+
+        let target_dir = tmp.path().join("forked");
+        let id = fork_session(&source, &target_dir, Path::new("/new-proj"), None, None).unwrap();
+        let mut files: Vec<_> = std::fs::read_dir(&target_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 1);
+        let body = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(body.contains("\"cwd\":\"/new-proj\""), "body: {body}");
+        assert!(body.contains(&id), "body: {body}");
+        assert!(!body.contains("\"cwd\":\".\""), "body: {body}");
+    }
+
+    /// dry-run 即使会话尚未落盘也不写文件。
+    #[test]
+    fn prune_dry_run_never_writes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = Session::in_memory(tmp.path());
+        s.append_message(user_msg("hello"));
+        let report = s.prune_images(1, true).unwrap();
+        assert!(report.dry_run);
+        assert_eq!(jsonl_names(tmp.path()), Vec::<String>::new());
     }
 }

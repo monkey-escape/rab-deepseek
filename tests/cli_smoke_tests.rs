@@ -14,6 +14,20 @@ fn rab(home: &Path, args: &[&str]) -> Output {
         .expect("spawn rab")
 }
 
+fn jsonl_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files
+}
+
 fn parse_single_json(output: &Output) -> serde_json::Value {
     assert!(
         output.status.success(),
@@ -150,4 +164,163 @@ fn local_command_failure_keeps_single_json_object() {
             .is_some_and(|e| e.contains("未找到记忆")),
         "json={json}"
     );
+}
+
+#[test]
+fn early_image_modality_failure_keeps_single_json_object() {
+    // deepseek-v4-pro 是 text-only：校验在发请求前失败，不触网。
+    let home = tempfile::tempdir().unwrap();
+    let image = home.path().join("x.png");
+    std::fs::write(&image, b"not-a-real-png").unwrap();
+    let output = rab(
+        home.path(),
+        &[
+            "--json",
+            "--no-session",
+            "--model",
+            "deepseek-v4-pro",
+            "--image",
+            image.to_str().unwrap(),
+            "hi",
+        ],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.lines().count(), 1, "stdout={stdout}");
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(json["ok"], false);
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("不支持图片输入")),
+        "json={json}"
+    );
+}
+
+#[test]
+fn export_flag_writes_html() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("2026-12-01T00-00-00Z_s1.jsonl");
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"id\":\"s1\",\"cwd\":\"/x\",\"createdAt\":\"2026-12-01T00:00:00Z\"}\n",
+            "{\"id\":\"e1\",\"parent_id\":null,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello export\"}],\"timestamp\":1},\"timestamp\":1}\n"
+        ),
+    )
+    .unwrap();
+
+    let out = home.path().join("out.html");
+    let output = rab(
+        home.path(),
+        &[
+            "--session-dir",
+            dir.to_str().unwrap(),
+            "--session",
+            path.to_str().unwrap(),
+            "--export",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("out.html"),
+        "stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let html = std::fs::read_to_string(&out).unwrap();
+    assert!(html.to_ascii_lowercase().contains("<html"), "not html");
+    // HTML 把会话数据以 base64 内嵌，明文不会出现在文件里；
+    // 用 .jsonl 导出验证内容确实被写入。
+    let jsonl_out = home.path().join("out.jsonl");
+    let jsonl_run = rab(
+        home.path(),
+        &[
+            "--session-dir",
+            dir.to_str().unwrap(),
+            "--session",
+            path.to_str().unwrap(),
+            "--export",
+            jsonl_out.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        jsonl_run.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&jsonl_run.stderr)
+    );
+    let jsonl = std::fs::read_to_string(&jsonl_out).unwrap();
+    assert!(jsonl.contains("hello export"), "jsonl: {jsonl}");
+}
+
+#[test]
+fn session_prune_images_dry_run_then_rewrite() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("2026-12-01T00-00-00Z_s1.jsonl");
+    let mut body =
+        String::from("{\"id\":\"s1\",\"cwd\":\"/x\",\"createdAt\":\"2026-12-01T00:00:00Z\"}\n");
+    for index in 1..=3 {
+        body.push_str(&format!(
+            "{{\"id\":\"e{index}\",\"parent_id\":null,\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"msg-{index}\"}},{{\"type\":\"image\",\"data\":\"QUJD\",\"mimeType\":\"image/png\"}}],\"timestamp\":{index}}},\"timestamp\":{index}}}\n"
+        ));
+    }
+    std::fs::write(&path, &body).unwrap();
+
+    let dir_arg = dir.to_str().unwrap();
+    let path_arg = path.to_str().unwrap();
+    let dry = rab(
+        home.path(),
+        &[
+            "--json",
+            "--session-dir",
+            dir_arg,
+            "--session",
+            path_arg,
+            "/session prune-images --keep 1 --dry-run",
+        ],
+    );
+    let json = parse_single_json(&dry);
+    assert!(json["text"].as_str().unwrap().contains("dry-run"));
+    let untouched = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(untouched.matches("\"type\":\"image\"").count(), 3);
+    // dry-run 不得写盘，也不得按元数据另建副本（P0-1/P0-4 回归）。
+    assert_eq!(
+        jsonl_files(&dir).len(),
+        1,
+        "dry-run created a copy: {:?}",
+        jsonl_files(&dir)
+    );
+
+    let real = rab(
+        home.path(),
+        &[
+            "--json",
+            "--session-dir",
+            dir_arg,
+            "--session",
+            path_arg,
+            "/session prune-images --keep 1",
+        ],
+    );
+    let json = parse_single_json(&real);
+    assert!(json["text"].as_str().unwrap().contains("清理 2 张"));
+    // 仍写回原路径，不产生副本。
+    assert_eq!(
+        jsonl_files(&dir).len(),
+        1,
+        "prune created a copy: {:?}",
+        jsonl_files(&dir)
+    );
+    let rewritten = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(rewritten.matches("\"type\":\"image\"").count(), 1);
+    assert_eq!(rewritten.matches("[图片已清理]").count(), 2);
+    assert!(rewritten.contains("msg-3"));
 }

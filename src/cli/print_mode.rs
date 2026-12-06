@@ -168,12 +168,15 @@ pub async fn run_print_mode(
     let user_message = crate::agent::types::user_message_with_images(&message, &images);
     let agent_message = AgentMessage::Llm(user_message.clone());
 
-    // Spawn agent loop (it blocks until done, sending events to yo_tx).
+    // 驱动器持有 Agent：每次从 req_rx 取一组消息跑一个回合，这样 stop 闸门
+    // 可以在同一进程内继续对话（Agent 不可 Clone，不能按回合重建任务）。
+    let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<AgentMessage>>();
     let agent_handle = tokio::spawn(async move {
-        agent
-            .prompt_messages_with_sender(vec![agent_message], yo_tx)
-            .await;
+        while let Some(msgs) = req_rx.recv().await {
+            agent.prompt_messages_with_sender(msgs, yo_tx.clone()).await;
+        }
     });
+    let _ = req_tx.send(vec![agent_message]);
 
     // Persist user prompt via AgentSession
     agent_session.send_user_message_obj(&AgentMessage::Llm(user_message));
@@ -189,6 +192,8 @@ pub async fn run_print_mode(
     };
     let mut tool_starts: HashMap<String, Instant> = HashMap::new();
     let mut error_reported = false;
+    // stop 闸门连续续跑次数（上限，防止死循环）。
+    let mut gate_continuations: u32 = 0;
 
     // Process events from yoagent with a timeout.
     loop {
@@ -347,6 +352,51 @@ pub async fn run_print_mode(
                     }
                 }
                 eprintln!();
+
+                // Stop 闸门：扩展要求继续时，把原因作为新用户消息再跑一回合。
+                // 供应商错误时不触发，避免在错误之上继续追加。
+                if !error_reported {
+                    let mut last_text = String::new();
+                    let mut stop_reason = String::new();
+                    for msg in messages.iter().rev() {
+                        if let Some(yoagent::types::Message::Assistant {
+                            stop_reason: reason,
+                            ..
+                        }) = msg.as_llm()
+                        {
+                            last_text = crate::agent::types::message_text(msg);
+                            stop_reason = format!("{reason:?}");
+                            break;
+                        }
+                    }
+                    let ctx = crate::extension::StopContext {
+                        last_assistant_text: last_text,
+                        stop_reason,
+                        continuation_count: gate_continuations,
+                    };
+                    if let Some((hook, reason)) = crate::extension::run_stop_hooks(&ctx) {
+                        const MAX_CONTINUATIONS: u32 = 8;
+                        if gate_continuations < MAX_CONTINUATIONS {
+                            gate_continuations += 1;
+                            eprintln!(
+                                "{} 停止闸门「{}」未放行，继续…",
+                                colored::Colorize::dimmed("↻"),
+                                hook
+                            );
+                            let msg = AgentMessage::Llm(
+                                crate::agent::types::user_message_with_images(&reason, &[]),
+                            );
+                            let _ = req_tx.send(vec![msg]);
+                            continue;
+                        }
+                        eprintln!(
+                            "{} 停止闸门「{}」连续 {} 次未放行，允许本轮结束。",
+                            colored::Colorize::yellow("!"),
+                            hook,
+                            MAX_CONTINUATIONS
+                        );
+                    }
+                }
             }
             yoagent::types::AgentEvent::MessageEnd { message } => {
                 if let Some(err) = crate::agent::types::message_error(message) {
@@ -407,6 +457,10 @@ pub async fn run_print_mode(
         }
     }
 
+    // 关闭驱动通道并等待 Agent 任务退出（超时分支已 abort，这里忽略错误）。
+    drop(req_tx);
+    let _ = agent_handle.await;
+
     // Run auto-compaction if needed
     match agent_session.check_auto_compact().await {
         Ok(true) => eprintln!("{}", colored::Colorize::dimmed("✓ 压缩已完成")),
@@ -416,6 +470,9 @@ pub async fn run_print_mode(
             colored::Colorize::yellow(format!("自动压缩已跳过：{}", e).as_str())
         ),
     }
+
+    // print 模式结束时清理可能存在的后台任务。
+    crate::builtin::tasks::kill_all();
 
     let duration_ms = started.elapsed().as_millis() as u64;
     finalize_report(report, json_output, duration_ms)

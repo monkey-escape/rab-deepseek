@@ -73,17 +73,23 @@ pub fn build_session(
                 std::process::exit(1);
             }
         };
+        // --fork 的目标目录：显式 --session-dir > 默认目录。
+        // 必须在这里解析出来，fork_from 不接受 None（否则 --fork 永远不可用）。
+        let sessions_dir = session_dir
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| crate::agent::session::get_default_session_dir(cwd));
         if let Some(ref sid) = args.session_id {
-            let sessions_dir = session_dir
-                .map(|d| d.to_path_buf())
-                .unwrap_or_else(|| crate::agent::session::get_default_session_dir(cwd));
             let sessions = crate::agent::session::list_sessions(&sessions_dir);
             if sessions.iter().any(|s| s.id == *sid) {
                 eprintln!("Session already exists with id '{}'", sid);
                 std::process::exit(1);
             }
         }
-        match crate::agent::AgentSession::fork_from(resolved.path(), cwd, session_dir) {
+        match crate::agent::AgentSession::fork_from(
+            resolved.path(),
+            cwd,
+            Some(sessions_dir.as_path()),
+        ) {
             Ok(s) => {
                 eprintln!("Forked session {}", s.session_id());
                 s
@@ -106,7 +112,9 @@ pub fn build_session(
                     }
                 }
                 let path = resolved.path().to_path_buf();
-                crate::agent::AgentSession::open(&path, session_dir, None)
+                // 未显式指定 --session-dir 时，会话文件所在目录即 session_dir，
+                // 否则归档压缩会因 session_dir 缺失而静默退化。
+                crate::agent::AgentSession::open(&path, session_dir.or(path.parent()), None)
             }
             Err(e) => {
                 eprintln!("Error: {}", e);
@@ -122,9 +130,11 @@ pub fn build_session(
         let sessions = crate::agent::session::list_sessions(&sessions_dir);
         let existing = sessions.iter().find(|s| s.id == *sid);
         if let Some(s) = existing {
-            crate::agent::AgentSession::open(&s.path, session_dir, None)
+            // 传已解析的 sessions_dir，否则 archive 压缩会因为 session_dir
+            // 缺失而静默退化为 LLM 摘要。
+            crate::agent::AgentSession::open(&s.path, Some(sessions_dir.as_path()), None)
         } else {
-            crate::agent::AgentSession::create(cwd, session_dir)
+            crate::agent::AgentSession::create(cwd, Some(sessions_dir.as_path()))
         }
     } else {
         crate::agent::AgentSession::create(cwd, session_dir)
@@ -155,6 +165,7 @@ pub fn build_builtin_extension(
     provider_models: &[(String, String)],
     settings: &Settings,
     supports_images: bool,
+    session_dir: Option<&std::path::Path>,
 ) -> BuiltinExtension {
     let builtin_ext = BuiltinExtension::new(cwd.to_path_buf());
     builtin_ext.set_available_models(available_models.to_vec());
@@ -164,6 +175,10 @@ pub fn build_builtin_extension(
         command_prefix: settings.shell_command_prefix.clone(),
         shell_path: settings.shell_path.clone(),
         operations: None,
+    };
+    let builtin_ext = match session_dir {
+        Some(dir) => builtin_ext.with_session_dir(dir),
+        None => builtin_ext,
     };
     builtin_ext
         .with_bash_options(bash_options)
@@ -220,6 +235,7 @@ pub fn rebuild_extensions(
     available_models: &[String],
     provider_models: &[(String, String)],
     supports_images: bool,
+    session_dir: Option<&std::path::Path>,
 ) -> Vec<Box<dyn Extension>> {
     let mut extensions: Vec<Box<dyn Extension>> = Vec::new();
 
@@ -230,6 +246,7 @@ pub fn rebuild_extensions(
         provider_models,
         settings,
         supports_images,
+        session_dir,
     );
     extensions.push(Box::new(builtin_ext));
 
@@ -287,6 +304,15 @@ pub fn register_hooks(extensions: &[Box<dyn Extension>], settings: &Settings) {
         .flat_map(|ext| ext.tool_hooks())
         .collect();
     crate::extension::register_tool_hooks(&all_hooks);
+
+    // 回合结束闸门：同一次注册流程里重建，避免 /reload 后残留旧钩子。
+    crate::extension::clear_stop_hooks();
+    let stop_hooks: Vec<crate::extension::StopHookRegistration> = extensions
+        .iter()
+        .filter(|ext| crate::extension::is_extension_enabled(ext.as_ref(), settings))
+        .flat_map(|ext| ext.stop_hooks())
+        .collect();
+    crate::extension::register_stop_hooks(&stop_hooks);
 }
 
 // ── Skills loading ─────────────────────────────────────────────
@@ -426,8 +452,22 @@ pub async fn run_print(
     json_output: bool,
     image_paths: Vec<String>,
 ) -> anyhow::Result<()> {
+    let provider = resolved
+        .as_ref()
+        .map(|r| r.model_config.provider.as_str())
+        .unwrap_or("");
+
     // 图片在启动阶段统一处理；任何一张失败都直接报错，避免发半套附件。
-    let images = crate::util::image::load_image_attachments(&image_paths)?;
+    // --json 模式下仍需先在 stdout 输出标准错误对象，再以非零码退出。
+    let images = match crate::util::image::load_image_attachments(&image_paths) {
+        Ok(images) => images,
+        Err(err) => {
+            if json_output {
+                crate::cli::print_mode::emit_local_json_error(&model, provider, &err.to_string())?;
+            }
+            return Err(err);
+        }
+    };
     for image in &images {
         for hint in &image.hints {
             eprintln!("note: {}: {}", image.path.display(), hint);
@@ -472,10 +512,6 @@ pub async fn run_print(
         .map(|r| r.rab_compat.clone())
         .unwrap_or_default();
     let thinking_map = resolved.as_ref().and_then(|r| r.thinking_map.clone());
-    let provider = resolved
-        .as_ref()
-        .map(|r| r.model_config.provider.as_str())
-        .unwrap_or("");
 
     // Print-mode equivalents of the TUI info commands (no LLM call).
     let trimmed_message = message.trim();
@@ -486,13 +522,66 @@ pub async fn run_print(
             agent_session.session(),
             Some(&registry),
         ));
-    } else if trimmed_message == "/session" {
-        local_command = Some(crate::agent::session::format_session_info(
-            agent_session.session(),
-        ));
+    } else if trimmed_message == "/doctor" {
+        local_command = Some(crate::builtin::doctor::format_report(agent_session.cwd()));
+    } else if trimmed_message == "/session" || trimmed_message.starts_with("/session ") {
+        let sub = trimmed_message
+            .strip_prefix("/session")
+            .unwrap_or("")
+            .trim();
+        if sub.is_empty() {
+            local_command = Some(crate::agent::session::format_session_info(
+                agent_session.session(),
+            ));
+        } else if let Some(rest) = sub.strip_prefix("prune-images")
+            && (rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace))
+        {
+            match crate::builtin::session_cmd::parse_prune_images(rest) {
+                Ok(parsed) => {
+                    match crate::builtin::session_cmd::prune(
+                        &mut agent_session,
+                        parsed.keep,
+                        parsed.dry_run,
+                    ) {
+                        Ok(report) => {
+                            local_command =
+                                Some(crate::builtin::session_cmd::format_prune_report(&report));
+                        }
+                        Err(e) => local_error = Some(e.to_string()),
+                    }
+                }
+                Err(e) => {
+                    local_error = Some(format!(
+                        "{e}\n用法：/session prune-images [--keep N] [--dry-run]"
+                    ));
+                }
+            }
+        } else {
+            local_command =
+                Some("用法：/session [prune-images [--keep N] [--dry-run]]".to_string());
+        }
+    } else if trimmed_message == "/history" || trimmed_message.starts_with("/history ") {
+        // `--no-session` 没有会话目录，退回当前项目的默认目录。
+        let configured = agent_session.session_dir();
+        let dir = if configured.as_os_str().is_empty() {
+            crate::agent::session::get_default_session_dir(agent_session.cwd())
+        } else {
+            configured.to_path_buf()
+        };
+        let args = trimmed_message
+            .strip_prefix("/history")
+            .unwrap_or("")
+            .trim();
+        match crate::builtin::session_search::history_command(&dir, args) {
+            Ok(output) => local_command = Some(output),
+            Err(e) => local_error = Some(e.to_string()),
+        }
     } else if trimmed_message == "/memory" || trimmed_message.starts_with("/memory ") {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let store = crate::memory::MemoryStore::new(&cwd, &crate::cli::args::get_agent_dir());
+        // 与会话绑定：--session 打开其它项目的会话时，项目记忆应属该会话而非进程 cwd。
+        let store = crate::memory::MemoryStore::new(
+            agent_session.cwd(),
+            &crate::cli::args::get_agent_dir(),
+        );
         let args = trimmed_message.strip_prefix("/memory").unwrap_or("").trim();
         match crate::builtin::memory_cmd::execute(&store, args, settings.memory_stale_after_days())
         {
@@ -526,6 +615,16 @@ pub async fn run_print(
     }
 
     agent_session.set_registry(registry);
+    // 图片保留策略：压缩后的上下文只保留有限图片，避免每轮重复发送超大 base64。
+    if !images.is_empty() {
+        let existing = agent_session.context_image_count();
+        if let Err(msg) = crate::util::image::check_image_budget(existing, images.len()) {
+            if json_output {
+                crate::cli::print_mode::emit_local_json_error(&model, provider, &msg)?;
+            }
+            anyhow::bail!(msg);
+        }
+    }
     let tool_texts: Vec<String> = agent_tools
         .iter()
         .map(|t| format!("{} {} {}", t.name(), t.description(), t.parameters_schema()))

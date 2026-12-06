@@ -10,6 +10,10 @@ use rab::tui::keybindings::init_keybindings;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // panic 时先复位终端（kitty 协议 / bracketed paste / raw mode / 光标），
+    // 否则一次 panic 会让 shell 的按键与粘贴行为异常。
+    rab::tui::terminal::install_panic_hook();
+
     // Opt-in logging: set RAB_LOG=debug|info|warn|rab=debug to enable.
     // Silent by default; diagnostics (e.g. cache-prefix rewrites) go to stderr.
     if let Ok(filter) = std::env::var("RAB_LOG") {
@@ -130,14 +134,51 @@ async fn main() -> anyhow::Result<()> {
         .as_ref()
         .map(std::path::PathBuf::from);
 
-    // Handle --export
-    if args.export_path.is_some() {
-        eprintln!("Export to HTML is not yet implemented. See --export in pi.");
-        std::process::exit(1);
-    }
-
     // Build session
     let mut session = run::build_session(&args, &cwd, session_dir.as_deref());
+
+    // Handle --export: write the (possibly resumed) session and exit.
+    // `.jsonl` 导出为线性 JSONL，其余按 HTML 处理。
+    if let Some(ref export_target) = args.export_path {
+        let result = if export_target.to_ascii_lowercase().ends_with(".jsonl") {
+            rab::builtin::export::export_to_jsonl(session.session(), &cwd, Some(export_target))
+        } else {
+            rab::builtin::export::export_to_html(
+                session.session(),
+                None,
+                &cwd,
+                Some(export_target),
+                None,
+            )
+        };
+        match result {
+            Ok(path) => {
+                let display = path.display().to_string();
+                if args.json_output {
+                    rab::cli::print_mode::emit_local_json_result(
+                        &model,
+                        settings.provider(),
+                        &display,
+                    )?;
+                } else {
+                    println!("{display}");
+                }
+                return Ok(());
+            }
+            Err(err) => anyhow::bail!("导出失败：{err}"),
+        }
+    }
+
+    // 有效会话目录：`--session <其它目录的文件>` 时以会话文件所在目录为准，
+    // 否则 builtin 扩展里的 session_search / /history 会搜错目录。
+    let effective_session_dir: Option<std::path::PathBuf> = {
+        let dir = session.session_dir();
+        if dir.as_os_str().is_empty() {
+            session_dir.clone()
+        } else {
+            Some(dir.to_path_buf())
+        }
+    };
 
     // Set session name if provided
     if let Some(ref name) = args.session_name
@@ -159,11 +200,20 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(true);
     // 图片能力必须匹配：text-only 模型直接拒绝，避免把 base64 发给不支持的模型。
     if !args.images.is_empty() && !supports_images {
-        anyhow::bail!(
+        let msg = format!(
             "模型 '{}' 不支持图片输入（catalog 的 input 模态不含 image）。\
              请改用支持图片的模型（如 deepseek-flash），或移除 --image。",
             model
         );
+        // --json 模式下早期失败也要输出标准错误对象，保持 stdout 契约。
+        if args.json_output {
+            let provider = resolved
+                .as_ref()
+                .map(|r| r.model_config.provider.as_str())
+                .unwrap_or(settings.provider());
+            rab::cli::print_mode::emit_local_json_error(&model, provider, &msg)?;
+        }
+        anyhow::bail!(msg);
     }
     let builtin_ext = run::build_builtin_extension(
         &cwd,
@@ -171,6 +221,7 @@ async fn main() -> anyhow::Result<()> {
         &provider_models,
         &settings,
         supports_images,
+        effective_session_dir.as_deref(),
     );
     let mut extensions = run::build_extensions(&cwd, &agent_dir, &settings).await;
     extensions.insert(0, Box::new(builtin_ext));
