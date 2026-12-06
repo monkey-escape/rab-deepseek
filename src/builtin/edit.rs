@@ -736,10 +736,16 @@ fn apply_edits_and_compute_diff(
     sorted.sort_by_key(|(pos, _, _)| *pos);
 
     let (base_content, new_content) = if is_fuzzy_space {
-        // Build replacement tuples for the preserving function
+        // 模糊空间下 newText 也必须归一到 LF：否则模型给出的 CRLF 会直接
+        // 拼进 LF 文件，混行尾（与 `restore_line_endings` 的假设冲突）。
+        let normalized_new_texts: Vec<String> = sorted
+            .iter()
+            .map(|(_, _, edit)| normalize_to_lf(&edit.new_text))
+            .collect();
         let mapped_refs: Vec<(usize, usize, &str)> = sorted
             .iter()
-            .map(|(start, end, edit)| (*start, *end - *start, &edit.new_text[..]))
+            .zip(normalized_new_texts.iter())
+            .map(|((start, end, _), text)| (*start, *end - *start, text.as_str()))
             .collect();
 
         let new_content =
@@ -1661,6 +1667,30 @@ mod tests {
         // Pi behavior: exact match ("hello world" is a substring of "hello world  "),
         // so trailing whitespace on unchanged suffix is preserved.
         assert_eq!(content, "hi there  \nnext line\n");
+    }
+
+    #[tokio::test]
+    async fn fuzzy_match_normalizes_crlf_in_new_text() {
+        let (tool, tmp) = make_tool();
+        let path = tmp.join("fuzzy_crlf.txt");
+        std::fs::write(&path, "he said \u{201C}hello\u{201D}\n").unwrap();
+
+        // 触发模糊匹配（智能引号），newText 含 CRLF。
+        exec_ok(
+            &tool,
+            serde_json::json!({
+                "path": path.to_str().unwrap(),
+                "edits": [{"oldText": "he said \"hello\"", "newText": "she said \"hi\"\r\nsecond line"}]
+            }),
+        )
+        .await;
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !content.contains('\r'),
+            "CRLF leaked into LF file: {content:?}"
+        );
+        assert!(content.contains("second line"));
     }
 
     #[tokio::test]
