@@ -54,10 +54,9 @@
   建议：改为保存每条消息的短哈希 + 角色 + 字节数，判定 First/Same/Append/Return/Rewrite；或仅在 `tracing::enabled!(DEBUG)` 时执行详细诊断。
   阻塞：需要先有请求体积/耗时基准，避免凭感觉重构诊断代码。
 
-- [ ] **D-8** 行尾规范化与提交策略（对应 `P3-19`）。
-  现状：`git ls-files --eol` 显示 144 个 CRLF 文件；仓库无 `.gitattributes`；Windows Git 与 WSL Git 对同一工作区显示不同的 modified 集合。
-  建议：新增 `.gitattributes`（`* text=auto eol=lf`）；先只提交实质改动，再单独一次“规范化行尾”提交；之后统一在 WSL 侧操作。
-  阻塞：需要用户决定提交时机与是否重写历史；本仓库约定不自动 commit，因此未执行。
+- [x] **D-8** 行尾规范化与提交策略（对应 `P3-19`）。
+  决策（2026-12-06）：采用仓库级声明式方案——`.gitattributes` 设 `* text=auto eol=lf`（优先于 Windows `core.autocrlf=true`），`scripts/check-eol.sh` 提供 `--check`/`--fix`，AGENTS 增加 Line endings 约定。已用 `--fix` 路径重写索引与工作区，Windows 与 WSL 的 `git status` 归零。
+  未采用：修改全局 `core.autocrlf`（影响其它仓库）、把仓库移到 ext4（与开发循环冲突）、skill（这是仓库本地配置，不是跨项目工作流）。
 
 ## 已决策（不采纳）
 

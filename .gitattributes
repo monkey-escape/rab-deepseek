@@ -1,0 +1,14 @@
+# 仓库统一使用 LF。该文件优先于 Windows Git 的 core.autocrlf=true：
+# 即使系统配置为 true，检出也按 eol=lf 写工作区，WSL 与 Windows 行为一致。
+* text=auto eol=lf
+
+# 显式标记二进制，避免被 text=auto 误判后转换。
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.pdf binary

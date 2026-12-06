@@ -110,6 +110,11 @@
 - Prefer script files over long inline one-liners when a command needs quoting, pipelines, or loops.
 - Offline CLI contract smoke: `cargo test --test cli_smoke_tests`. Live smoke (real API cost): `RAB_LIVE=1 RAB_BIN=/root/rab-target/debug/rab bash scripts/live-smoke.sh`.
 
+## Line endings
+- The repository is LF-only: `.gitattributes` sets `* text=auto eol=lf`, which overrides Windows `core.autocrlf=true`. Never commit CRLF.
+- Before a commit that touches many files, run `bash scripts/check-eol.sh`; it must print OK. `--fix` force-rewrites the index/worktree according to `.gitattributes` and refuses unless the tree is clean.
+- If WSL Git reports files as modified while Windows Git is clean, the worktree was checked out as CRLF. Run the check script instead of committing the noise; do not "fix" it with `core.autocrlf` changes in one shell only.
+
 ## Review and handover tracking
 - Review findings live only in `HANDOVER_REVIEW.md` (todo list, `[ ]` → `[x]`); decisions and contested claims live in `HANDOVER_DISPUTES.md`. Do not add one-off review reports.
 - Mark an item `[x]` only after the fix is implemented and the full fmt/check/clippy/test loop passes; record the date and verification. New findings get the next sequential ID and are appended to their severity section.
