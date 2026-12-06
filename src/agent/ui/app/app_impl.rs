@@ -877,6 +877,10 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
                         .append_label_change(&entry_id, label.as_deref());
                 }
             }
+            // label 只改内存条目：立即落盘，避免打完标注就退出时丢失。
+            if let Some(ref mut session) = app.session {
+                session.ensure_flushed();
+            }
         }
 
         // Check overlay result signal

@@ -1487,7 +1487,9 @@ pub fn fork_session(
     let file_ts = meta.created_at.replace([':', '.'], "-");
     let file_name = format!("{}_{}.jsonl", file_ts, meta.id);
     let target_path = target_dir.join(&file_name);
-    fs::write(&target_path, format!("{}\n{}\n", meta_json, entries_json))?;
+    // 会话文件一律原子写（同 `flush`）：避免中途失败留下半截 JSONL。
+    write_session_atomic(&target_path, &format!("{}\n{}\n", meta_json, entries_json))
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     Ok(id)
 }

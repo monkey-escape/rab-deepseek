@@ -478,6 +478,8 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             // Persist name in session
             if let Some(ref mut s) = app.session {
                 s.session_mut().append_session_info(&name);
+                // 名称写在 meta 行：不立即落盘的话，用户改名后直接退出会丢失。
+                s.ensure_flushed();
             }
 
             // Check if name was normalized (pi-compatible normalization warning)

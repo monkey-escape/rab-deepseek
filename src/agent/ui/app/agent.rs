@@ -415,7 +415,16 @@ pub fn handle_session_picker_input(app: &mut App, key: &crossterm::event::KeyEve
                 if let Some((path, name)) = picker.take_pending_rename() {
                     let mut session = crate::agent::session::Session::open(&path, Some(&app.cwd));
                     session.append_session_info(&name);
-                    app.status_text = Some(format!("会话已重命名为：{}", name));
+                    // `flush(None)` 写回打开时的文件路径；不 flush 的话这个临时
+                    // Session 实例随作用域销毁，重命名永远不落盘。
+                    match session.flush(None) {
+                        Ok(()) => {
+                            app.status_text = Some(format!("会话已重命名为：{name}"));
+                        }
+                        Err(err) => {
+                            app.status_text = Some(format!("重命名写入失败：{err}"));
+                        }
+                    }
                 }
             }
             KeyCode::Char(c) => {
