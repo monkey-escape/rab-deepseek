@@ -126,7 +126,7 @@ impl FileAuthStorageBackend {
     ) -> std::io::Result<T> {
         use std::io::{Read, Seek, Write};
 
-        self.with_exclusive_lock(|file| {
+        self.with_exclusive_lock(|file| -> std::io::Result<T> {
             // Read current content through the locked handle
             let content = {
                 let mut s = String::new();
@@ -142,13 +142,15 @@ impl FileAuthStorageBackend {
             if let Some(new_content) = next {
                 // Write through the already-open handle to avoid a second
                 // open which would cause a sharing violation on Windows.
-                file.set_len(0).ok();
-                file.rewind().ok();
-                file.write_all(new_content.as_bytes()).ok();
-                file.flush().ok();
+                // 写入错误必须上报：静默失败会让调用方以为凭据已保存，
+                // 而 set_len 失败后追加写入还会截断/污染 JSON。
+                file.set_len(0)?;
+                file.rewind()?;
+                file.write_all(new_content.as_bytes())?;
+                file.flush()?;
             }
-            result
-        })
+            Ok(result)
+        })?
     }
 }
 
