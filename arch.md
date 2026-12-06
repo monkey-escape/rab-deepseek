@@ -1066,8 +1066,8 @@ The former monolithic `app.rs` (~5K+ lines) was split into:
 | `ACTION_APP_HELP` | `app.help` | Ctrl+H |
 | `ACTION_APP_HISTORY_UP` | `app.historyUp` | Ctrl+Up |
 | `ACTION_APP_HISTORY_DOWN` | `app.historyDown` | Ctrl+Down |
-| `ACTION_APP_MESSAGE_FOLLOW_UP` | `app.message.followUp` | Alt+Enter |
-| `ACTION_APP_MESSAGE_DEQUEUE` | `app.message.dequeue` | Alt+Up |
+| `ACTION_APP_MESSAGE_FOLLOW_UP` | `app.message.followUp` | Ctrl+Enter / Alt+Enter |
+| `ACTION_APP_MESSAGE_DEQUEUE` | `app.message.dequeue` | Alt+P |
 | `ACTION_APP_COMPACT_TOGGLE` | `app.compact.toggle` | Shift+Ctrl+C |
 | `ACTION_APP_SESSION_NEW` | `app.session.new` | Ctrl+N |
 | `ACTION_APP_SESSION_TREE` | `app.session.tree` | Ctrl+G |
@@ -1075,7 +1075,7 @@ The former monolithic `app.rs` (~5K+ lines) was split into:
 | `ACTION_APP_SESSION_RESUME` | `app.session.resume` | Ctrl+R |
 | `ACTION_INPUT_SUBMIT` | `tui.input.submit` | Enter |
 | `ACTION_INPUT_TAB` | `tui.input.tab` | Tab |
-| `ACTION_INPUT_NEW_LINE` | `tui.input.newLine` | Alt+Enter (when idle) |
+| `ACTION_INPUT_NEW_LINE` | `tui.input.newLine` | Shift+Enter / Ctrl+J |
 | `ACTION_INPUT_COPY` | `tui.input.copy` | Ctrl+Shift+C |
 
 All bindings customizable via `~/.rab/keybindings.json`.

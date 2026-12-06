@@ -38,11 +38,12 @@
   推荐：A，语义正确但需要分支测试（主分支 2 图 + 后建分支 3 图 + 回到主分支）。
   阻塞：产品语义选择 + 测试成本。
 
-- [ ] **D-5** 记忆路径与 `--session` 跨项目语义（对应 `P2-13` / `P3-30`）。
+- [x] **D-5** 记忆路径与 `--session` 跨项目语义（对应 `P2-13` / `P3-30`）。
   现状：print 模式用 `agent_session.cwd()`，TUI 的 `MemoryCommand` / `remember` / `memory` 工具与召回 store 仍用进程 cwd；`McpExtension::on_session_start("reload")` 也用进程 cwd 重新加载 MCP 配置。
   方案 A：统一以会话 cwd 为准，`Extension` 增加 `set_cwd` 或在构造时传入会话 cwd。
   方案 B：明确“会话目录 = 进程 cwd”，移除跨项目 `--session` 支持。
   推荐：A（与 `--session` 能力一致），但需要同步 `BuiltinExtension` 的构造与切换路径。
+  决策（2026-12-07，采用 A 的窄范围）：项目作用域 = 会话 cwd，适用于记忆（pinned/index/recall、memory 工具与 `/memory`）与 MCP 配置；文件工具、上下文文件与技能仍以启动工作区为准（与 print 模式现状一致，避免跨项目恢复时改变 shell 工具行为）。实现：`Extension::set_cwd`；`BuiltinExtension` 拆分 `cwd`/`memory_cwd`；`McpExtension` 保存 cwd 并在 reload 时读取；main 启动、TUI `switch_to_session` 与 `/reload` 传播。验证：`set_cwd_updates_memory_scope_only`、`reload_uses_the_session_cwd`、`project_cwd_prefers_the_session_cwd`，`fmt/check/clippy/test --workspace` 全过（lib 629）。
 
 - [ ] **D-6** `verify` / `upsert` 的记忆语义（对应 `P3-18`）。
   现状：`verify` 只刷 `last_verified_at`，已过期条目仍显示 `已过期`；`upsert` 无条件清空 `last_verified_at`（`updated_at=now` 仍算新鲜）。
@@ -66,6 +67,8 @@
   现状（决策前）：等待者通过 `Notify` 链串联，`notify_one` 与清理都在 `f().await` 之后；future 被 drop/panic 时不释放，后续同文件编辑永久挂起。key 为 `resolve_path` 结果（未规范化）。
   决策（2026-12-06，采用 RAII guard）：用一个在 `Drop` 里 `notify_one` 并做“仍是最新则移除”的 guard 覆盖等待+执行+清理，future 被 drop 或 panic 时同样释放等待者；key 改用 `resolve_and_canonicalize`（文件尚不存在时回退到绝对路径）。保留按文件并行的语义，接口不变。
   已实现（2026-12-06）：新增 `QueueSlot`，注册后立即接管释放；失败路径不再由顺序语句负责。回归测试覆盖取消等待者与路径等价 key；`fmt/check/clippy/test` 全过。
+  复核（2026-12-07，PASS4）：`P2-30` 指出取消“等待中的”槽位会删除最新条目，后继以 `prev=None` 与仍在运行的操作并发；修复时需重新评估本决策（per-key mutex 或区分 running/waiting）。
+  修订（2026-12-07，改为 per-key mutex）：放弃 `Notify` 链与 `QueueSlot`，改为 `HashMap<String, Weak<tokio::sync::Mutex<()>>>`。每个 key 一个异步互斥锁，等待者持有 `Arc` 排队；future 被 drop 只会退出队列，不会释放运行者的锁。仅在 map 锁内确认 `strong_count == 1` 且 weak 仍指向当前锁时移除条目，避免清理与后继升级竞争。key 规范化不变，接口不变；回归测试 `cancelled_waiter_does_not_admit_the_next_waiter` 覆盖“A 运行、B 取消、C 必须等 A”，`fmt/check/clippy/test` 全过。
 
 ## 已决策（不采纳）
 

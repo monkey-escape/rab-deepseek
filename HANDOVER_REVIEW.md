@@ -84,7 +84,8 @@
   已解决（2026-12-06；新增 `target_cwd` 参数，三处 TUI 调用传 `app.cwd`；回归测试 `fork_session_records_target_cwd`）。
 - [x] **P2-12** compaction 的 `abort_compaction` 未接入 LLM 调用，实际不可中止。
   已解决（2026-12-06；删除名不副实的 API 与 `compaction_cancel`，不再宣称 pi-compatible abort）。
-- [ ] **P2-13** TUI 侧记忆读写仍绑定进程 cwd，与 print 模式不一致。 → `D-5`
+- [x] **P2-13** TUI 侧记忆读写仍绑定进程 cwd，与 print 模式不一致。 → `D-5`
+  已解决（2026-12-07，按 `D-5` 方案 A）：新增 `Extension::set_cwd`；`BuiltinExtension` 拆分 `cwd`（文件工具，仍为启动工作区）与 `memory_cwd`（记忆工具/命令）；TUI recall、记忆选择器与启动 pinned/index 改用会话 cwd；跨项目 `--session` 时 main 以 `session.session().cwd()` 同步扩展。回归测试 `set_cwd_updates_memory_scope_only`、`project_cwd_prefers_the_session_cwd`。
 - [x] **P2-14** `file_search` guideline 引用默认关闭的 tree-sitter 工具。
   已解决（2026-12-06；guideline 只保留 grep 语义，tree-sitter 扩展自带指引）。
 - [x] **P2-15** `auth.json` 打开/加锁失败会 panic。
@@ -116,7 +117,9 @@
 - [x] **P2-27** 溢出恢复从未接入：`AgentSession::check_overflow_compact` 与 `is_context_overflow_error` 没有任何调用者，provider 报 `ContextOverflow` 时不会自动 LLM 压缩并重试，只能靠 yoagent 内部的丢弃式压缩或手动 `/compact`。
   已解决（2026-12-06，按建议）：`is_context_overflow_error` 同时检查 `error_message`；自动恢复由 `compaction.overflowRecovery`（默认 `true`）与 `compaction.overflowRetryLimit`（默认 `1`，`0` 关闭）控制，关闭或达上限时报错并提示 `/compact`；TUI 经 `pending_preloaded_msgs` 重发**完整** user 消息（保留图片），print 重发原 `AgentMessage`；摘要失败不写 compaction entry；测试 `detects_overflow_from_error_message`、`applies_overflow_recovery_config`。
   复审补充（2026-12-06）：重发时仅在 `preloaded` 存在时跳过文本副本，`preloaded` 被 Alt+P 收回时回退文本重发（否则会丢消息）；print 重试时同时清空 `rejected`；回归测试 `overflow_retry_skips_text_only_when_preloaded_exists`。
-- [ ] **P2-28** `session_search::make_snippet` 用小写副本的字节偏移切原文；`İ` 等字符小写后会变长，偏移可超过原文长度，导致 `text[start..end]` 因 `start > end` panic。
+  复核结论（2026-12-07，PASS4）：TUI 的图像重发与 live Agent 去重已补，但 print 模式仍未把压缩应用到运行中的 Agent（`P1-24`）、恢复失败仍退出 0（`P1-25`）、TUI 会话/聊天仍保留重复 user（`P2-29`）。三条关闭前本项不勾选。
+  已解决（2026-12-07；`P1-24`/`P1-25`/`P2-29` 全部关闭后复核：print 通过驱动命令 `ReplaceMessages` 同步压缩上下文并重发完整 user，恢复失败写 `report.error`；TUI/print 均在压缩前裁剪失败回合。验证：`cargo fmt/check/clippy/test --workspace` 全过，lib 624，新增 `print_mode_overflow` 集成测试与 `overflow_recovery_failure_exits_nonzero_with_single_json_object`）。
+- [x] **P2-28** `session_search::make_snippet` 用小写副本的字节偏移切原文；`İ` 等字符小写后会变长，偏移可超过原文长度，导致 `text[start..end]` 因 `start > end` panic。
   已解决（2026-12-06；偏移先夹到 `text.len()`；回归测试 `snippet_tolerates_lowercase_byte_offset_growth`、`make_snippet_clamps_out_of_range_position`）。
 
 ### P3（健壮性 / 整洁）
@@ -130,14 +133,49 @@
 - [x] **P3-24** compaction 生命周期事件是死代码：`on_compaction_event` 无调用者，`CompactionEvent::Start/End` 只发给空监听器；且 `_run_compaction` 在阈值/cut point/收益比提前返回时不发 `End`，一旦将来接入会留下“开始但永不结束”的状态。 → `D-14`
   已解决（2026-12-06，保留）：恢复 `CompactionEvent` / `CompactionEventCallback` / `on_compaction_event` / `will_retry`；`Start` 移到所有提前返回检查之后，成功与失败均发 `End`（失败时 `aborted=true, result=None`）。当前仍无消费者，作为扩展/UI 的预留接入点保留，`on_compaction_event` 已注释说明；下一轮审查若无实际用途再评估删除。
 - [x] **P3-28** `file_mutation_queue` 在 future 被 drop 或 panic 时既不 `notify_one` 也不清理，同一文件的后续编辑会永久挂起；队列 key 使用未规范化路径，`src/a.rs` 与 `./src/a.rs` 会并行编辑同一文件。 → `D-15`
-  已解决（2026-12-06；按 `D-15` 引入 `QueueSlot` RAII guard，注册即接管通知与清理；key 改用 `resolve_and_canonicalize`；回归测试 `cancelled_waiter_does_not_strand_the_queue`、`equivalent_paths_normalize_to_one_key`）。
+  已解决（2026-12-06；按 `D-15` 引入 `QueueSlot` RAII guard，注册即接管通知与清理；key 改用 `resolve_and_canonicalize`；回归测试 `cancelled_waiter_does_not_strand_the_queue`、`equivalent_paths_normalize_to_one_key`。后续 `P2-30` 发现取消等待者仍可破坏互斥，2026-12-07 按 `D-15` 修订为 per-key mutex + weak map）。
 - [x] **P3-29** Rhai 扩展 hook（before/after/stop）调用失败一律 `.ok()?` 静默丢弃，扩展脚本报错时没有任何日志。
   已解决（2026-12-06；`call_before` / `call_after` / `call_stop` 失败改为 `tracing::warn!` 并带 `<插件>.<工具>.before/after` 或 `<插件>.stop[i]` 标签，仍保持“脚本错误不致命”语义）。
-- [ ] **P3-30** `McpExtension::on_session_start("reload")` 用进程 cwd（`Path::new(".")`）重新加载 MCP 配置，跨项目的 `--session` 或 TUI 切换后加载的是错误目录的配置。 → `D-5`
-- [ ] **P3-31** 压缩摘要请求的 token 不计入会话成本：`_run_compaction` 丢弃 `call_provider_for_summary` 返回的 usage（`_history_usage` / `_prefix_usage` / `_usage`），手动 `/compact`、自动压缩与溢出恢复均受影响，`/session`、footer 成本与 `--json` 的 usage 都少算这部分。
+- [x] **P3-30** `McpExtension::on_session_start("reload")` 用进程 cwd（`Path::new(".")`）重新加载 MCP 配置，跨项目的 `--session` 或 TUI 切换后加载的是错误目录的配置。 → `D-5`
+  已解决（2026-12-07）：`McpExtension` 保存项目 cwd（`Mutex<PathBuf>`），`from_cwd` 初始化、`set_cwd` 更新、reload 从该目录读取 `.rab/mcp.json`；跨项目启动、TUI `switch_to_session` 与 `/reload` 重建扩展后都会同步 cwd 并触发 reload。回归测试 `reload_uses_the_session_cwd`。
+- [x] **P3-31** 压缩摘要请求的 token 不计入会话成本：`_run_compaction` 丢弃 `call_provider_for_summary` 返回的 usage（`_history_usage` / `_prefix_usage` / `_usage`），手动 `/compact`、自动压缩与溢出恢复均受影响，`/session`、footer 成本与 `--json` 的 usage 都少算这部分。
   方案：把摘要 usage 记成 `session/cost` 扩展条目（或至少 `tracing` 记录），并确认不影响 DeepSeek 前缀缓存（costonly 条目不进上下文）。
-- [ ] **P3-32** 树摘要输入框（`overlays.rs`）把 `Ctrl+Enter` 当换行，与主输入框的 `Ctrl+Enter` = 排队不一致；`Shift+Enter` / `Ctrl+J` 也换行。
+  已解决（2026-12-07；`call_provider_for_summary` 返回并按摘要模型定价 `(text, usage, cost)`；`_run_compaction` 汇总拆分轮次的多条摘要后写入 `session/cost`（`source=summary`，无 `targetId`，不进上下文），分支摘要同样入账；`Session::total_cost`/`summary_usage` 供 `/session` 与 footer 汇总，print `--json` 通过 `take_last_summary_usage` 并入 usage。回归测试 `summary_cost_and_usage_are_counted`、`overflow_recovery_rebuilds_agent_and_keeps_one_user_copy` 断言 20/10 tokens 与成本入账）。
+- [x] **P3-32** 树摘要输入框（`overlays.rs`）把 `Ctrl+Enter` 当换行，与主输入框的 `Ctrl+Enter` = 排队不一致；`Shift+Enter` / `Ctrl+J` 也换行。
   方案：统一为 `Shift+Enter` / `Ctrl+J` 换行，`Ctrl+Enter` 与主界面保持一致；或保留现行为并在帮助中注明该差异。
+  已解决（2026-12-07；新增 `classify_summary_prompt_key`：无修饰 Enter/Ctrl+Enter 提交，Shift+Enter/Ctrl+J 换行，Alt+Enter 无动作；输入提示与帮助同步。回归测试 `summary_prompt_matches_main_input_keys`）。
+
+---
+
+## 第四轮（2026-12-07，PASS4 复核）
+
+> 复核 `02ce111..af15be8` 的 9 个提交（溢出恢复重发、print 重试状态、设置备份、键位、guard 移除）。`3abadde` 已修掉此前记录的“备份同秒覆盖”（改为 `settings-backups/` + 毫秒时间戳 + 备份失败中止）；guard 移除与 AGENTS 同步一致，不算缺陷。下列问题仍待处理。
+
+### P1（功能 / CLI 契约）
+
+- [x] **P1-24** print 模式的溢出恢复仍没有把压缩结果应用到运行中的 Agent：`agent` 只在启动时 `with_messages(messages)` 克隆一次上下文，`check_overflow_compact(true)` 只重写 `AgentSession`/会话文件；`6d55a67` 仅清理 `report`/`tool_starts` 状态，随后仍 `req_tx.send` 给同一个 Agent，内存历史未压缩，重试会再次溢出。
+  方案：抽出 Agent 构造；恢复时丢弃旧 driver，用 `agent_session.session().build_context()` 重建 Agent 后重发；或给 driver 增加 replace-messages 命令。补 mock provider 的离线回归测试。
+  已解决（2026-12-07；驱动通道改为 `DriverCommand::{Prompt, ReplaceMessages}`，压缩成功后先 `build_context()` 同步 Agent，再重发完整 user 消息；回归测试 `overflow_recovery_rebuilds_agent_and_keeps_one_user_copy` 断言重发请求含摘要、不含被摘要历史且本轮 user 只出现一次）。
+- [x] **P1-25** print 模式溢出恢复失败仍退出 0：`Ok(false)`（无可压缩历史、已尝试过、缺 API key）分支为空，`Err` 只打印到 stderr；两处都不写 `report.error`，`finalize_report` 返回成功，`--json` 输出空结果。
+  方案：`Ok(false)`、`Err` 统一写入 `report.error`；补退出码/JSON 契约测试。
+  已解决（2026-12-07；`Ok(false)`/`Err` 均写 `report.error` 并输出中文错误；CLI 契约测试 `overflow_recovery_failure_exits_nonzero_with_single_json_object` 用本地 413 mock 断言非零退出、stdout 恰好一行 JSON、`ok=false` 且 `error` 含“上下文溢出”）。
+
+### P2（数据正确性 / 并发）
+
+- [x] **P2-29** 溢出重试的重复 user 仍未根治：`464c2d2` 只按文本匹配裁剪 **live Agent** 的消息；失败 user 仍留在会话文件与已重建的聊天区，重试后会话/界面出现两条相同请求。print 模式没有做裁剪，仍直接重发。另：按文本 `rposition` 裁剪时，若失败 user 已被摘要掉而存在更早的同文 prompt，可能连同合法的近期消息一起截掉。
+  方案：在压缩前先从会话移除本轮孤儿 user（`prune_orphan_user_message` 需在 compaction 追加 head 之前调用），再压缩/重建/重发一次；print 同样先裁剪或改用重建后的上下文；补“会话回放/聊天区只有一份请求”的测试。
+  已解决（2026-12-07；`prune_orphan_user_message` 会跳过尾部 `session/*` 元数据并识别“user + 错误 assistant”失败回合；TUI 与 print 都在压缩前调用并删除按文本 `rposition` 的裁剪。回归测试 `prune_failed_turn_keeps_earlier_same_text_context`、`prune_trailing_user_without_response`、`overflow_recovery_rebuilds_agent_and_keeps_one_user_copy`）。
+- [x] **P2-30** `file_mutation_queue` 的取消语义仍破坏互斥（本次未改）：A 运行、B 等待、B 被取消后 `QueueSlot::drop` 删除 map 条目，C 以 `prev=None` 立即与 A 并发写同一文件。现有回归测试只在 A 结束后启动 C。
+  方案：per-key `Arc<tokio::sync::Mutex<()>>` + weak map；或区分 running/waiting，取消等待者时保留槽位并让后继等待真正的运行者。补“B 取消时 C 启动、A 仍在运行”的测试。
+  已解决（2026-12-07；改为 per-key `tokio::sync::Mutex<()>` + `Weak` map，锁 guard 取消安全；仅在 map 锁内确认无 waiter 时清理 weak 条目。回归测试 `cancelled_waiter_does_not_admit_the_next_waiter`：A 持锁、B 取消后 C 必须等 A 释放）。
+
+### P3（健壮性 / 一致性）
+
+- [x] **P3-33** `handle_dequeue` 收回溢出重试消息时只清 `pending_submit`/`pending_preloaded_msgs`，不清 `overflow_retry_submission`；用户修改后重新提交会被当作溢出重试，`start_agent_loop` 不重置 `overflow_recoveries`，新回合可能失去自动恢复额度。
+  方案：dequeue 时清除 `overflow_retry_submission`（或把它与 `pending_submit` 生命周期绑定）；补“收回后重新提交会重置恢复计数”的测试。
+  已解决（2026-12-07；`handle_dequeue` 收回 `pending_submit` 时清除标志；`start_agent_loop` 用 `classify_turn_start` 要求 `preloaded` 非空才算溢出重试，残留标志按新回合处理并重置计数。回归测试 `dequeued_overflow_retry_becomes_a_fresh_turn`）。
+- [x] **P3-34** 键位改动后仍有文档/注释未同步：`src/agent/ui/app/handlers.rs:654` 的注释写 “Alt+Up”，`arch.md` 的键位表仍写 `ACTION_APP_MESSAGE_FOLLOW_UP = Alt+Enter`、`DEQUEUE = Alt+Up`、`ACTION_INPUT_NEW_LINE = Alt+Enter (when idle)`；实际默认为 Ctrl+Enter/Alt+Enter、Alt+P、Shift+Enter/Ctrl+J。
+  已解决（2026-12-07；`handlers.rs` 注释改为 Alt+P，`arch.md` 三行键位同步为 Ctrl+Enter/Alt+Enter、Alt+P、Shift+Enter/Ctrl+J；`fmt/check/clippy/test --workspace` 全过，lib 620）。
 
 ---
 
