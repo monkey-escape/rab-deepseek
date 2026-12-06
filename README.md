@@ -1,5 +1,7 @@
 # rab
 
+**English** · [简体中文](README.zh-CN.md)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
@@ -14,8 +16,8 @@
 Inspired by [pi coding agent](https://pi.dev).
 
 rab uses [yoagent](https://crates.io/crates/yoagent) as its core agentic loop and provider framework.
-Model and provider metadata is fetched from [models.dev](https://models.dev) via the `rab generate-models`
-command — see [Generating models](#-generating-models) below.
+Model metadata comes from the official DeepSeek `/models` endpoint and is synced with
+`rab sync-models --provider deepseek` — see [Generating models](#-generating-models) below.
 
 ## Features
 
@@ -29,10 +31,14 @@ command — see [Generating models](#-generating-models) below.
   branching, and compaction (context window management).
 - **Built-in tools** — read, write, edit, bash, grep, find, ls — all with pluggable operations
   for remote execution support.
+- **Web research** — `web_fetch` (readability → Markdown, SSRF guard, optional Firecrawl
+  engine for JS/PDF) and `web_search` (SearXNG / Brave / Tavily / Firecrawl).
+- **Session search** — `session_search` finds past discussions, decisions and commands in
+  local JSONL transcripts (current project by default, optionally all projects).
 - **Tree-sitter AST tools** — `list_symbols`, `find_definition`, `find_callers`, `get_symbol_body`,
   `find_callees` for 20+ languages.
 - **MCP support** — Model Context Protocol servers via SSE or WebSocket transport.
-- **Slash commands** — 22 built-in commands (`/model`, `/settings`, `/extensions`, `/fork`,
+- **Slash commands** — built-in commands (`/model`, `/settings`, `/extensions`, `/fork`,
   `/compact`, `/export`, `/import`, etc.).
 - **Extension system** — uniform Extension trait for built-in tools and user extensions.
   Hook system for before/after tool call interception.
@@ -77,23 +83,17 @@ rab
 
 ## 🧩 Generating Models
 
-Model and provider information (base URLs, model costs, capabilities, compat flags) is sourced from [models.dev](https://models.dev). To update the local catalog:
-
-```bash
-rab generate-models
-```
-
-This fetches the direct DeepSeek provider from models.dev, applies pi-style corrections
-(DeepSeek thinking format, caps, compat flags), and writes to `src/provider/models.json`.
-User overrides in `~/.rab/agent/models.json` are preserved and merged at runtime.
-
-For official model metadata (context window, max tokens, input modalities, thinking
-levels), prefer the live endpoint sync:
+Model metadata (context window, max tokens, input modalities, thinking levels) comes from the
+official DeepSeek `/models` endpoint. Inspect drift, then apply:
 
 ```bash
 rab sync-models --provider deepseek --dry-run   # inspect drift
 rab sync-models --provider deepseek             # apply
 ```
+
+The result is written to `src/provider/models.json`, which is embedded with `include_str!`;
+rebuild the binary afterwards. Pricing and `compat` are not reported by the endpoint and stay
+hand-maintained. User overrides in `~/.rab/agent/models.json` are preserved and merged at runtime.
 
 ## 🚀 Usage
 
@@ -134,11 +134,40 @@ Key settings:
 | `defaultThinkingLevel` | string | `"high"` | Thinking level |
 | `theme` | string | `"dark"` | TUI theme |
 | `transport` | string | `"sse"` | MCP transport preference |
+| `memoryStaleAfterDays` | number | `90` | Days before a memory entry counts as stale (`0` disables) |
 | `steeringMode` | string | `"one-at-a-time"` | Turn steering mode |
 | `followUpMode` | string | `"all"` | Follow-up mode |
 | `extensions` | string[] | `[]` | User extension paths |
 | `skills` | string[] | `[]` | Additional skill paths |
 | `prompts` | string[] | `[]` | Additional prompt paths |
+
+### Web research
+
+`web_fetch` works without configuration (local readability extraction). `web_search` needs one
+backend, selected by `web.searchBackend` or auto-detected from environment variables:
+
+| Backend | Required configuration |
+|---------|------------------------|
+| SearXNG (self-hosted) | `SEARXNG_URL`, JSON format enabled in `settings.yml` |
+| Brave Search | `BRAVE_API_KEY` |
+| Tavily | `TAVILY_API_KEY` |
+| Firecrawl | `FIRECRAWL_API_KEY`; self-hosted also `FIRECRAWL_BASE_URL` |
+
+```json
+{
+  "web": {
+    "searchBackend": "searxng",
+    "searchUrl": "http://127.0.0.1:8080",
+    "fetchEngine": "local",
+    "timeoutSeconds": 20,
+    "maxBytes": 5242880,
+    "allowPrivateHosts": false
+  }
+}
+```
+
+Set `web.fetchEngine` to `"firecrawl"` for JS-heavy pages and PDFs. Firecrawl is called over
+HTTP only (its AGPL code is not vendored).
 
 ## 📁 Storage Layout
 
@@ -168,9 +197,9 @@ Key settings:
 rab is a two-crate workspace:
 
 - **`rab-agent`** (`src/`) — Core agent logic, CLI, TUI, built-in tools, extensions,
-  provider layer, settings, auth. ~43.6K lines.
+  provider layer, settings, auth.
 - **`rab-tui`** (`tui/`) — Reusable terminal UI framework (components, editor,
-  markdown rendering, image display, themes). ~15.3K lines.
+  markdown rendering, image display, themes).
 
 Key dependencies: [yoagent](https://crates.io/crates/yoagent) 0.14.0 (agent loop, types,
 providers), crossterm 0.29 (TUI), tokio (async), tree-sitter 0.26 (AST tools),
@@ -181,10 +210,16 @@ See [arch.md](arch.md) for the full architecture documentation.
 ## 🧪 Testing
 
 ```bash
-cargo test          # Run all tests
-cargo test --test   # Run integration tests
-cargo clippy        # Lint
-cargo fmt           # Format
+cargo test                          # Run all tests
+cargo test --test cli_smoke_tests   # Offline CLI contract smoke
+cargo clippy                        # Lint
+cargo fmt                           # Format
+```
+
+Live smoke (calls the real API and incurs cost):
+
+```bash
+RAB_LIVE=1 RAB_BIN=target/debug/rab scripts/live-smoke.sh
 ```
 
 ## ⚖️ License

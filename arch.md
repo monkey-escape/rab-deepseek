@@ -989,7 +989,6 @@ Same file names and format as pi, under `~/.rab/agent/`. Moved from `src/agent/s
   "images": { "autoResize": true, "blockImages": false },
   "retry": { "enabled": true, "maxRetries": 3, "baseDelayMs": 1000, "provider": { "timeoutMs": 30000, "maxRetries": 2, "maxRetryDelayMs": 30000 } },
   "markdown": { "codeBlockIndent": "  " },
-  "warnings": { "anthropicExtraUsage": true },
   "thinkingBudgets": { "minimal": 2000, "low": 4000, "medium": 8000, "high": 16000 },
   "lastChangelogVersion": null,
   "enableAnalytics": false,
