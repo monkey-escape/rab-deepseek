@@ -822,6 +822,51 @@ fn read_file_with_shared_lock(path: &std::path::Path) -> anyhow::Result<String> 
     }
 }
 
+/// 备份损坏的配置文件；失败时报错以中止保存。
+///
+/// 备份目录与源文件同分区：全局设置 → `~/.rab/agent/settings-backups/`，
+/// 项目设置 → `<repo>/.rab/settings-backups/`。HOME 不可写时项目设置的备份
+/// 仍能落地；文件名带源路径哈希，跨项目可区分。
+fn backup_corrupt_settings(path: &std::path::Path, err: &str) -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("无法定位配置文件的父目录：{}", path.display()))?;
+    let dir = parent.join("settings-backups");
+    std::fs::create_dir_all(&dir).with_context(|| {
+        format!(
+            "现有配置不是合法 JSON（{err}），创建备份目录 {} 失败",
+            dir.display()
+        )
+    })?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(path.to_string_lossy().as_bytes());
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let backup = dir.join(format!(
+        "settings-{digest}-{}.json",
+        chrono::Local::now().format("%Y%m%d%H%M%S%3f")
+    ));
+
+    std::fs::copy(path, &backup).with_context(|| {
+        format!(
+            "现有配置不是合法 JSON（{err}），备份到 {} 失败",
+            backup.display()
+        )
+    })?;
+    eprintln!(
+        "warning: 现有配置不是合法 JSON（{err}），已备份到 {}；本次只写入修改项",
+        backup.display()
+    );
+    Ok(())
+}
+
 /// Compute the merged JSON content, combining existing file fields with
 /// only the modified fields from `self_value`.
 ///
@@ -839,26 +884,8 @@ fn compute_merged_content(
         match serde_json::from_str(&content) {
             Ok(value) => value,
             Err(err) => {
-                // 损坏文件先备份再写入：既不丢用户手写内容，也不让保存操作
-                // 直接失败（保留可回滚副本）。
-                let file_name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "settings.json".to_string());
-                let backup = path.with_file_name(format!(
-                    "{file_name}.bak-{}",
-                    chrono::Local::now().format("%Y%m%d%H%M%S")
-                ));
-                std::fs::copy(path, &backup).with_context(|| {
-                    format!(
-                        "现有配置不是合法 JSON（{err}），备份到 {} 失败",
-                        backup.display()
-                    )
-                })?;
-                eprintln!(
-                    "warning: 现有配置不是合法 JSON（{err}），已备份到 {}；本次只写入修改项",
-                    backup.display()
-                );
+                // 损坏文件先备份再写入；备份失败时中止，不覆盖未备份的数据。
+                backup_corrupt_settings(path, &err.to_string())?;
                 serde_json::Value::Object(serde_json::Map::new())
             }
         }
@@ -1005,17 +1032,8 @@ mod tests {
     /// 现有配置文件损坏时必须先备份再写入，不得静默丢失用户手写内容。
     #[test]
     fn test_save_backs_up_corrupt_file() {
-        let path = tmp_path("corrupt_save.json");
-        cleanup(&path);
-        for entry in fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("rab_settings_test_corrupt_save.json.bak-")
-            {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
         let corrupt = "{ \"web\": { ";
         fs::write(&path, corrupt).unwrap();
 
@@ -1023,19 +1041,14 @@ mod tests {
         settings.set_default_thinking_level(Some("high".into()));
         settings.save_to(path.clone()).unwrap();
 
-        // 损坏文件被备份为 `<file>.bak-<时间>`，内容原样保留。
-        let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let backup_dir = path.parent().unwrap();
-        let backup = fs::read_dir(backup_dir)
+        // 损坏文件备份到同分区的 `settings-backups/`，内容原样保留。
+        let backup_dir = dir.path().join("settings-backups");
+        let backup = fs::read_dir(&backup_dir)
             .unwrap()
             .flatten()
-            .find(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(&format!("{file_name}.bak-"))
-            })
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("settings-"))
             .expect("corrupt settings should be backed up");
+        assert!(backup.file_name().to_string_lossy().ends_with(".json"));
         assert_eq!(fs::read_to_string(backup.path()).unwrap(), corrupt);
 
         // 新文件合法且只含本次修改项。
@@ -1043,9 +1056,24 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(json["defaultThinkingLevel"], "high");
         assert_eq!(settings.modified_fields.len(), 0);
+    }
 
-        let _ = fs::remove_file(backup.path());
-        cleanup(&path);
+    /// 备份失败时必须中止保存：不覆盖原文件、不清空修改集。
+    #[test]
+    fn test_save_aborts_when_backup_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let corrupt = "{ broken";
+        fs::write(&path, corrupt).unwrap();
+        // 用普通文件占住备份目录名，使 `create_dir_all` 失败。
+        fs::write(dir.path().join("settings-backups"), "x").unwrap();
+
+        let mut settings = Settings::default();
+        settings.set_default_thinking_level(Some("high".into()));
+        let err = settings.save_to(path.clone()).unwrap_err();
+        assert!(err.to_string().contains("不是合法 JSON"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
+        assert_eq!(settings.modified_fields.len(), 1);
     }
 
     #[test]
