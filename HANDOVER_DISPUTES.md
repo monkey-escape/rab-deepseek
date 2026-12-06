@@ -38,8 +38,8 @@
   推荐：A，语义正确但需要分支测试（主分支 2 图 + 后建分支 3 图 + 回到主分支）。
   阻塞：产品语义选择 + 测试成本。
 
-- [ ] **D-5** 记忆路径与 `--session` 跨项目语义（对应 `P2-13`）。
-  现状：print 模式用 `agent_session.cwd()`，TUI 的 `MemoryCommand` / `remember` / `memory` 工具与召回 store 仍用进程 cwd。
+- [ ] **D-5** 记忆路径与 `--session` 跨项目语义（对应 `P2-13` / `P3-30`）。
+  现状：print 模式用 `agent_session.cwd()`，TUI 的 `MemoryCommand` / `remember` / `memory` 工具与召回 store 仍用进程 cwd；`McpExtension::on_session_start("reload")` 也用进程 cwd 重新加载 MCP 配置。
   方案 A：统一以会话 cwd 为准，`Extension` 增加 `set_cwd` 或在构造时传入会话 cwd。
   方案 B：明确“会话目录 = 进程 cwd”，移除跨项目 `--session` 支持。
   推荐：A（与 `--session` 能力一致），但需要同步 `BuiltinExtension` 的构造与切换路径。
@@ -57,6 +57,16 @@
 - [x] **D-8** 行尾规范化与提交策略（对应 `P3-19`）。
   决策（2026-12-06）：采用仓库级声明式方案——`.gitattributes` 设 `* text=auto eol=lf`（优先于 Windows `core.autocrlf=true`），`scripts/check-eol.sh` 提供 `--check`/`--fix`，AGENTS 增加 Line endings 约定。已用 `--fix` 路径重写索引与工作区，Windows 与 WSL 的 `git status` 归零。
   未采用：修改全局 `core.autocrlf`（影响其它仓库）、把仓库移到 ext4（与开发循环冲突）、skill（这是仓库本地配置，不是跨项目工作流）。
+
+- [ ] **D-14** compaction 生命周期事件（对应 `P3-24`）。
+  现状（决策前）：`AgentSession::on_compaction_event` 无调用者，`CompactionEvent::Start/End` 直发空监听器；提前返回路径不发 `End`。
+  修正（2026-12-06，是否长期保留待确认）：按用户要求**不再删除 API**，保留 `CompactionEvent` / `CompactionEventCallback` / `on_compaction_event` / `will_retry`；把 `Start` 上移到所有提前返回检查（enabled、API key、阈值、cut point、收益比）之后，使每次 `Start` 必有配对的 `End`，不再产生“开始但永不结束”的状态。
+  可选后续：若确认无插件式监听需求，再删除以免维护无人消费的抽象。
+
+- [x] **D-15** `file_mutation_queue` 的健壮性（对应 `P3-28`）。
+  现状（决策前）：等待者通过 `Notify` 链串联，`notify_one` 与清理都在 `f().await` 之后；future 被 drop/panic 时不释放，后续同文件编辑永久挂起。key 为 `resolve_path` 结果（未规范化）。
+  决策（2026-12-06，采用 RAII guard）：用一个在 `Drop` 里 `notify_one` 并做“仍是最新则移除”的 guard 覆盖等待+执行+清理，future 被 drop 或 panic 时同样释放等待者；key 改用 `resolve_and_canonicalize`（文件尚不存在时回退到绝对路径）。保留按文件并行的语义，接口不变。
+  已实现（2026-12-06）：新增 `QueueSlot`，注册后立即接管释放；失败路径不再由顺序语句负责。回归测试覆盖取消等待者与路径等价 key；`fmt/check/clippy/test` 全过。
 
 ## 已决策（不采纳）
 

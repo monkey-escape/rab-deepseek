@@ -54,6 +54,7 @@
 - Compaction is the only intentional prefix-cache reset. Do not rewrite earlier history outside a compaction.
 - Default `compaction.mode = "summary"` (LLM summary). `"archive"` writes the folded messages verbatim to `<session-dir>/outputs/fold-<hash>.md` and leaves a pointer in context; it falls back to a session pointer without a session file, and to summary when `--no-session` has no archive target.
 - Auto (threshold) compaction runs a second fold only when the summarizable messages reclaim at least `compaction.minReductionRatio` (default 0.10) of context; manual/overflow compaction bypasses that check.
+- Provider `ContextOverflow` recovery: TUI and print mode compact and resend the current user turn. Controlled by `compaction.overflowRecovery` (default `true`) and `compaction.overflowRetryLimit` (default `1`; `0` disables). With recovery disabled or exhausted, the overflow error is surfaced and the user must `/compact`. `is_context_overflow_error` must inspect `error_message`, not only message content.
 - Archive pointers tell the model to read/grep the fold file. The fold preserves all text plus image counts (`[图片 N 张]`), not image bytes; the session JSONL remains the byte-level archive for attached images.
 
 ## Images and vision

@@ -18,7 +18,7 @@
 - `cargo fmt --all -- --check`：通过
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 598、tui 297、cli_smoke 13、其余集成全过
+- `cargo test --workspace`：lib 617、tui 297、cli_smoke 13、集成 9/15/1/1/21 全过
 
 ---
 
@@ -98,6 +98,41 @@
 - [ ] **P3-18** `/memory verify` 对已过期条目不生效；`upsert` 清空 `last_verified_at` 与文档措辞不一致。 → `D-6`
 - [x] **P3-19** 行尾噪声：CRLF 文件与缺失的 `.gitattributes` 污染 diff。
   已解决（2026-12-06；新增 `.gitattributes` 强制 `eol=lf`，`scripts/check-eol.sh` 做检查/修复，工作区与索引统一为 LF；见 `D-8`）。
+
+---
+
+## 第三轮（2026-12-06，PASS3）
+
+> 本轮以静态审查为主，覆盖会话持久化、压缩、记忆召回、内置工具、bash 安全网、认证与设置在代理层；当场修复 7 条，另登记 4 条待决策/待办。
+
+### P2（数据正确性 / 一致性）
+
+- [x] **P2-24** print 模式停止闸门每次都打印“连续 8 次未放行，允许本轮结束”，即使实际已续跑（缺 `else`，与 TUI 分支不一致）。
+  已解决（2026-12-06；改为 `else` 分支，仅达到上限时输出；`cargo test --workspace` 通过）。
+- [x] **P2-25** `auth.json` 写入失败被 `.ok()` 全部吞掉：`set_len/rewind/write_all/flush` 任意一步失败，`set_api_key` 仍返回成功；若 `set_len` 失败而写入成功，还会把新旧 JSON 拼接成非法文件。
+  已解决（2026-12-06；`FileAuthStorageBackend::with_lock` 改为传播写入错误，`set_api_key`/`logout` 返回 Err）。
+- [ ] **P2-26** 现有 `settings.json` 解析失败时被静默当成空对象，下次保存只写已修改字段，用户手写的其它配置被整体覆盖；项目级 `.rab/settings.json` 解析失败也被 `unwrap_or_default()` 静默丢弃。
+  调整（2026-12-06，行为契约待确认）：首版实现为“拒绝写入”，现改为“先备份为 `<file>.bak-<时间>` 再写入”，避免保存操作直接失败；`Settings::load_project` 失败时保留告警；测试 `test_save_backs_up_corrupt_file`。
+- [ ] **P2-27** 溢出恢复从未接入：`AgentSession::check_overflow_compact` 与 `is_context_overflow_error` 没有任何调用者，provider 报 `ContextOverflow` 时不会自动 LLM 压缩并重试，只能靠 yoagent 内部的丢弃式压缩或手动 `/compact`。
+  调整（2026-12-06，默认值待确认）：`is_context_overflow_error` 同时检查 `error_message`；自动恢复改为配置项 `compaction.overflowRecovery`（默认 `true`）与 `compaction.overflowRetryLimit`（默认 `1`，`0` 等同关闭），TUI 与 print 共用；测试 `detects_overflow_from_error_message`。
+- [ ] **P2-28** `session_search::make_snippet` 用小写副本的字节偏移切原文；`İ` 等字符小写后会变长，偏移可超过原文长度，导致 `text[start..end]` 因 `start > end` panic。
+  已解决（2026-12-06；偏移先夹到 `text.len()`；回归测试 `snippet_tolerates_lowercase_byte_offset_growth`、`make_snippet_clamps_out_of_range_position`）。
+
+### P3（健壮性 / 整洁）
+
+- [ ] **P3-25** 破坏性命令兜底对 `timeout`/`nice` 的参数剥离不完整：`timeout --signal=KILL 5 rm -rf /`、`nice -n 5 rm -rf /`、`nice 5 rm -rf /` 均可绕过。
+  调整（2026-12-06，边界待确认）：`timeout` 先跳过选项/选项参数再取时长，`nice` 处理 `-n N`、`-N` 与裸数字增量；补 4 个拦截用例。
+- [x] **P3-26** `edit` 模糊匹配分支把 `newText` 原样拼进内容，模型给出的 CRLF 会在 LF 文件里留下混合行尾。
+  已解决（2026-12-06；模糊分支先 `normalize_to_lf`；回归测试 `fuzzy_match_normalizes_crlf_in_new_text`）。
+- [x] **P3-27** `mcp` 代理调用的 `args` 不是合法 JSON 时静默当作 `{}` 继续调用。
+  已解决（2026-12-06；返回 `invalid_args` 错误结果，不再发起调用）。
+- [ ] **P3-24** compaction 生命周期事件是死代码：`on_compaction_event` 无调用者，`CompactionEvent::Start/End` 只发给空监听器；且 `_run_compaction` 在阈值/cut point/收益比提前返回时不发 `End`，一旦将来接入会留下“开始但永不结束”的状态。 → `D-14`
+  调整（2026-12-06，是否保留待确认）：恢复 `CompactionEvent` / `on_compaction_event` / `will_retry`，并把 `Start` 移到所有提前返回检查之后，保证每次 `Start` 必有配对的 `End`。
+- [x] **P3-28** `file_mutation_queue` 在 future 被 drop 或 panic 时既不 `notify_one` 也不清理，同一文件的后续编辑会永久挂起；队列 key 使用未规范化路径，`src/a.rs` 与 `./src/a.rs` 会并行编辑同一文件。 → `D-15`
+  已解决（2026-12-06；按 `D-15` 引入 `QueueSlot` RAII guard，注册即接管通知与清理；key 改用 `resolve_and_canonicalize`；回归测试 `cancelled_waiter_does_not_strand_the_queue`、`equivalent_paths_normalize_to_one_key`）。
+- [x] **P3-29** Rhai 扩展 hook（before/after/stop）调用失败一律 `.ok()?` 静默丢弃，扩展脚本报错时没有任何日志。
+  已解决（2026-12-06；`call_before` / `call_after` / `call_stop` 失败改为 `tracing::warn!` 并带 `<插件>.<工具>.before/after` 或 `<插件>.stop[i]` 标签，仍保持“脚本错误不致命”语义）。
+- [ ] **P3-30** `McpExtension::on_session_start("reload")` 用进程 cwd（`Path::new(".")`）重新加载 MCP 配置，跨项目的 `--session` 或 TUI 切换后加载的是错误目录的配置。 → `D-5`
 
 ---
 
