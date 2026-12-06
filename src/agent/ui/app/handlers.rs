@@ -651,13 +651,16 @@ pub fn handle_follow_up(app: &mut App, text: String) {
     submit_message(app, trimmed);
 }
 
-/// Handle Alt+Up: restore queued messages back to editor.
+/// Handle Alt+P: restore queued messages back to editor.
 /// Checks pending_submit first, then falls back to agent steering/follow-up queues
 /// and saved_queued_msgs.
 pub fn handle_dequeue(app: &mut App) -> bool {
     // 1. Try pending_submit (regular queued message)
     if let Some(msg) = app.pending_submit.take() {
         app.pending_preloaded_msgs.take(); // discard preloaded queue, user wants to edit
+        // 收回溢出重试消息后，用户会编辑并重新提交；这不是溢出重试回合，
+        // 必须清除标志，让 start_agent_loop 重置恢复计数。
+        app.overflow_retry_submission = false;
         app.editor.borrow_mut().editor.set_text(&msg);
         app.status_text = Some("已入队消息已恢复到编辑器".into());
         return true;

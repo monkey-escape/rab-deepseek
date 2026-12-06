@@ -44,7 +44,11 @@ impl Default for BuiltinOptions {
 
 /// Single extension that provides all built-in tools and slash commands.
 pub struct BuiltinExtension {
+    /// 启动工作区：read/write/edit/bash 等文件工具使用。
     cwd: PathBuf,
+    /// 项目作用域 cwd：记忆工具、命令与 recall 以会话 cwd 为准（`--session`
+    /// 跨项目时与启动工作区不同）。默认与 `cwd` 相同。
+    memory_cwd: PathBuf,
     /// Agent 配置目录（~/.rab/agent），记忆工具与命令使用。
     agent_dir: PathBuf,
     /// 当前项目实际使用的会话目录（含 --session-dir 覆盖）。
@@ -74,6 +78,7 @@ impl BuiltinExtension {
     pub fn with_options(options: BuiltinOptions) -> Self {
         let session_dir = crate::agent::session::get_default_session_dir(&options.cwd);
         Self {
+            memory_cwd: options.cwd.clone(),
             cwd: options.cwd,
             agent_dir: crate::cli::args::get_agent_dir(),
             session_dir,
@@ -189,6 +194,10 @@ impl Extension for BuiltinExtension {
         self.session_dir = session_dir.to_path_buf();
     }
 
+    fn set_cwd(&mut self, cwd: &std::path::Path) {
+        self.memory_cwd = cwd.to_path_buf();
+    }
+
     fn tools(&self) -> Vec<ToolDefinition> {
         let mut tools = vec![
             make_read_tool(
@@ -205,12 +214,12 @@ impl Extension for BuiltinExtension {
                 self.bash_options.operations.clone(),
             ),
             make_session_search_tool(self.session_dir.clone()),
-            make_memory_tool(self.cwd.clone(), self.agent_dir.clone()),
+            make_memory_tool(self.memory_cwd.clone(), self.agent_dir.clone()),
             crate::builtin::tasks::make_task_output_tool(),
             crate::builtin::tasks::make_task_kill_tool(),
         ];
         if let Some(remember) = make_remember_tool(
-            self.cwd.clone(),
+            self.memory_cwd.clone(),
             self.agent_dir.clone(),
             self.memory_proactive.clone(),
         ) {
@@ -225,7 +234,7 @@ impl Extension for BuiltinExtension {
             name: "memory".to_string(),
             description: "管理长期记忆（列出/添加/固定/删除）".to_string(),
             handler: Box::new(MemoryCommand::new(
-                self.cwd.clone(),
+                self.memory_cwd.clone(),
                 self.agent_dir.clone(),
                 self.memory_stale_after_days,
             )),
@@ -236,5 +245,24 @@ impl Extension for BuiltinExtension {
             handler: Box::new(HistoryCommand::new(self.session_dir.clone())),
         });
         commands
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BuiltinExtension;
+    use crate::extension::Extension;
+
+    /// 会话切换只改变项目作用域（记忆），文件工具保持启动工作区。
+    #[test]
+    fn set_cwd_updates_memory_scope_only() {
+        let workspace = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let mut ext = BuiltinExtension::new(workspace.path().to_path_buf());
+
+        ext.set_cwd(project.path());
+
+        assert_eq!(ext.memory_cwd, project.path());
+        assert_eq!(ext.cwd, workspace.path());
     }
 }

@@ -315,6 +315,13 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                     supports_images,
                     session_dir.as_deref(),
                 );
+                // 重建后的扩展默认使用启动工作区；把项目作用域（记忆、MCP
+                // 配置）重新指向会话 cwd，随后的 on_session_start("reload")
+                // 会从该目录读取配置。
+                let project_cwd = app.project_cwd();
+                for ext in &mut app.extensions {
+                    ext.set_cwd(&project_cwd);
+                }
                 // 工具钩子与 stop 闸门都挂在全局注册表上，重建扩展后必须重新注册。
                 crate::cli::run::register_hooks(&app.extensions, &app.settings);
                 reload_parts.push("扩展");

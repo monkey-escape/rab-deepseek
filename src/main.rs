@@ -200,6 +200,10 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // 项目作用域以会话 cwd 为准（记忆索引、MCP 配置）。跨项目 `--session`
+    // 时它是会话记录里的项目；文件工具仍使用启动工作区 `cwd`。
+    let project_cwd = std::path::PathBuf::from(session.session().cwd());
+
     // Set session name if provided
     if let Some(ref name) = args.session_name
         && !name.trim().is_empty()
@@ -246,6 +250,17 @@ async fn main() -> anyhow::Result<()> {
     let mut extensions = run::build_extensions(&cwd, &agent_dir, &settings).await;
     extensions.insert(0, Box::new(builtin_ext));
 
+    // 记忆与 MCP 配置跟随会话 cwd；跨项目会话需要重新读取该项目的
+    // `.rab/mcp.json`（构造时用的是启动目录）。
+    for ext in &mut extensions {
+        ext.set_cwd(&project_cwd);
+    }
+    if project_cwd != cwd {
+        for ext in &extensions {
+            ext.on_session_start("reload");
+        }
+    }
+
     // Load context files
     let context_files = if args.no_context_files {
         Vec::new()
@@ -284,7 +299,7 @@ async fn main() -> anyhow::Result<()> {
     let (prompt_template_dirs, prompt_templates) = run::load_prompt_templates(&agent_dir, &cwd);
 
     // 分层记忆：pinned 条目进入系统提示的稳定前缀（时间戳之前），保证缓存命中。
-    let memory_store = rab::memory::MemoryStore::new(&cwd, &agent_dir);
+    let memory_store = rab::memory::MemoryStore::new(&project_cwd, &agent_dir);
     let (memory_entries, memory_warnings) = memory_store.load_all();
     for warning in &memory_warnings {
         eprintln!("warning: memory: {warning}");

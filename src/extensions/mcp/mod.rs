@@ -19,7 +19,7 @@ use renderer::{McpProxyToolRenderer, McpToolRenderer};
 use server::ServerManager;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use types::format_tool_name;
@@ -51,6 +51,9 @@ pub struct McpExtension {
     manager: Arc<Mutex<ServerManager>>,
     /// Cached tool metadata by server name.
     tool_cache: Arc<Mutex<HashMap<String, Vec<McpToolInfo>>>>,
+    /// 项目作用域 cwd：`on_session_start("reload")` 从这个目录重新读取
+    /// `.rab/mcp.json`，而不是进程 cwd（跨项目 `--session` / 会话切换）。
+    cwd: std::sync::Mutex<PathBuf>,
 }
 
 impl McpExtension {
@@ -76,15 +79,41 @@ impl McpExtension {
             config,
             manager: Arc::new(Mutex::new(manager)),
             tool_cache: Arc::new(Mutex::new(HashMap::new())),
+            cwd: std::sync::Mutex::new(PathBuf::from(".")),
         }
     }
 
     /// Create from config loaded from disk at the given working directory.
     pub fn from_cwd(cwd: &Path) -> Self {
         let config = load_mcp_config(cwd);
-        Self::new(config)
+        let ext = Self::new(config);
+        if let Ok(mut guard) = ext.cwd.lock() {
+            *guard = cwd.to_path_buf();
+        }
+        ext
     }
 
+    /// 当前项目作用域 cwd（reload 时读取配置的目录）。
+    fn project_cwd(&self) -> PathBuf {
+        self.cwd
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    #[cfg(test)]
+    fn server_names(&self) -> Vec<String> {
+        self.config
+            .lock()
+            .unwrap()
+            .mcp_servers
+            .keys()
+            .cloned()
+            .collect()
+    }
+}
+
+impl McpExtension {
     /// Restore cached tool metadata from the on-disk cache.
     /// Should be called once at startup to prime the cache without connecting.
     pub async fn restore_cache(&self) {
@@ -170,6 +199,12 @@ impl Extension for McpExtension {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn set_cwd(&mut self, cwd: &Path) {
+        if let Ok(mut guard) = self.cwd.lock() {
+            *guard = cwd.to_path_buf();
+        }
     }
 
     fn tools(&self) -> Vec<ToolDefinition> {
@@ -315,9 +350,11 @@ impl Extension for McpExtension {
         if reason != "reload" {
             return;
         }
-        // Re-read MCP config from disk (best-effort)
-        let cwd = std::path::Path::new(".");
-        let new_config = load_mcp_config(cwd);
+        // Re-read MCP config from the project cwd (session-aware), not the
+        // process cwd: cross-project `--session` and TUI session switches must
+        // load the session project's `.rab/mcp.json`.
+        let cwd = self.project_cwd();
+        let new_config = load_mcp_config(&cwd);
 
         // Update the extension's config so subsequent tools() calls pick up the change.
         if let Ok(mut cfg) = self.config.lock() {
@@ -1207,5 +1244,42 @@ impl AgentTool for McpDirectTool {
             content,
             details: serde_json::Value::Null,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::McpExtension;
+    use crate::extension::Extension;
+
+    /// P3-30：reload 必须读取 `set_cwd` 设置的项目目录，而不是进程 cwd。
+    #[test]
+    fn reload_uses_the_session_cwd() {
+        let launch = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".rab")).unwrap();
+        std::fs::write(
+            project.path().join(".rab").join("mcp.json"),
+            r#"{"mcpServers":{"rab-test-session-srv":{"command":"echo"}}}"#,
+        )
+        .unwrap();
+
+        let mut ext = McpExtension::from_cwd(launch.path());
+        assert!(
+            !ext.server_names()
+                .iter()
+                .any(|n| n == "rab-test-session-srv")
+        );
+
+        ext.set_cwd(project.path());
+        ext.on_session_start("reload");
+
+        assert!(
+            ext.server_names()
+                .iter()
+                .any(|n| n == "rab-test-session-srv"),
+            "reload 未读取会话项目目录的 mcp.json：{:?}",
+            ext.server_names()
+        );
     }
 }

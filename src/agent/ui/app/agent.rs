@@ -18,6 +18,32 @@ fn should_append_text_message(resend_complete_message: bool, had_preloaded: bool
     !(resend_complete_message && had_preloaded)
 }
 
+/// 回合来源分类。
+///
+/// 溢出重试只有在恢复消息仍留在 `preloaded` 里时才成立；用户用 Alt+P
+/// 把消息收回编辑器后重新提交，`overflow_retry_submission` 可能残留，
+/// 此时必须按普通回合处理并重置恢复计数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnStartKind {
+    StopGate,
+    OverflowRetry,
+    Fresh,
+}
+
+fn classify_turn_start(
+    stop_gate_submission: bool,
+    overflow_retry_submission: bool,
+    had_preloaded: bool,
+) -> TurnStartKind {
+    if stop_gate_submission {
+        TurnStartKind::StopGate
+    } else if overflow_retry_submission && had_preloaded {
+        TurnStartKind::OverflowRetry
+    } else {
+        TurnStartKind::Fresh
+    }
+}
+
 /// Submit or queue a user message.
 /// When streaming, sets pending_submit which is deferred until the current
 /// turn finishes (the main loop skips start_agent_loop while is_streaming).
@@ -164,7 +190,7 @@ pub fn build_fresh_agent(
         if limit == 0 {
             None
         } else {
-            let store = crate::memory::MemoryStore::new(&app.cwd, &app.agent_dir);
+            let store = crate::memory::MemoryStore::new(&app.project_cwd(), &app.agent_dir);
             Some(crate::provider::openai_compat::MemoryRecall::new(
                 &store,
                 crate::memory::RecallConfig {
@@ -241,18 +267,33 @@ pub async fn start_agent_loop(
 
     // 真实用户回合重置闸门与溢出恢复计数；闸门/溢出重试的续跑不重置
     // （否则会无限循环）。
-    let resend_complete_message = app.overflow_retry_submission;
     // 只有恢复消息确实在 preloaded 里时才能跳过追加文本；否则（例如用户在恢复前
     // Alt+P 把队列收回编辑器）必须回退到文本重发，避免丢消息。
     // 用非空判断而不是 is_some：`Some(vec![])` 同样没有可发送的内容。
     let had_preloaded = preloaded.as_ref().is_some_and(|msgs| !msgs.is_empty());
-    if app.stop_gate_submission {
-        app.stop_gate_submission = false;
-    } else if app.overflow_retry_submission {
-        app.overflow_retry_submission = false;
-    } else {
-        app.stop_gate_retries = 0;
-        app.overflow_recoveries = 0;
+    let resend_complete_message = classify_turn_start(
+        app.stop_gate_submission,
+        app.overflow_retry_submission,
+        had_preloaded,
+    ) == TurnStartKind::OverflowRetry;
+    match classify_turn_start(
+        app.stop_gate_submission,
+        app.overflow_retry_submission,
+        had_preloaded,
+    ) {
+        TurnStartKind::StopGate => {
+            app.stop_gate_submission = false;
+            app.overflow_retry_submission = false;
+        }
+        TurnStartKind::OverflowRetry => {
+            app.overflow_retry_submission = false;
+        }
+        TurnStartKind::Fresh => {
+            // 新用户回合（包括收回后重提）：清掉可能残留的溢出标志并重置计数。
+            app.overflow_retry_submission = false;
+            app.stop_gate_retries = 0;
+            app.overflow_recoveries = 0;
+        }
     }
 
     // 图片附件随本轮发送：先加载并校验能力，失败时不启动本轮。
@@ -573,33 +614,18 @@ pub async fn handle_overflow_recovery(app: &mut App) {
     app.pending_auto_compact = false;
 
     let agent_session = app.session.as_mut().unwrap();
+
+    // 失败的本轮 user 已写入会话（user + 错误 assistant + 成本元数据）。
+    // 必须在压缩追加 head 之前移除，否则压缩后的上下文仍包含它，重发后
+    // 会话与聊天区会出现两条相同请求。
+    if agent_session.session_mut().prune_orphan_user_message() {
+        agent_session.ensure_flushed();
+    }
+
     match agent_session.check_overflow_compact(true).await {
         Ok(true) => {
             app.rebuild_from_session_context();
             if let Some(user_msg) = last_user {
-                // `rebuild_from_session_context` 把压缩后的历史同步给 agent，
-                // 其中仍包含本轮失败的 user 消息（保留后缀）。重发前先把它及其后
-                // 的失败响应剥掉，否则同一轮会出现两次。只匹配内容相同的最后一条，
-                // 避免误删更早的 user 消息。
-                if let Some(agent) = app.agent.as_mut() {
-                    let text = crate::agent::types::message_text(&user_msg);
-                    let trimmed = {
-                        let msgs = agent.messages();
-                        msgs.iter()
-                            .rposition(|m| {
-                                matches!(
-                                    m,
-                                    yoagent::types::AgentMessage::Llm(
-                                        yoagent::types::Message::User { .. }
-                                    )
-                                ) && crate::agent::types::message_text(m) == text
-                            })
-                            .map(|idx| msgs[..idx].to_vec())
-                    };
-                    if let Some(trimmed) = trimmed {
-                        agent.replace_messages(trimmed);
-                    }
-                }
                 show_status(app, "上下文已压缩，正在重试…".to_string());
                 // `pending_submit` 只用于触发下一回合；实际发送的是携带图片的
                 // 完整消息（start_agent_loop 会根据 overflow_retry_submission
@@ -650,7 +676,26 @@ pub async fn handle_auto_compact(app: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::should_append_text_message;
+    use super::{TurnStartKind, classify_turn_start, should_append_text_message};
+
+    /// P3-33：Alt+P 收回溢出重试消息后重新提交，必须按普通回合处理，
+    /// 从而重置 `overflow_recoveries`，而不是继续消耗恢复额度。
+    #[test]
+    fn dequeued_overflow_retry_becomes_a_fresh_turn() {
+        assert_eq!(
+            classify_turn_start(false, true, false),
+            TurnStartKind::Fresh
+        );
+        assert_eq!(
+            classify_turn_start(false, true, true),
+            TurnStartKind::OverflowRetry
+        );
+        // stop 闸门优先，且不受 preloaded 影响。
+        assert_eq!(
+            classify_turn_start(true, true, false),
+            TurnStartKind::StopGate
+        );
+    }
 
     #[test]
     fn overflow_retry_skips_text_only_when_preloaded_exists() {

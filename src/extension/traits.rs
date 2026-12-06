@@ -74,6 +74,10 @@ pub trait Extension: Send + Sync + std::any::Any {
 
     /// 更新当前会话目录（切换/导入会话后由 UI 调用）。
     fn set_session_dir(&mut self, _session_dir: &std::path::Path) {}
+
+    /// 更新项目作用域 cwd（记忆、MCP 配置等以会话 cwd 为准）。
+    /// 文件工具仍使用启动工作区，不受此方法影响。
+    fn set_cwd(&mut self, _cwd: &std::path::Path) {}
 }
 
 // ── ToolRenderer trait ─────────────────────────────────────────

@@ -10,6 +10,33 @@ use crate::tui::Component;
 use crate::tui::TUI;
 use yoagent::types::AgentTool;
 
+/// 树摘要输入框的按键语义。
+#[derive(Debug, PartialEq, Eq)]
+enum SummaryPromptKey {
+    Submit,
+    NewLine,
+    Ignore,
+}
+
+/// 与主输入框保持一致：无修饰 Enter / Ctrl+Enter 提交，Shift+Enter 与
+/// Ctrl+J 换行；Alt+Enter 在该输入框没有动作。
+fn classify_summary_prompt_key(key: &crossterm::event::KeyEvent) -> SummaryPromptKey {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    if key.code == KeyCode::Enter {
+        if key.modifiers.contains(KeyModifiers::SHIFT) {
+            SummaryPromptKey::NewLine
+        } else if key.modifiers.contains(KeyModifiers::ALT) {
+            SummaryPromptKey::Ignore
+        } else {
+            SummaryPromptKey::Submit
+        }
+    } else if key.code == KeyCode::Char('j') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        SummaryPromptKey::NewLine
+    } else {
+        SummaryPromptKey::Ignore
+    }
+}
+
 /// Open the model selector overlay.
 pub fn open_model_selector(app: &mut App, tui: &mut TUI) {
     let current = app.model.clone();
@@ -454,7 +481,7 @@ pub fn refresh_agent_config(app: &mut App) {
     // ── Pinned memory (must match the startup prompt) ────────────
     // 启动路径（main.rs）把 pinned 记忆放在时间戳之前的稳定前缀；
     // /new、/reload、切扩展与会话切换重建提示时必须保持一致。
-    let memory_store = crate::memory::MemoryStore::new(&app.cwd, &app.agent_dir);
+    let memory_store = crate::memory::MemoryStore::new(&app.project_cwd(), &app.agent_dir);
     let (memory_entries, memory_warnings) = memory_store.load_all();
     for warning in &memory_warnings {
         eprintln!("warning: memory: {warning}");
@@ -523,13 +550,16 @@ pub fn show_summarization_prompt(app: &mut App, tui: &mut TUI, _entry_id: &str) 
                     "  {}",
                     theme.fg(
                         "muted",
-                        "自定义总结要求（Enter 提交，Shift/Ctrl+Enter 换行）："
+                        "自定义总结要求（Enter/Ctrl+Enter 提交，Shift+Enter/Ctrl+J 换行）："
                     )
                 ));
                 lines.push(String::new());
                 // Render multi-line text content
                 if self.edit_text.is_empty() {
-                    lines.push(format!("  {}", theme.fg("muted", "<在此输入，Enter 换行>")));
+                    lines.push(format!(
+                        "  {}",
+                        theme.fg("muted", "<在此输入，Shift+Enter 换行>")
+                    ));
                 } else {
                     for line in self.edit_text.lines() {
                         lines.push(format!("  {}", line));
@@ -540,7 +570,7 @@ pub fn show_summarization_prompt(app: &mut App, tui: &mut TUI, _entry_id: &str) 
                     "  {}",
                     theme.fg(
                         "muted",
-                        "Enter：提交 \u{00b7} Shift/Ctrl+Enter：换行 \u{00b7} Esc：返回"
+                        "Enter/Ctrl+Enter：提交 \u{00b7} Shift+Enter/Ctrl+J：换行 \u{00b7} Esc：返回"
                     )
                 ));
             } else {
@@ -575,44 +605,26 @@ pub fn show_summarization_prompt(app: &mut App, tui: &mut TUI, _entry_id: &str) 
                     self.edit_mode = false;
                     return true;
                 }
-                // Enter submits
-                if key.code == crossterm::event::KeyCode::Enter
-                    && !key
-                        .modifiers
-                        .contains(crossterm::event::KeyModifiers::SHIFT)
-                    && !key.modifiers.contains(crossterm::event::KeyModifiers::ALT)
-                    && !key
-                        .modifiers
-                        .contains(crossterm::event::KeyModifiers::CONTROL)
-                {
-                    let instructions = self.edit_text.trim().to_string();
-                    let ci = if instructions.is_empty() {
-                        None
-                    } else {
-                        Some(instructions)
-                    };
-                    *self.signal.borrow_mut() = Some(OverlayResult::TreeSummarizeChoice {
-                        entry_id: self.entry_id.clone(),
-                        summarize: true,
-                        custom_instructions: ci,
-                    });
-                    return true;
-                }
-                // Shift+Enter, Ctrl+Enter, or Ctrl+J inserts newline
-                if (key.code == crossterm::event::KeyCode::Enter
-                    && (key
-                        .modifiers
-                        .contains(crossterm::event::KeyModifiers::SHIFT)
-                        || key
-                            .modifiers
-                            .contains(crossterm::event::KeyModifiers::CONTROL)))
-                    || (key.code == crossterm::event::KeyCode::Char('j')
-                        && key
-                            .modifiers
-                            .contains(crossterm::event::KeyModifiers::CONTROL))
-                {
-                    self.edit_text.push('\n');
-                    return true;
+                match classify_summary_prompt_key(key) {
+                    SummaryPromptKey::Submit => {
+                        let instructions = self.edit_text.trim().to_string();
+                        let ci = if instructions.is_empty() {
+                            None
+                        } else {
+                            Some(instructions)
+                        };
+                        *self.signal.borrow_mut() = Some(OverlayResult::TreeSummarizeChoice {
+                            entry_id: self.entry_id.clone(),
+                            summarize: true,
+                            custom_instructions: ci,
+                        });
+                        return true;
+                    }
+                    SummaryPromptKey::NewLine => {
+                        self.edit_text.push('\n');
+                        return true;
+                    }
+                    SummaryPromptKey::Ignore => {}
                 }
                 if kb.matches(key, ACTION_EDITOR_DELETE_CHAR_BACKWARD) {
                     self.edit_text.pop();
@@ -936,4 +948,40 @@ pub fn open_tree_selector(app: &mut App, tui: &mut TUI) {
     }));
 
     tui.show_positioned_overlay(Box::new(selector), crate::tui::OverlayPosition::Bottom);
+}
+
+#[cfg(test)]
+mod summary_prompt_key_tests {
+    use super::{SummaryPromptKey, classify_summary_prompt_key};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    /// P3-32：Ctrl+Enter 与主输入框一致（动作而非换行），换行只保留
+    /// Shift+Enter / Ctrl+J。
+    #[test]
+    fn summary_prompt_matches_main_input_keys() {
+        assert_eq!(
+            classify_summary_prompt_key(&key(KeyCode::Enter, KeyModifiers::NONE)),
+            SummaryPromptKey::Submit
+        );
+        assert_eq!(
+            classify_summary_prompt_key(&key(KeyCode::Enter, KeyModifiers::CONTROL)),
+            SummaryPromptKey::Submit
+        );
+        assert_eq!(
+            classify_summary_prompt_key(&key(KeyCode::Enter, KeyModifiers::SHIFT)),
+            SummaryPromptKey::NewLine
+        );
+        assert_eq!(
+            classify_summary_prompt_key(&key(KeyCode::Char('j'), KeyModifiers::CONTROL)),
+            SummaryPromptKey::NewLine
+        );
+        assert_eq!(
+            classify_summary_prompt_key(&key(KeyCode::Enter, KeyModifiers::ALT)),
+            SummaryPromptKey::Ignore
+        );
+    }
 }

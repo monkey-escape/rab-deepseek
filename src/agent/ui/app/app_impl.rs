@@ -611,6 +611,12 @@ impl App {
         self.footer_provider.borrow_mut().refresh_git_branch();
     }
 
+    /// 会话所属项目的 cwd：记忆 recall / 记忆命令 / MCP 配置等项目作用域使用。
+    /// 文件工具仍使用启动工作区 [`App::cwd`]（与 print 模式一致）。
+    pub fn project_cwd(&self) -> std::path::PathBuf {
+        session_project_cwd(self.session.as_ref(), &self.cwd)
+    }
+
     /// Populate the editor history from session user messages.
     /// Extracts user message texts (excluding system stop notifications)
     /// and adds them in chronological order so Up-arrow recalls previous prompts.
@@ -715,6 +721,7 @@ impl App {
 
     /// Switch to a different session: open the file, clear state, rebuild chat.
     pub fn switch_to_session(&mut self, new_session: AgentSession) {
+        let old_project_cwd = self.project_cwd();
         let started_at = new_session.session().created_at().to_string();
         let ctx = new_session.session().build_context();
         self.clear_session_state();
@@ -735,22 +742,41 @@ impl App {
 
         self.session = Some(new_session);
         self.agent = None;
-        // 切换会话后同步扩展持有的 session_dir，避免 /history 与 session_search
-        // 继续检索上一个会话目录。
-        if let Some(session_dir) = self
+        // 切换会话后同步扩展持有的 session_dir 与项目 cwd：/history、
+        // session_search、记忆工具与 MCP 配置都必须跟随新会话。
+        let session_dir = self
             .session
             .as_ref()
             .map(|s| s.session_dir().to_path_buf())
-            .filter(|dir| !dir.as_os_str().is_empty())
-        {
-            for ext in &mut self.extensions {
-                ext.set_session_dir(&session_dir);
+            .filter(|dir| !dir.as_os_str().is_empty());
+        let project_cwd = self.project_cwd();
+        for ext in &mut self.extensions {
+            ext.set_cwd(&project_cwd);
+            if let Some(ref dir) = session_dir {
+                ext.set_session_dir(dir);
+            }
+        }
+        if project_cwd != old_project_cwd {
+            // 跨项目切换：让 MCP 等扩展重新读取新项目的配置。
+            for ext in &self.extensions {
+                ext.on_session_start("reload");
             }
         }
         // Refresh the frozen prompt timestamp (and prompt) for this session.
         self.prompt_started_at = started_at;
         super::overlays::refresh_agent_config(self);
     }
+}
+
+/// 从会话记录解析项目 cwd；没有会话或 cwd 为空时回退到启动工作区。
+fn session_project_cwd(
+    session: Option<&AgentSession>,
+    fallback: &std::path::Path,
+) -> std::path::PathBuf {
+    session
+        .map(|s| std::path::PathBuf::from(s.session().cwd()))
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| fallback.to_path_buf())
 }
 
 /// Run the interactive UI.
@@ -1433,4 +1459,23 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
     term.stop(&mut stdout)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod project_cwd_tests {
+    use super::session_project_cwd;
+
+    /// P2-13：项目作用域必须取会话记录的 cwd，而不是启动工作区。
+    #[test]
+    fn project_cwd_prefers_the_session_cwd() {
+        let launch = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let session = crate::agent::AgentSession::in_memory(project.path());
+
+        assert_eq!(
+            session_project_cwd(Some(&session), launch.path()),
+            project.path()
+        );
+        assert_eq!(session_project_cwd(None, launch.path()), launch.path());
+    }
 }
