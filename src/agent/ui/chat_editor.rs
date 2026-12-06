@@ -52,7 +52,7 @@ pub enum InputAction {
     Submit(String),
     /// Alt+Enter pressed (app should queue follow-up message)
     FollowUp(String),
-    /// Alt+Up pressed (app should restore queued message back to editor)
+    /// Alt+P pressed (app should restore queued message back to editor)
     Dequeue,
     /// Ctrl+Shift+C pressed (app should toggle auto-compact)
     CompactToggle,
@@ -286,7 +286,7 @@ impl ChatEditor {
             return InputAction::Help;
         }
 
-        // ── Alt+Enter: queue follow-up message ──
+        // ── Ctrl+Enter / Alt+Enter: queue follow-up message ──
         if kb.matches(key, ACTION_APP_MESSAGE_FOLLOW_UP) {
             let text = self.editor.get_text();
             if !text.trim().is_empty() {
@@ -297,7 +297,7 @@ impl ChatEditor {
             return InputAction::Handled;
         }
 
-        // ── Alt+Up: restore queued message back to editor (dequeue) ──
+        // ── Alt+P: restore queued message back to editor (dequeue) ──
         if kb.matches(key, ACTION_APP_MESSAGE_DEQUEUE) {
             return InputAction::Dequeue;
         }
@@ -359,7 +359,7 @@ impl ChatEditor {
         // ═══════════════════════════════════════════════════════════════════
         // This includes:
         //   - Ctrl+Z → undo (ACTION_EDITOR_UNDO)
-        //   - Ctrl+J → newline (ACTION_INPUT_NEW_LINE)
+        //   - Ctrl+J / Shift+Enter → newline (ACTION_INPUT_NEW_LINE)
         //   - Up/Down → cursor + history (ACTION_EDITOR_CURSOR_UP/DOWN)
         //   - Tab → autocomplete (ACTION_INPUT_TAB)
         //   - PageUp/PageDown → scroll (ACTION_EDITOR_PAGE_UP/DOWN)
@@ -402,6 +402,14 @@ mod tests {
 
     fn enter() -> KeyEvent {
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+    }
+
+    fn shift_enter() -> KeyEvent {
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)
+    }
+
+    fn ctrl_enter() -> KeyEvent {
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)
     }
 
     fn escape() -> KeyEvent {
@@ -567,6 +575,38 @@ mod tests {
     }
 
     #[test]
+    fn test_ctrl_enter_queues_follow_up() {
+        let mut ed = make_editor();
+        ed.editor.set_text("follow up text");
+        let action = ed.handle_input(&ctrl_enter());
+        match action {
+            InputAction::FollowUp(text) => assert_eq!(text, "follow up text"),
+            other => panic!("Expected FollowUp, got {:?}", other),
+        }
+        assert!(ed.editor.get_text().is_empty());
+    }
+
+    #[test]
+    fn test_shift_enter_inserts_newline() {
+        let mut ed = make_editor();
+        ed.editor.set_text("hello");
+        let action = ed.handle_input(&shift_enter());
+        assert!(matches!(action, InputAction::Handled));
+        assert_eq!(ed.editor.get_text(), "hello\n");
+    }
+
+    #[test]
+    fn test_plain_enter_still_submits() {
+        let mut ed = make_editor();
+        ed.editor.set_text("hello");
+        let action = ed.handle_input(&enter());
+        match action {
+            InputAction::Submit(text) => assert_eq!(text, "hello"),
+            other => panic!("Expected Submit, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn test_alt_enter_queues_follow_up() {
         let mut ed = make_editor();
         ed.editor.set_text("follow up text");
@@ -598,10 +638,17 @@ mod tests {
     }
 
     #[test]
-    fn test_alt_up_returns_dequeue() {
+    fn test_alt_p_returns_dequeue() {
+        let mut ed = make_editor();
+        let action = ed.handle_input(&alt_key(KeyCode::Char('p')));
+        assert!(matches!(action, InputAction::Dequeue));
+    }
+
+    #[test]
+    fn test_alt_up_no_longer_returns_dequeue() {
         let mut ed = make_editor();
         let action = ed.handle_input(&alt_key(KeyCode::Up));
-        assert!(matches!(action, InputAction::Dequeue));
+        assert!(!matches!(action, InputAction::Dequeue));
     }
 
     #[test]

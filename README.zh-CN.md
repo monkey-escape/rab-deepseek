@@ -137,6 +137,24 @@ rab --no-session                # 临时模式，不保存
 | `skills` | string[] | `[]` | 额外技能路径 |
 | `prompts` | string[] | `[]` | 额外提示模板路径 |
 
+### 快捷键
+
+内置默认值可在 `~/.rab/keybindings.json` 中覆盖（动作 id → 键 id 列表；空列表表示解绑）；
+未列出的动作继续用默认值。
+
+```json
+{
+  "tui.input.submit": ["enter"],
+  "tui.input.newLine": ["shift+enter", "ctrl+j"],
+  "app.message.followUp": ["ctrl+enter", "alt+enter"],
+  "app.message.dequeue": ["alt+p"]
+}
+```
+
+`shift+enter` / `ctrl+enter` 依赖终端的键盘增强协议（kitty）；不支持该协议的终端会把它们
+上报为普通 `enter`，所以保留 `ctrl+j`（换行）与 `alt+enter`（排队）作为回退。文件缺失或
+解析失败时回退到内置默认值并打印告警；其余动作 id 见 `tui/src/keybindings.rs`。
+
 ### 网页研究
 
 `web_fetch` 无需配置即可使用（本地 readability 提取）。`web_search` 需要指定一个后端，

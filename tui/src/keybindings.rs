@@ -142,7 +142,10 @@ impl Keybindings {
 
         self.set(ACTION_INPUT_SUBMIT, vec!["enter".into()]);
         self.set(ACTION_INPUT_TAB, vec!["tab".into()]);
-        self.set(ACTION_INPUT_NEW_LINE, vec!["ctrl+j".into()]);
+        self.set(
+            ACTION_INPUT_NEW_LINE,
+            vec!["shift+enter".into(), "ctrl+j".into()],
+        );
         self.set(ACTION_INPUT_COPY, vec!["ctrl+c".into()]);
 
         self.set(ACTION_SELECT_UP, vec!["up".into()]);
@@ -166,8 +169,11 @@ impl Keybindings {
         self.set(ACTION_APP_HELP, vec!["f1".into()]);
         self.set(ACTION_APP_HISTORY_UP, vec!["up".into()]);
         self.set(ACTION_APP_HISTORY_DOWN, vec!["down".into()]);
-        self.set(ACTION_APP_MESSAGE_FOLLOW_UP, vec!["alt+enter".into()]);
-        self.set(ACTION_APP_MESSAGE_DEQUEUE, vec!["alt+up".into()]);
+        self.set(
+            ACTION_APP_MESSAGE_FOLLOW_UP,
+            vec!["ctrl+enter".into(), "alt+enter".into()],
+        );
+        self.set(ACTION_APP_MESSAGE_DEQUEUE, vec!["alt+p".into()]);
         self.set(ACTION_APP_COMPACT_TOGGLE, vec!["ctrl+shift+c".into()]);
         // Session actions (deferred — no default keybindings)
         self.set(ACTION_APP_SESSION_NEW, vec![]);

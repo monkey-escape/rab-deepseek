@@ -620,7 +620,7 @@ pub fn handle_compact_toggle(app: &mut App) {
     );
 }
 
-/// Queue a follow-up message (Alt+Enter) during streaming.
+/// Queue a follow-up message (Ctrl+Enter / Alt+Enter) during streaming.
 pub fn handle_follow_up(app: &mut App, text: String) {
     let trimmed = text.trim().to_string();
     if trimmed.is_empty() {

@@ -154,6 +154,25 @@ Key settings:
 | `skills` | string[] | `[]` | Additional skill paths |
 | `prompts` | string[] | `[]` | Additional prompt paths |
 
+### Keybindings
+
+Built-in defaults can be overridden in `~/.rab/keybindings.json` (action id → list of key ids;
+an empty list unbinds the action). Unlisted actions keep their defaults.
+
+```json
+{
+  "tui.input.submit": ["enter"],
+  "tui.input.newLine": ["shift+enter", "ctrl+j"],
+  "app.message.followUp": ["ctrl+enter", "alt+enter"],
+  "app.message.dequeue": ["alt+p"]
+}
+```
+
+`shift+enter` / `ctrl+enter` rely on the terminal's keyboard enhancement protocol (kitty);
+terminals without it report them as plain `enter`, so keep `ctrl+j` (newline) and `alt+enter`
+(queue) as fallbacks. Missing or invalid files fall back to the built-in defaults with a warning.
+Other action ids are defined in `tui/src/keybindings.rs`.
+
 ### Web research
 
 `web_fetch` works without configuration (local readability extraction). `web_search` needs one
