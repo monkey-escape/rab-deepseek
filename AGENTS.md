@@ -71,6 +71,12 @@
 - SSRF blocks loopback/private/link-local/CGNAT/`192.0.0.0/24`/IPv6 ULA by default; `web.allowPrivateHosts = true` is the explicit opt-in. `198.18.0.0/15` stays allowed because Clash/TUN fake-IP DNS uses it.
 - API keys stay in environment variables; `web` settings carry only backend selection, endpoints, timeouts and limits.
 
+## Workspace selection
+- `-C/--cd <dir>` switches the working directory at startup; it accepts any relative or absolute path and is the unambiguous form.
+- Bare `rab <path>` switches only when the single positional argument looks like a path (`.`, `..`, `~`, `/`, `./…`, `../…`, `~/…`, or an absolute path with at least two components) and is an existing directory. Plain words (`rab notes`) stay prompts, and single-component absolute paths (`/cache-stats`, `/doctor`) stay slash commands.
+- A path-like argument that is not a directory fails fast; it never falls back to a prompt.
+- The switch happens before settings, session-dir derivation, context-file discovery and memory scope, so all of them use the new directory. Relative `--session`, `--session-dir` and `--export` paths resolve against it.
+
 ## Session search
 - `session_search` reads local JSONL transcripts in the effective session directory (default `~/.rab/sessions/<encoded-cwd>`, honoring `--session-dir`): project scope by default, `scope=all` across the session root. Caps: 300 newest files, 8 MiB per file; malformed files are skipped.
 - `/history <query> [--all] [--limit N]` is the local, no-LLM equivalent; print mode supports it under the same `--json` contract.

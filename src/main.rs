@@ -75,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Parse CLI arguments
-    let args = rab::cli::args::parse_args(&raw_args[1..]);
+    let mut args = rab::cli::args::parse_args(&raw_args[1..]);
 
     if !args.cli_errors.is_empty() {
         for err in &args.cli_errors {
@@ -83,6 +83,25 @@ async fn main() -> anyhow::Result<()> {
         }
         eprintln!("运行 `rab --help` 查看可用参数。");
         std::process::exit(2);
+    }
+
+    // `rab <path>` / `-C <dir>`：先切换工作区，之后 settings、session 目录、
+    // 上下文文件与 memory 项目作用域都以新目录为准。
+    let pre_cwd = std::env::current_dir()?;
+    match rab::cli::workspace::resolve(&args, &pre_cwd) {
+        Ok(Some(dir)) => {
+            std::env::set_current_dir(&dir)
+                .map_err(|e| anyhow::anyhow!("无法切换到工作目录 {}：{e}", dir.display()))?;
+            // 裸路径已被消费，不能再当成提示词；`-C` 之后的参数仍保留。
+            if args.cd_path.is_none() {
+                args.message_parts.clear();
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
     }
 
     let cwd = std::env::current_dir()?;

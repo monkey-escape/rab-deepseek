@@ -24,6 +24,8 @@ pub struct CliArgs {
     pub no_session: bool,
     pub session_name: Option<String>,
     pub session_dir_override: Option<String>,
+    /// `-C/--cd`：启动时切换到该目录作为工作区。
+    pub cd_path: Option<String>,
     pub no_context_files: bool,
     pub system_prompt_override: Option<String>,
     pub append_system_prompt_override: Option<String>,
@@ -156,6 +158,14 @@ pub fn parse_args(args: &[String]) -> CliArgs {
                         .push("参数 --append-system-prompt 缺少取值".into());
                 }
             }
+            "-C" | "--cd" => {
+                i += 1;
+                if i < args.len() {
+                    result.cd_path = Some(args[i].clone());
+                } else {
+                    result.cli_errors.push("参数 --cd 缺少取值".into());
+                }
+            }
             "--session-dir" => {
                 i += 1;
                 if i < args.len() {
@@ -206,12 +216,15 @@ pub fn print_help() {
   --system-prompt <文本>       覆盖系统提示词
   --append-system-prompt <文本> 追加到系统提示词
   --session-dir <目录>         会话存储目录
+  -C, --cd <目录>              切换到该目录作为工作区（也可直接 rab <路径>）
   -h, --help                   显示本帮助
   -v, --version                显示版本
 
 示例：
   rab                           交互模式
   rab "列出所有 .rs 文件"       交互模式并附带初始提示
+  rab ./subproject              以该目录为工作区打开交互模式
+  rab -C ../other               显式切换工作区（目录名不必像路径）
   rab -c "我们刚才聊了什么？"   继续上一个会话
   rab -n "重构" "修复这个问题"  带消息的命名会话
   rab --model deepseek-v4-pro "修复这个问题"  指定模型
