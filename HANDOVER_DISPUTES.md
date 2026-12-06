@@ -58,10 +58,9 @@
   决策（2026-12-06）：采用仓库级声明式方案——`.gitattributes` 设 `* text=auto eol=lf`（优先于 Windows `core.autocrlf=true`），`scripts/check-eol.sh` 提供 `--check`/`--fix`，AGENTS 增加 Line endings 约定。已用 `--fix` 路径重写索引与工作区，Windows 与 WSL 的 `git status` 归零。
   未采用：修改全局 `core.autocrlf`（影响其它仓库）、把仓库移到 ext4（与开发循环冲突）、skill（这是仓库本地配置，不是跨项目工作流）。
 
-- [ ] **D-14** compaction 生命周期事件（对应 `P3-24`）。
+- [x] **D-14** compaction 生命周期事件（对应 `P3-24`）。
   现状（决策前）：`AgentSession::on_compaction_event` 无调用者，`CompactionEvent::Start/End` 直发空监听器；提前返回路径不发 `End`。
-  修正（2026-12-06，是否长期保留待确认）：按用户要求**不再删除 API**，保留 `CompactionEvent` / `CompactionEventCallback` / `on_compaction_event` / `will_retry`；把 `Start` 上移到所有提前返回检查（enabled、API key、阈值、cut point、收益比）之后，使每次 `Start` 必有配对的 `End`，不再产生“开始但永不结束”的状态。
-  可选后续：若确认无插件式监听需求，再删除以免维护无人消费的抽象。
+  决策（2026-12-06，采用保留）：不再删除 API；`Start` 上移到所有提前返回检查之后，成功与失败均发 `End`（失败 `aborted=true, result=None`），消除“开始但永不结束”。当前无消费者，作为扩展/UI 预留接入点保留；回调是同步 `Fn` 且压缩在主循环 `await`，实时 UI 进度需先把压缩移出主循环，接入方应只往 `mpsc` 发消息。下一轮审查仍无用途时可再评估删除。
 
 - [x] **D-15** `file_mutation_queue` 的健壮性（对应 `P3-28`）。
   现状（决策前）：等待者通过 `Notify` 链串联，`notify_one` 与清理都在 `f().await` 之后；future 被 drop/panic 时不释放，后续同文件编辑永久挂起。key 为 `resolve_path` 结果（未规范化）。

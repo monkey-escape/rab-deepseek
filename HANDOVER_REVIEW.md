@@ -18,7 +18,7 @@
 - `cargo fmt --all -- --check`：通过
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 615、tui 297、cli_smoke 13、集成 9/15/1/1/21 全过（lib 从 618 降至 615：`8cf53e7` 移除 guard 时删除了 3 个对应测试）
+- `cargo test --workspace`：lib 620、tui 297、cli_smoke 13、集成 9/15/1/1/21 全过（含键位与溢出重发边界回归测试；`8cf53e7` 移除 guard 时删除的 3 个测试已抵扣）
 
 ---
 
@@ -115,6 +115,7 @@
   已解决（2026-12-06，方案 B + 备份失败中止）：全局设置备份到 `~/.rab/agent/settings-backups/`，项目设置备份到 `<repo>/.rab/settings-backups/`（与源文件同分区，HOME 不可写时项目设置仍能备份），文件名 `settings-<源路径哈希8位>-<时间戳>.json`；备份失败则中止保存并报错，不覆盖原文件也不清空 `modified_fields`；`Settings::load_project` 失败时告警并使用默认值；测试 `test_save_backs_up_corrupt_file`、`test_save_aborts_when_backup_fails`。已知副作用：项目级 `settings-backups/` 目录会出现在 `git status`。
 - [x] **P2-27** 溢出恢复从未接入：`AgentSession::check_overflow_compact` 与 `is_context_overflow_error` 没有任何调用者，provider 报 `ContextOverflow` 时不会自动 LLM 压缩并重试，只能靠 yoagent 内部的丢弃式压缩或手动 `/compact`。
   已解决（2026-12-06，按建议）：`is_context_overflow_error` 同时检查 `error_message`；自动恢复由 `compaction.overflowRecovery`（默认 `true`）与 `compaction.overflowRetryLimit`（默认 `1`，`0` 关闭）控制，关闭或达上限时报错并提示 `/compact`；TUI 经 `pending_preloaded_msgs` 重发**完整** user 消息（保留图片），print 重发原 `AgentMessage`；摘要失败不写 compaction entry；测试 `detects_overflow_from_error_message`、`applies_overflow_recovery_config`。
+  复审补充（2026-12-06）：重发时仅在 `preloaded` 存在时跳过文本副本，`preloaded` 被 Alt+P 收回时回退文本重发（否则会丢消息）；print 重试时同时清空 `rejected`；回归测试 `overflow_retry_skips_text_only_when_preloaded_exists`。
 - [ ] **P2-28** `session_search::make_snippet` 用小写副本的字节偏移切原文；`İ` 等字符小写后会变长，偏移可超过原文长度，导致 `text[start..end]` 因 `start > end` panic。
   已解决（2026-12-06；偏移先夹到 `text.len()`；回归测试 `snippet_tolerates_lowercase_byte_offset_growth`、`make_snippet_clamps_out_of_range_position`）。
 
@@ -126,8 +127,8 @@
   已解决（2026-12-06；模糊分支先 `normalize_to_lf`；回归测试 `fuzzy_match_normalizes_crlf_in_new_text`）。
 - [x] **P3-27** `mcp` 代理调用的 `args` 不是合法 JSON 时静默当作 `{}` 继续调用。
   已解决（2026-12-06；返回 `invalid_args` 错误结果，不再发起调用）。
-- [ ] **P3-24** compaction 生命周期事件是死代码：`on_compaction_event` 无调用者，`CompactionEvent::Start/End` 只发给空监听器；且 `_run_compaction` 在阈值/cut point/收益比提前返回时不发 `End`，一旦将来接入会留下“开始但永不结束”的状态。 → `D-14`
-  调整（2026-12-06，是否保留待确认）：恢复 `CompactionEvent` / `on_compaction_event` / `will_retry`，并把 `Start` 移到所有提前返回检查之后，保证每次 `Start` 必有配对的 `End`。
+- [x] **P3-24** compaction 生命周期事件是死代码：`on_compaction_event` 无调用者，`CompactionEvent::Start/End` 只发给空监听器；且 `_run_compaction` 在阈值/cut point/收益比提前返回时不发 `End`，一旦将来接入会留下“开始但永不结束”的状态。 → `D-14`
+  已解决（2026-12-06，保留）：恢复 `CompactionEvent` / `CompactionEventCallback` / `on_compaction_event` / `will_retry`；`Start` 移到所有提前返回检查之后，成功与失败均发 `End`（失败时 `aborted=true, result=None`）。当前仍无消费者，作为扩展/UI 的预留接入点保留，`on_compaction_event` 已注释说明；下一轮审查若无实际用途再评估删除。
 - [x] **P3-28** `file_mutation_queue` 在 future 被 drop 或 panic 时既不 `notify_one` 也不清理，同一文件的后续编辑会永久挂起；队列 key 使用未规范化路径，`src/a.rs` 与 `./src/a.rs` 会并行编辑同一文件。 → `D-15`
   已解决（2026-12-06；按 `D-15` 引入 `QueueSlot` RAII guard，注册即接管通知与清理；key 改用 `resolve_and_canonicalize`；回归测试 `cancelled_waiter_does_not_strand_the_queue`、`equivalent_paths_normalize_to_one_key`）。
 - [x] **P3-29** Rhai 扩展 hook（before/after/stop）调用失败一律 `.ok()?` 静默丢弃，扩展脚本报错时没有任何日志。
@@ -135,6 +136,8 @@
 - [ ] **P3-30** `McpExtension::on_session_start("reload")` 用进程 cwd（`Path::new(".")`）重新加载 MCP 配置，跨项目的 `--session` 或 TUI 切换后加载的是错误目录的配置。 → `D-5`
 - [ ] **P3-31** 压缩摘要请求的 token 不计入会话成本：`_run_compaction` 丢弃 `call_provider_for_summary` 返回的 usage（`_history_usage` / `_prefix_usage` / `_usage`），手动 `/compact`、自动压缩与溢出恢复均受影响，`/session`、footer 成本与 `--json` 的 usage 都少算这部分。
   方案：把摘要 usage 记成 `session/cost` 扩展条目（或至少 `tracing` 记录），并确认不影响 DeepSeek 前缀缓存（costonly 条目不进上下文）。
+- [ ] **P3-32** 树摘要输入框（`overlays.rs`）把 `Ctrl+Enter` 当换行，与主输入框的 `Ctrl+Enter` = 排队不一致；`Shift+Enter` / `Ctrl+J` 也换行。
+  方案：统一为 `Shift+Enter` / `Ctrl+J` 换行，`Ctrl+Enter` 与主界面保持一致；或保留现行为并在帮助中注明该差异。
 
 ---
 

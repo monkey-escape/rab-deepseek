@@ -276,6 +276,10 @@ impl AgentSession {
     }
 
     /// Register a compaction lifecycle event listener.
+    ///
+    /// 目前没有内置消费者：这是给扩展/UI 预留的接入点。回调是同步 `Fn`，
+    /// 且在压缩任务内触发，不要在其中做阻塞或 UI 操作；需要更新界面时
+    /// 只往 `mpsc` 发消息。`Start` 与 `End` 保证成对出现。
     pub fn on_compaction_event(&mut self, callback: CompactionEventCallback) {
         self.event_listeners.push(callback);
     }
