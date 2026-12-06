@@ -10,7 +10,7 @@ use crate::builtin::memory_cmd::MemoryCommand;
 use crate::builtin::memory_read::make_memory_tool;
 use crate::builtin::read::{ReadOperations, make_read_tool};
 use crate::builtin::remember::make_remember_tool;
-use crate::builtin::session_search::make_session_search_tool;
+use crate::builtin::session_search::{HistoryCommand, make_session_search_tool};
 use crate::builtin::write::{WriteOperations, make_write_tool};
 use crate::extension::{Extension, SlashCommand, ToolDefinition};
 
@@ -47,6 +47,8 @@ pub struct BuiltinExtension {
     cwd: PathBuf,
     /// Agent 配置目录（~/.rab/agent），记忆工具与命令使用。
     agent_dir: PathBuf,
+    /// 当前项目实际使用的会话目录（含 --session-dir 覆盖）。
+    session_dir: PathBuf,
     /// 模型自主记忆策略：ask / auto / off。
     memory_proactive: String,
     /// 记忆过期判定天数（0 关闭）。
@@ -70,9 +72,11 @@ impl BuiltinExtension {
     }
 
     pub fn with_options(options: BuiltinOptions) -> Self {
+        let session_dir = crate::agent::session::get_default_session_dir(&options.cwd);
         Self {
             cwd: options.cwd,
             agent_dir: crate::cli::args::get_agent_dir(),
+            session_dir,
             memory_proactive: "ask".to_string(),
             memory_stale_after_days: crate::memory::DEFAULT_STALE_AFTER_DAYS,
             supports_images: options.supports_images,
@@ -94,6 +98,12 @@ impl BuiltinExtension {
     /// 设置记忆过期判定天数（0 关闭）。
     pub fn with_memory_stale_days(mut self, days: u64) -> Self {
         self.memory_stale_after_days = days;
+        self
+    }
+
+    /// 设置实际使用的会话目录（--session-dir 覆盖）。
+    pub fn with_session_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.session_dir = dir.into();
         self
     }
 
@@ -175,6 +185,10 @@ impl Extension for BuiltinExtension {
         self.supports_images = supports_images;
     }
 
+    fn set_session_dir(&mut self, session_dir: &std::path::Path) {
+        self.session_dir = session_dir.to_path_buf();
+    }
+
     fn tools(&self) -> Vec<ToolDefinition> {
         let mut tools = vec![
             make_read_tool(
@@ -190,8 +204,10 @@ impl Extension for BuiltinExtension {
                 self.bash_options.command_prefix.clone(),
                 self.bash_options.operations.clone(),
             ),
-            make_session_search_tool(self.cwd.clone()),
+            make_session_search_tool(self.session_dir.clone()),
             make_memory_tool(self.cwd.clone(), self.agent_dir.clone()),
+            crate::builtin::tasks::make_task_output_tool(),
+            crate::builtin::tasks::make_task_kill_tool(),
         ];
         if let Some(remember) = make_remember_tool(
             self.cwd.clone(),
@@ -204,7 +220,7 @@ impl Extension for BuiltinExtension {
     }
 
     fn commands(&self) -> Vec<SlashCommand> {
-        let mut commands = make_commands(&self.available_models, &self.provider_models);
+        let mut commands = make_commands(&self.available_models, &self.provider_models, &self.cwd);
         commands.push(SlashCommand {
             name: "memory".to_string(),
             description: "管理长期记忆（列出/添加/固定/删除）".to_string(),
@@ -213,6 +229,11 @@ impl Extension for BuiltinExtension {
                 self.agent_dir.clone(),
                 self.memory_stale_after_days,
             )),
+        });
+        commands.push(SlashCommand {
+            name: "history".to_string(),
+            description: "检索历史会话（/history <关键词> [--all] [--limit N]）".to_string(),
+            handler: Box::new(HistoryCommand::new(self.session_dir.clone())),
         });
         commands
     }

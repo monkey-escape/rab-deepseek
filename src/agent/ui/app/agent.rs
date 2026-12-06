@@ -231,6 +231,13 @@ pub async fn start_agent_loop(
         return;
     }
 
+    // 真实用户回合重置闸门计数；闸门自身的续跑不重置（否则会无限循环）。
+    if app.stop_gate_submission {
+        app.stop_gate_submission = false;
+    } else {
+        app.stop_gate_retries = 0;
+    }
+
     // 图片附件随本轮发送：先加载并校验能力，失败时不启动本轮。
     let images = if app.pending_images.is_empty() {
         Vec::new()
@@ -252,6 +259,15 @@ pub async fn start_agent_loop(
             .collect::<anyhow::Result<Vec<_>>>()
         {
             Ok(loaded) => {
+                let existing = app
+                    .session
+                    .as_ref()
+                    .map(|s| s.context_image_count())
+                    .unwrap_or(0);
+                if let Err(msg) = crate::util::image::check_image_budget(existing, loaded.len()) {
+                    show_status(app, msg);
+                    return;
+                }
                 app.pending_images.clear();
                 for image in &loaded {
                     for hint in &image.hints {

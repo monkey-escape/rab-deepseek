@@ -57,6 +57,7 @@ pub const ACTION_APP_MODEL_CYCLE_BACKWARD: &str = "app.model.cycleBackward";
 pub const ACTION_APP_TOGGLE_THINKING: &str = "app.thinking.toggle";
 pub const ACTION_APP_TOOLS_EXPAND: &str = "app.tools.expand";
 pub const ACTION_APP_EDITOR_EXTERNAL: &str = "app.editor.external";
+pub const ACTION_APP_DRAFT_STASH: &str = "app.draft.stash";
 pub const ACTION_APP_HELP: &str = "app.help";
 pub const ACTION_APP_HISTORY_UP: &str = "app.historyUp";
 pub const ACTION_APP_HISTORY_DOWN: &str = "app.historyDown";
@@ -161,6 +162,7 @@ impl Keybindings {
         self.set(ACTION_APP_TOGGLE_THINKING, vec!["ctrl+t".into()]);
         self.set(ACTION_APP_TOOLS_EXPAND, vec!["ctrl+o".into()]);
         self.set(ACTION_APP_EDITOR_EXTERNAL, vec!["ctrl+g".into()]);
+        self.set(ACTION_APP_DRAFT_STASH, vec!["ctrl+s".into()]);
         self.set(ACTION_APP_HELP, vec!["f1".into()]);
         self.set(ACTION_APP_HISTORY_UP, vec!["up".into()]);
         self.set(ACTION_APP_HISTORY_DOWN, vec!["down".into()]);

@@ -184,7 +184,9 @@ impl Extension for FileSearchExtension {
                     operations: self.grep_operations.clone(),
                 }),
                 snippet: "按模式搜索文件内容（遵守 .gitignore）",
-                guidelines: &["搜索文件内容时使用 grep"],
+                guidelines: &[
+                    "搜索文件内容时使用 grep；配置项、报错文案、日志关键字等文本检索优先 grep",
+                ],
                 prepare_arguments: None,
                 before_tool_call: None,
                 after_tool_call: None,

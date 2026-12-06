@@ -29,6 +29,15 @@
 //!     };
 //!     ext.add_hook(hook);
 //!
+//!     // Stop 闸门：返回非空字符串则阻止回合结束，并把该字符串作为继续指令
+//!     ext.add_stop_hook(|ctx| {
+//!         if ctx.last_assistant_text.contains("TODO") {
+//!             "继续完成剩余 TODO 后再结束"
+//!         } else {
+//!             ""
+//!         }
+//!     });
+//!
 //!     // Skill (contributes to system prompt)
 //!     let skill = Skill("my-skill", "Does something useful");
 //!     ext.add_skill(skill);
@@ -45,7 +54,8 @@ use rhai::{AST, Dynamic, Engine, FnPtr, Scope};
 
 use crate::extension::{
     AfterHook, AfterToolCallResult, BeforeHook, BeforeToolCallResult, CommandHandler,
-    CommandResult, Extension, ExtensionDefault, HookRegistration, ToolDefinition,
+    CommandResult, Extension, ExtensionDefault, HookRegistration, StopContext,
+    StopHookRegistration, ToolDefinition,
 };
 use yoagent::types::{AgentTool, Content, ToolContext, ToolError, ToolResult};
 
@@ -95,6 +105,7 @@ pub struct RhaiPluginExtension {
     tools_data: Vec<ToolEntry>,
     commands_data: Vec<CommandEntry>,
     hooks_data: Vec<HookEntry>,
+    stop_hooks_data: Vec<FnPtr>,
     skills_data: Vec<SkillEntry>,
     inner: Option<Arc<EngineAst>>,
     /// Cached SkillSet built from skills_data during loading.
@@ -142,6 +153,7 @@ impl RhaiPluginExtension {
             tools_data: Vec::new(),
             commands_data: Vec::new(),
             hooks_data: Vec::new(),
+            stop_hooks_data: Vec::new(),
             skills_data: Vec::new(),
             inner: None,
             cached_skills: None,
@@ -171,6 +183,12 @@ impl RhaiPluginExtension {
             before: hook.before,
             after: hook.after,
         });
+    }
+
+    /// 注册一个回合结束闸门。处理函数收到 `StopContext`，返回非空字符串
+    /// （或 `#{ block: true, reason: "…" }`）即阻止结束并继续。
+    pub fn add_stop_hook(&mut self, handler: FnPtr) {
+        self.stop_hooks_data.push(handler);
     }
 
     pub fn add_skill(&mut self, skill: RhaiSkillDef) {
@@ -293,6 +311,18 @@ impl Extension for RhaiPluginExtension {
             })
             .collect()
     }
+
+    fn stop_hooks(&self) -> Vec<StopHookRegistration> {
+        let inner = self.inner.clone().expect("inner not set");
+        self.stop_hooks_data
+            .iter()
+            .enumerate()
+            .map(|(i, fn_ptr)| StopHookRegistration {
+                name: Cow::Owned(format!("{}.stop[{}]", self.name, i)),
+                hook: make_stop_hook(Arc::new(fn_ptr.clone()), inner.clone()),
+            })
+            .collect()
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -313,6 +343,34 @@ unsafe impl Send for RhaiHookFn {}
 unsafe impl Sync for RhaiHookFn {}
 
 impl RhaiHookFn {
+    /// 调用脚本里的 stop 闸门。返回非空字符串即「阻止结束 + 继续指令」；
+    /// 也接受 `#{ block: true, reason: "…" }` 形式。
+    fn call_stop(&self, ctx: &StopContext) -> Option<String> {
+        let ctx_dynamic = rhai::serde::to_dynamic(ctx).ok()?;
+        let result: Dynamic = self
+            .0
+            .call::<Dynamic>(&self.1.engine, &self.1.ast, (ctx_dynamic,))
+            .ok()?;
+        if let Ok(text) = result.clone().into_string() {
+            let text = text.trim().to_string();
+            return (!text.is_empty()).then_some(text);
+        }
+        if let Ok(map) = result.as_map_ref() {
+            let blocked = map
+                .get("block")
+                .and_then(|v| v.as_bool().ok())
+                .unwrap_or(false);
+            if blocked {
+                let reason = map
+                    .get("reason")
+                    .and_then(|v| v.clone().into_string().ok())
+                    .unwrap_or_default();
+                return Some(reason);
+            }
+        }
+        None
+    }
+
     fn call_before(&self, args: &serde_json::Value) -> Option<BeforeToolCallResult> {
         let args_dynamic = rhai::serde::to_dynamic(args).ok()?;
         let result: Dynamic = self
@@ -390,6 +448,14 @@ fn make_before_hook(fn_ptr: Arc<FnPtr>, inner: Arc<EngineAst>) -> BeforeHook {
             handler.call_before(args)
         },
     )
+}
+
+/// Create a stop-gate hook from a Rhai `FnPtr` and engine.
+fn make_stop_hook(fn_ptr: Arc<FnPtr>, inner: Arc<EngineAst>) -> crate::extension::StopHook {
+    Arc::new(move |ctx: &StopContext| -> Option<String> {
+        let handler = RhaiHookFn(fn_ptr.clone(), inner.clone());
+        handler.call_stop(ctx)
+    })
 }
 
 /// Create an `AfterHook` from a Rhai `FnPtr` and engine.
@@ -542,6 +608,7 @@ fn register_api(engine: &mut Engine) {
     engine.register_fn("add_tool", RhaiPluginExtension::add_tool);
     engine.register_fn("add_command", RhaiPluginExtension::add_command);
     engine.register_fn("add_hook", RhaiPluginExtension::add_hook);
+    engine.register_fn("add_stop_hook", RhaiPluginExtension::add_stop_hook);
     engine.register_fn("add_skill", RhaiPluginExtension::add_skill);
 
     // --- Tool ---

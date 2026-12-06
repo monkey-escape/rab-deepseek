@@ -1,11 +1,13 @@
 use crate::builtin::export::{ExportCommand, ImportCommand};
 use crate::extension::{AutocompleteItem, CommandHandler, CommandResult, SlashCommand};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Build all built-in slash commands.
 pub(crate) fn make_commands(
     available_models: &Mutex<Vec<String>>,
     provider_models: &Mutex<Vec<(String, String)>>,
+    cwd: &std::path::Path,
 ) -> Vec<SlashCommand> {
     // Snapshot the current model list so changes from /reload are visible.
     let models = available_models
@@ -60,13 +62,20 @@ pub(crate) fn make_commands(
         },
         SlashCommand {
             name: "session".to_string(),
-            description: "显示会话信息与统计".to_string(),
+            description: "显示会话信息与统计（prune-images 清理旧图片）".to_string(),
             handler: Box::new(SessionInfoCommand),
         },
         SlashCommand {
             name: "cache-stats".to_string(),
             description: "显示本会话的提示缓存命中统计".to_string(),
             handler: Box::new(CacheStatsCommand),
+        },
+        SlashCommand {
+            name: "doctor".to_string(),
+            description: "终端环境自检（颜色/键盘/剪贴板/Locale）".to_string(),
+            handler: Box::new(DoctorCommand {
+                cwd: cwd.to_path_buf(),
+            }),
         },
         SlashCommand {
             name: "hotkeys".to_string(),
@@ -330,7 +339,26 @@ impl CommandHandler for NewCommand {
 struct SessionInfoCommand;
 
 impl CommandHandler for SessionInfoCommand {
-    fn execute(&self, _args: &str) -> anyhow::Result<CommandResult> {
+    fn execute(&self, args: &str) -> anyhow::Result<CommandResult> {
+        let args = args.trim();
+        if let Some(rest) = args.strip_prefix("prune-images")
+            && (rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace))
+        {
+            return match crate::builtin::session_cmd::parse_prune_images(rest) {
+                Ok(parsed) => Ok(CommandResult::SessionPruneImages {
+                    keep: parsed.keep,
+                    dry_run: parsed.dry_run,
+                }),
+                Err(e) => Ok(CommandResult::Info(format!(
+                    "{e}\n用法：/session prune-images [--keep N] [--dry-run]"
+                ))),
+            };
+        }
+        if !args.is_empty() {
+            return Ok(CommandResult::Info(
+                "用法：/session [prune-images [--keep N] [--dry-run]]".to_string(),
+            ));
+        }
         Ok(CommandResult::SessionInfo {
             session_id: String::new(),
             file_path: None,
@@ -347,6 +375,20 @@ impl CommandHandler for SessionInfoCommand {
             cache_write_tokens: 0,
             cost: 0.0,
         })
+    }
+}
+
+// ── /doctor ───────────────────────────────────────────────────────
+
+struct DoctorCommand {
+    cwd: PathBuf,
+}
+
+impl CommandHandler for DoctorCommand {
+    fn execute(&self, _args: &str) -> anyhow::Result<CommandResult> {
+        Ok(CommandResult::Info(crate::builtin::doctor::format_report(
+            &self.cwd,
+        )))
     }
 }
 

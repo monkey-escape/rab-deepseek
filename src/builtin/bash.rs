@@ -1,6 +1,6 @@
 use crate::agent::ui::theme::color;
 use crate::extension::Cancel;
-use crate::extension::{ToolDefinition, ToolRenderContext, ToolRenderer};
+use crate::extension::{BeforeToolCallResult, ToolDefinition, ToolRenderContext, ToolRenderer};
 use crate::tui::Style;
 use crate::tui::components::StyledSegment;
 use crate::tui::visual_truncate::truncate_to_visual_lines;
@@ -63,7 +63,7 @@ pub(crate) fn make_bash_tool(
         snippet: "执行 zsh 命令（ls、grep、find 等）",
         guidelines: &[],
         prepare_arguments: None,
-        before_tool_call: None,
+        before_tool_call: Some(deny_destructive_command),
         after_tool_call: None,
         renderer: Some(std::sync::Arc::new(BashRenderer)),
     }
@@ -140,7 +140,7 @@ fn resolve_shell(shell_path: Option<&str>) -> ShellConfig {
 
 /// Kill a process group by its leader PID.
 #[cfg(unix)]
-fn kill_process_group(pid: u32) {
+pub(crate) fn kill_process_group(pid: u32) {
     if pid > 0 {
         let _ = std::process::Command::new("kill")
             .arg("--")
@@ -150,12 +150,12 @@ fn kill_process_group(pid: u32) {
 }
 
 #[cfg(not(unix))]
-fn kill_process_group(pid: u32) {
+pub(crate) fn kill_process_group(pid: u32) {
     let _ = pid;
 }
 
 /// Spawn a bash command with process group setup for clean cancellation.
-fn spawn_bash_command(
+pub(crate) fn spawn_bash_command(
     command: &str,
     cwd: &std::path::Path,
     shell_path: Option<&str>,
@@ -194,7 +194,7 @@ fn spawn_bash_command(
 }
 
 /// Sanitize binary output for display/storage (matching pi's sanitizeBinaryOutput + stripAnsi).
-fn sanitize_output(text: &str) -> String {
+pub(crate) fn sanitize_output(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut in_escape = false;
     for c in text.chars() {
@@ -221,6 +221,202 @@ fn sanitize_output(text: &str) -> String {
         result.push(c);
     }
     result
+}
+
+// ── Destructive command guard ────────────────────────────────────
+
+/// 内置兜底：拒绝明显不可逆的破坏性命令。
+///
+/// 只覆盖“几乎不可能是本意”的少数模式：根目录/家目录递归强删、格式化块设备、
+/// 直接写块设备、根目录递归 chmod 777、强推 main/master。不是权限引擎。
+///
+/// 局限：不解析子 shell、反引号、`&` 后台任务，也不会剥离所有包装命令；
+/// 漏网命令由模型/用户自行负责。
+pub(crate) fn deny_destructive_command(args: &serde_json::Value) -> Option<BeforeToolCallResult> {
+    let command = args.get("command")?.as_str()?;
+    let reason = detect_destructive(command)?;
+    Some(BeforeToolCallResult {
+        block: true,
+        reason: format!("已拦截破坏性命令（{reason}）。如确需执行，请在终端手动运行：\n{command}"),
+    })
+}
+
+fn detect_destructive(command: &str) -> Option<&'static str> {
+    for segment in split_command_segments(command) {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        let tokens = strip_command_prefixes(tokens);
+        let Some((program, args)) = tokens.split_first() else {
+            continue;
+        };
+        let reason = if *program == "rm" && rm_targets_root(args) {
+            Some("递归强制删除根目录/家目录")
+        } else if program.starts_with("mkfs") && args.iter().any(|a| a.starts_with("/dev/")) {
+            Some("格式化块设备")
+        } else if *program == "dd" && args.iter().any(|a| a.starts_with("of=/dev/")) {
+            Some("直接写入块设备")
+        } else if *program == "chmod" && chmod_root_dangerous(args) {
+            Some("对根目录递归 chmod 777")
+        } else if *program == "git" && git_force_push_protected(args) {
+            Some("强制推送 main/master")
+        } else {
+            None
+        };
+        if reason.is_some() {
+            return reason;
+        }
+    }
+    None
+}
+
+/// 按 `&&`、`||`、`;`、`|`、换行拆成独立命令段（只按 ASCII 字节判断）。
+fn split_command_segments(command: &str) -> Vec<&str> {
+    let bytes = command.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_two = i + 1 < bytes.len()
+            && ((bytes[i] == b'&' && bytes[i + 1] == b'&')
+                || (bytes[i] == b'|' && bytes[i + 1] == b'|'));
+        if is_two {
+            segments.push(&command[start..i]);
+            i += 2;
+            start = i;
+        } else if bytes[i] == b';' || bytes[i] == b'|' || bytes[i] == b'\n' {
+            segments.push(&command[start..i]);
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    segments.push(&command[start..]);
+    segments
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    match token.split_once('=') {
+        Some((name, _)) if !name.is_empty() => {
+            name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    }
+}
+
+/// 剥离常见包装：`VAR=1 cmd`、`sudo`、`env`、`timeout 5`、`nice -n 5` 等。
+fn strip_command_prefixes(mut tokens: Vec<&str>) -> Vec<&str> {
+    while let Some(first) = tokens.first().copied() {
+        if is_env_assignment(first) {
+            tokens.remove(0);
+            continue;
+        }
+        match first {
+            "env" => {
+                tokens.remove(0);
+                while tokens.first().is_some_and(|t| is_env_assignment(t)) {
+                    tokens.remove(0);
+                }
+            }
+            "sudo" => {
+                tokens.remove(0);
+                while let Some(token) = tokens.first().copied() {
+                    if !token.starts_with('-') {
+                        break;
+                    }
+                    tokens.remove(0);
+                    // `sudo -u user` / `-g group` 带一个参数。
+                    if (token == "-u" || token == "-g") && !tokens.is_empty() {
+                        tokens.remove(0);
+                    }
+                }
+            }
+            "command" | "exec" | "nohup" | "time" => {
+                tokens.remove(0);
+            }
+            "timeout" => {
+                tokens.remove(0);
+                // 第一个参数是时长。
+                if !tokens.is_empty() {
+                    tokens.remove(0);
+                }
+            }
+            "nice" | "ionice" | "stdbuf" => {
+                tokens.remove(0);
+                while tokens.first().is_some_and(|t| t.starts_with('-')) {
+                    tokens.remove(0);
+                }
+            }
+            _ => break,
+        }
+    }
+    tokens
+}
+
+fn rm_targets_root(args: &[&str]) -> bool {
+    let mut recursive = false;
+    let mut force = false;
+    let mut targets = Vec::new();
+    for arg in args {
+        if let Some(flags) = arg.strip_prefix('-') {
+            if flags.is_empty() {
+                // 单独的 "-" 是目标。
+                targets.push(*arg);
+                continue;
+            }
+            recursive |= flags.chars().any(|c| c == 'r' || c == 'R') || flags.contains("recursive");
+            force |= flags.chars().any(|c| c == 'f') || flags.contains("force");
+        } else {
+            targets.push(*arg);
+        }
+    }
+    recursive
+        && force
+        && targets.iter().any(|t| {
+            matches!(
+                *t,
+                "/" | "/*"
+                    | "~"
+                    | "~/"
+                    | "~/*"
+                    | "$HOME"
+                    | "$HOME/"
+                    | "$HOME/*"
+                    | "${HOME}"
+                    | "${HOME}/"
+                    | "${HOME}/*"
+            )
+        })
+}
+
+fn chmod_root_dangerous(args: &[&str]) -> bool {
+    let recursive = args.iter().any(|a| {
+        a.strip_prefix('-')
+            .is_some_and(|f| f.chars().any(|c| c == 'R') || f.contains("recursive"))
+    });
+    let permissive = args.iter().any(|a| *a == "777" || *a == "0777");
+    let root = args.iter().any(|a| *a == "/" || *a == "/*");
+    recursive && permissive && root
+}
+
+fn git_force_push_protected(args: &[&str]) -> bool {
+    if args.first().copied() != Some("push") {
+        return false;
+    }
+    // 精确匹配 `--force` / `-f`：`--force-with-lease` 不算。
+    let forced = args.iter().skip(1).any(|a| *a == "--force" || *a == "-f");
+    if !forced {
+        return false;
+    }
+    args.iter()
+        .skip(1)
+        .any(|a| !a.starts_with('-') && is_protected_ref(a))
+}
+
+fn is_protected_ref(reference: &str) -> bool {
+    let reference = reference.trim_start_matches('+');
+    let branch = reference.rsplit(':').next().unwrap_or(reference);
+    let branch = branch.trim_start_matches("refs/heads/");
+    matches!(branch, "main" | "master")
 }
 
 // ── Result formatting ────────────────────────────────────────────
@@ -350,6 +546,16 @@ impl ToolRenderer for BashRenderer {
         if let Some(t) = timeout {
             segments.push(StyledSegment {
                 text: format!(" (timeout {}s)", t),
+                style: Some(Style::new().fg(theme.fg_ansi(color::Muted).to_string())),
+            });
+        }
+        if args
+            .get("background")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            segments.push(StyledSegment {
+                text: " (后台)".to_string(),
                 style: Some(Style::new().fg(theme.fg_ansi(color::Muted).to_string())),
             });
         }
@@ -504,7 +710,7 @@ impl AgentTool for BashTool {
         "bash"
     }
     fn description(&self) -> &str {
-        "在当前工作目录执行一条 zsh 命令，返回 stdout 与 stderr。输出截断至最后 2000 行或 50KB（先到者为准）；截断时完整输出会保存到临时文件。可选 timeout（秒）。"
+        "在当前工作目录执行一条 zsh 命令，返回 stdout 与 stderr。输出截断至最后 2000 行或 50KB（先到者为准）；截断时完整输出会保存到临时文件。可选 timeout（秒）。background=true 时立即返回任务 ID，用 task_output 读取输出、task_kill 终止。"
     }
     fn parameters_schema(&self) -> serde_json::Value {
         serde_json::json!({
@@ -518,6 +724,10 @@ impl AgentTool for BashTool {
                 "timeout": {
                     "type": "number",
                     "description": "超时秒数（可选，默认无超时）"
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "后台运行：立即返回任务 ID，不阻塞本轮对话（用 task_output 查看输出）"
                 }
             }
         })
@@ -550,6 +760,23 @@ impl AgentTool for BashTool {
                 "工作目录不存在：{}\n无法执行 zsh 命令。",
                 self.cwd.display()
             )));
+        }
+
+        // 后台运行：交给任务注册表，立即返回任务 ID。
+        if params["background"].as_bool().unwrap_or(false) {
+            let id = crate::builtin::tasks::start(
+                &effective_command,
+                &self.cwd,
+                self.shell_path.as_deref(),
+            )
+            .map_err(ToolError::Failed)?;
+            emit_update(&ctx, format!("已在后台启动：{id}"), None);
+            return Ok(into_tool_result(
+                format!(
+                    "已在后台启动：{id}\n命令：{command}\n用 task_output 查看输出（timeout_ms 可等待结束），task_kill 终止。"
+                ),
+                None,
+            ));
         }
 
         // If custom operations are provided, delegate entirely
@@ -1067,6 +1294,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_returns_task_id_readable_later() {
+        let tool = make_tool();
+        let output = tool
+            .execute(
+                serde_json::json!({"command": "echo bg-hi", "background": true}),
+                tool_ctx(),
+            )
+            .await
+            .unwrap();
+        let text = yo_msg_text(&output.content);
+        let id = text
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("已在后台启动："))
+            .unwrap_or_else(|| panic!("unexpected background reply: {text}"));
+        let snap = crate::builtin::tasks::wait_snapshot(id, 5000)
+            .await
+            .expect("background task should exist");
+        assert!(snap.output.contains("bg-hi"), "output: {}", snap.output);
+        assert_eq!(snap.exit_code, Some(0));
+    }
+
+    #[tokio::test]
     async fn missing_command_errors() {
         let tool = make_tool();
         let result = tool.execute(serde_json::json!({}), tool_ctx()).await;
@@ -1293,5 +1543,56 @@ mod tests {
             let pids = TRACKED_PIDS.lock().unwrap();
             assert!(!pids.contains(&0));
         }
+    }
+
+    // ── Destructive command guard ───────────────────────────────
+
+    fn guard_blocks(command: &str) -> bool {
+        deny_destructive_command(&serde_json::json!({ "command": command })).is_some()
+    }
+
+    #[test]
+    fn guard_blocks_catastrophic_commands() {
+        for cmd in [
+            "rm -rf /",
+            "rm -fr /",
+            "rm -rf /*",
+            "rm -rf ~",
+            "rm -rf ~/*",
+            "rm -rf $HOME",
+            "sudo rm -rf /",
+            "timeout 5 rm -rf /",
+            "cd /tmp && rm -rf /",
+            "mkfs.ext4 /dev/sda1",
+            "dd if=/dev/zero of=/dev/sda",
+            "chmod -R 777 /",
+            "git push --force origin main",
+            "git push -f origin master",
+        ] {
+            assert!(guard_blocks(cmd), "should block: {cmd}");
+        }
+    }
+
+    #[test]
+    fn guard_allows_normal_commands() {
+        for cmd in [
+            "rm -rf build/",
+            "rm -rf /tmp/rab-cache",
+            "rm -f file.txt",
+            "echo rm -rf /",
+            "ls /",
+            "mkfs --help",
+            "chmod -R 755 src",
+            "git push origin feature",
+            "git push --force-with-lease origin main",
+            "git status",
+        ] {
+            assert!(!guard_blocks(cmd), "should allow: {cmd}");
+        }
+    }
+
+    #[test]
+    fn guard_ignores_non_bash_args() {
+        assert!(deny_destructive_command(&serde_json::json!({})).is_none());
     }
 }

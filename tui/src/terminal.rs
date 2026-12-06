@@ -69,6 +69,49 @@ static STDIN_THREAD_HANDLE: LazyLock<Mutex<Option<std::thread::JoinHandle<()>>>>
 
 static STDIN_RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// 本进程是否已经接管了终端（raw mode + kitty 协议 + bracketed paste）。
+/// `restore_terminal_best_effort` 只在这些模式确实开启时写复位序列，
+/// 避免在 print 模式等非 TUI 场景往 stdout 注入转义码。
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 尽力把终端恢复到可以正常输入的状态。
+///
+/// 可在 panic hook、`Drop` 或任意线程调用；幂等，失败时静默忽略。
+/// 复位顺序：kitty 键盘协议 → 颜色方案通知 → bracketed paste →
+/// 进度条 OSC → 光标 → raw mode。
+pub fn restore_terminal_best_effort() {
+    if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    {
+        let stdout = std::io::stdout();
+        let mut handle = stdout.lock();
+        // 弹出 kitty 键盘增强标志（若终端不支持则被忽略）。
+        let _ = handle.write_all(b"\x1b[<u");
+        // 关闭 OSC 2031 深色/浅色通知。
+        let _ = handle.write_all(b"\x1b[?2031l");
+        // 关闭 bracketed paste。
+        let _ = handle.write_all(b"\x1b[?2004l");
+        // 清除进度条状态。
+        let _ = handle.write_all(b"\x1b]9;4;0;\x07");
+        // 显示光标。
+        let _ = handle.write_all(b"\x1b[?25h");
+        let _ = handle.flush();
+    }
+    let _ = crossterm::terminal::disable_raw_mode();
+}
+
+/// 安装 panic hook：先复位终端，再交给原有 hook 打印 panic 信息。
+///
+/// 必须在进入 TUI 之前调用；重复调用会叠加包装，因此只在 `main` 里调一次。
+pub fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal_best_effort();
+        default_hook(info);
+    }));
+}
+
 /// Start the background stdin reader thread.
 /// Must be called once after raw mode is enabled.
 pub fn start_stdin_reader() {
@@ -211,8 +254,12 @@ impl Default for ProcessTerminal {
 
 impl Drop for ProcessTerminal {
     fn drop(&mut self) {
+        // panic 时 `stop()` 不会执行，这里兜底复位 kitty 协议、bracketed
+        // paste 与光标；`stop()` 已正常跑过时该函数是空操作。
+        restore_terminal_best_effort();
         if self.was_raw {
             let _ = crossterm::terminal::disable_raw_mode();
+            self.was_raw = false;
         }
     }
 }
@@ -221,6 +268,9 @@ impl TerminalTrait for ProcessTerminal {
     fn start(&mut self, writer: &mut dyn Write) -> io::Result<()> {
         crossterm::terminal::enable_raw_mode()?;
         self.was_raw = true;
+        // raw mode 成功后立刻标记，这样后续任一写入失败时 panic hook / Drop
+        // 仍会尝试关闭 raw mode。
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
         self.enable_bracketed_paste(writer)?;
         self.enable_kitty_protocol(writer)?;
         // Refresh terminal dimensions
@@ -235,6 +285,7 @@ impl TerminalTrait for ProcessTerminal {
             crossterm::terminal::disable_raw_mode()?;
             self.was_raw = false;
         }
+        TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -337,5 +388,17 @@ impl TerminalTrait for ProcessTerminal {
             write!(writer, "\x1b[?2031l")?;
         }
         writer.flush()
+    }
+}
+
+#[cfg(test)]
+mod terminal_restore_tests {
+    use super::*;
+
+    #[test]
+    fn restore_terminal_is_noop_when_inactive() {
+        // 未进入 TUI（例如 print 模式）时不得写入任何转义序列，也不得 panic。
+        restore_terminal_best_effort();
+        restore_terminal_best_effort();
     }
 }

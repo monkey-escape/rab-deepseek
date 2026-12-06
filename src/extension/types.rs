@@ -40,6 +40,30 @@ pub struct AfterToolCallResult {
     pub is_error: Option<bool>,
 }
 
+// ── Stop gate ──────────────────────────────────────────────────
+
+/// 回合结束时的上下文，供 stop 钩子判断「是否允许结束」。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct StopContext {
+    /// 最后一条助手消息的可见文本（可能为空）。
+    pub last_assistant_text: String,
+    /// 结束原因（EndTurn / MaxTurns / Error 等，字符串形式）。
+    pub stop_reason: String,
+    /// 本用户回合内已经被闸门续跑的次数（从 0 开始）。
+    pub continuation_count: u32,
+}
+
+/// stop 钩子：返回 `Some(reason)` 表示阻止回合结束，并把 `reason`
+/// 作为继续指令发回模型；返回 `None` 表示放行。
+pub type StopHook = Arc<dyn Fn(&StopContext) -> Option<String> + Send + Sync>;
+
+/// 一个 stop 钩子的注册项（名字仅用于诊断输出）。
+#[derive(Clone)]
+pub struct StopHookRegistration {
+    pub name: std::borrow::Cow<'static, str>,
+    pub hook: StopHook,
+}
+
 // ── Tool definition ─────────────────────────────────────────────
 
 /// A tool bundled with its prompt metadata.
@@ -231,6 +255,11 @@ pub enum CommandResult {
         cache_read_tokens: u64,
         cache_write_tokens: u64,
         cost: f64,
+    },
+    /// `/session prune-images`：清理旧图片，由持有会话文件的调用方执行。
+    SessionPruneImages {
+        keep: usize,
+        dry_run: bool,
     },
     CacheStats,
     OpenSessionSelector,

@@ -93,6 +93,8 @@ pub struct Footer {
     thinking_level: Option<String>,
     auto_compact: bool,
     experimental_enabled: bool,
+    /// 当前回合开始时间（AgentStart → AgentEnd），用于 footer 计时。
+    turn_started_at: Option<std::time::Instant>,
 
     // ── Data provider (pull-based: git branch, extension statuses, model/provider) ──
     provider: Rc<RefCell<FooterDataProvider>>,
@@ -119,6 +121,7 @@ impl Footer {
             model_provider: None,
             thinking_level: None,
             experimental_enabled: false,
+            turn_started_at: None,
             provider,
             theme,
         }
@@ -254,9 +257,14 @@ impl Footer {
     }
 
     /// Pi-style: no streaming dot indicator in footer (handled by working indicator).
-    /// Kept for compatibility with existing call sites.
-    pub fn set_streaming(&mut self, _streaming: bool) {
-        // No-op: pi footer doesn't show streaming dot
+    /// 顺便维护回合计时：流式开始记录，结束清空。
+    pub fn set_streaming(&mut self, streaming: bool) {
+        if streaming {
+            self.turn_started_at
+                .get_or_insert_with(std::time::Instant::now);
+        } else {
+            self.turn_started_at = None;
+        }
     }
 }
 
@@ -327,6 +335,17 @@ impl crate::tui::Component for Footer {
         // Cost display (pi-style: $X.XXX or $X.XXX (sub))
         if self.total_cost > 0.0 {
             stats_parts.push(format!("${:.3}", self.total_cost));
+        }
+
+        // 后台任务计数（内存态，随下一次重绘刷新）
+        let background_tasks = crate::builtin::tasks::running_count();
+        if background_tasks > 0 {
+            stats_parts.push(format!("bg:{}", background_tasks));
+        }
+
+        // 当前回合计时（AgentStart 开始，AgentEnd/中断清空）
+        if let Some(started) = self.turn_started_at {
+            stats_parts.push(format!("⏱{:.1}s", started.elapsed().as_secs_f64()));
         }
 
         // Context percentage with color (pi-style: red > 90, yellow > 70)

@@ -228,6 +228,9 @@ pub fn handle_input(app: &mut App, tui: &mut TUI, term: &mut ProcessTerminal, ke
         InputAction::EditorExternal => {
             handle_editor_external(app, tui, term);
         }
+        InputAction::DraftStash => {
+            handle_draft_stash(app);
+        }
         InputAction::Help => {
             show_help_overlay(app, tui);
         }
@@ -495,6 +498,21 @@ pub fn handle_tools_expand(app: &mut App) {
 }
 
 /// Open external editor ($VISUAL / $EDITOR) for current editor content.
+/// Ctrl+S：编辑区有内容则暂存并清空；编辑区为空则恢复最近一次暂存。
+fn handle_draft_stash(app: &mut App) {
+    let text = app.editor.borrow().editor.get_text();
+    if !text.trim().is_empty() {
+        app.draft_stash = Some(text);
+        app.editor.borrow_mut().editor.set_text("");
+        app.status_text = Some("草稿已暂存（Ctrl+S 恢复）".into());
+    } else if let Some(stash) = app.draft_stash.take() {
+        app.editor.borrow_mut().editor.set_text(&stash);
+        app.status_text = Some("已恢复暂存的草稿".into());
+    } else {
+        app.status_text = Some("没有暂存的草稿".into());
+    }
+}
+
 pub fn handle_editor_external(app: &mut App, tui: &mut TUI, term: &mut ProcessTerminal) {
     let editor_cmd = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))

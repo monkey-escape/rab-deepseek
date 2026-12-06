@@ -9,11 +9,12 @@ use crate::tui::autocomplete::{CombinedAutocompleteProvider, SlashCommand};
 use crate::tui::components::Editor;
 use crate::tui::components::editor::EditorOptions;
 use crate::tui::keybindings::{
-    ACTION_APP_CLEAR, ACTION_APP_COMPACT_TOGGLE, ACTION_APP_EDITOR_EXTERNAL, ACTION_APP_ESCAPE,
-    ACTION_APP_EXIT, ACTION_APP_HELP, ACTION_APP_MESSAGE_DEQUEUE, ACTION_APP_MESSAGE_FOLLOW_UP,
-    ACTION_APP_MODEL_CYCLE_BACKWARD, ACTION_APP_MODEL_CYCLE_FORWARD, ACTION_APP_MODEL_SELECTOR,
-    ACTION_APP_SESSION_RESUME, ACTION_APP_THINKING_CYCLE, ACTION_APP_TOGGLE_THINKING,
-    ACTION_APP_TOOLS_EXPAND, ACTION_INPUT_SUBMIT, ACTION_SELECT_CANCEL, get_keybindings,
+    ACTION_APP_CLEAR, ACTION_APP_COMPACT_TOGGLE, ACTION_APP_DRAFT_STASH,
+    ACTION_APP_EDITOR_EXTERNAL, ACTION_APP_ESCAPE, ACTION_APP_EXIT, ACTION_APP_HELP,
+    ACTION_APP_MESSAGE_DEQUEUE, ACTION_APP_MESSAGE_FOLLOW_UP, ACTION_APP_MODEL_CYCLE_BACKWARD,
+    ACTION_APP_MODEL_CYCLE_FORWARD, ACTION_APP_MODEL_SELECTOR, ACTION_APP_SESSION_RESUME,
+    ACTION_APP_THINKING_CYCLE, ACTION_APP_TOGGLE_THINKING, ACTION_APP_TOOLS_EXPAND,
+    ACTION_INPUT_SUBMIT, ACTION_SELECT_CANCEL, get_keybindings,
 };
 
 /// Actions that ChatEditor can signal to the app layer.
@@ -43,6 +44,8 @@ pub enum InputAction {
     ToolsExpand,
     /// Ctrl+G pressed (app should open external editor)
     EditorExternal,
+    /// Ctrl+S pressed (app should stash the draft, or restore it when empty)
+    DraftStash,
     /// F1 pressed (app should show help overlay)
     Help,
     /// Enter pressed with text (app should submit the message)
@@ -266,6 +269,11 @@ impl ChatEditor {
         // ── Ctrl+O: toggle all tool output expansion ──
         if kb.matches(key, ACTION_APP_TOOLS_EXPAND) {
             return InputAction::ToolsExpand;
+        }
+
+        // ── Ctrl+S: stash / restore draft ──
+        if kb.matches(key, ACTION_APP_DRAFT_STASH) {
+            return InputAction::DraftStash;
         }
 
         // ── Ctrl+G: external editor ──
@@ -542,6 +550,13 @@ mod tests {
         let mut ed = make_editor();
         let action = ed.handle_input(&ctrl('g'));
         assert!(matches!(action, InputAction::EditorExternal));
+    }
+
+    #[test]
+    fn test_ctrl_s_returns_draft_stash() {
+        let mut ed = make_editor();
+        let action = ed.handle_input(&ctrl('s'));
+        assert!(matches!(action, InputAction::DraftStash));
     }
 
     #[test]

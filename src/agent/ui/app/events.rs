@@ -230,6 +230,8 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
                 }
                 app.stop_requested
                     .store(false, std::sync::atomic::Ordering::Relaxed);
+                // 用户主动停止的回合不应被 stop 闸门拉回去继续。
+                app.suppress_stop_gate = true;
             }
         }
         E::AgentEnd { messages } => {
@@ -278,6 +280,58 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
                                 .to_string(),
                         );
                         break;
+                    }
+                }
+            }
+
+            // ── Stop 闸门 ──
+            // 扩展可以在回合结束时要求继续（例如「先跑通测试」）。
+            // 用户主动停止、供应商错误、空响应时不触发。
+            let suppressed = std::mem::take(&mut app.suppress_stop_gate);
+            let had_error = messages.iter().rev().any(|m| {
+                m.as_llm().is_some_and(|llm| {
+                    matches!(
+                        llm,
+                        yoagent::types::Message::Assistant {
+                            error_message: Some(_),
+                            ..
+                        }
+                    )
+                })
+            });
+            if !suppressed && !had_error {
+                let mut last_text = String::new();
+                let mut stop_reason = String::new();
+                for msg in messages.iter().rev() {
+                    if let Some(yoagent::types::Message::Assistant {
+                        stop_reason: reason,
+                        ..
+                    }) = msg.as_llm()
+                    {
+                        last_text = crate::agent::types::message_text(msg);
+                        stop_reason = format!("{reason:?}");
+                        break;
+                    }
+                }
+                let ctx = crate::extension::StopContext {
+                    last_assistant_text: last_text,
+                    stop_reason,
+                    continuation_count: app.stop_gate_retries,
+                };
+                if let Some((hook, reason)) = crate::extension::run_stop_hooks(&ctx) {
+                    const MAX_CONTINUATIONS: u32 = 8;
+                    if app.stop_gate_retries < MAX_CONTINUATIONS {
+                        app.stop_gate_retries += 1;
+                        app.pending_stop_gate = Some(reason);
+                        super::show_status(app, format!("停止闸门「{hook}」未放行，正在继续…"));
+                    } else {
+                        app.stop_gate_retries = 0;
+                        super::show_status(
+                            app,
+                            format!(
+                                "停止闸门「{hook}」连续 {MAX_CONTINUATIONS} 次未放行，允许本轮结束。"
+                            ),
+                        );
                     }
                 }
             }

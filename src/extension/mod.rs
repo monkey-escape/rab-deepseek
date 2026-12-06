@@ -6,12 +6,15 @@ pub mod types;
 pub use coerce::{
     ValidationError, coerce_primitive_by_type, coerce_with_json_schema, validate_tool_arguments,
 };
-pub use hooks::{clear_tool_hooks, register_tool_hooks, run_after_hooks, run_before_hooks};
+pub use hooks::{
+    clear_stop_hooks, clear_tool_hooks, register_stop_hooks, register_tool_hooks, run_after_hooks,
+    run_before_hooks, run_stop_hooks,
+};
 pub use traits::{Extension, ExtensionDefault, ToolRenderer};
 pub use types::{
     AfterHook, AfterToolCallResult, AutocompleteItem, BeforeHook, BeforeToolCallResult, Cancel,
-    CommandHandler, CommandResult, HookRegistration, SlashCommand, ToolDefinition,
-    ToolRenderContext,
+    CommandHandler, CommandResult, HookRegistration, SlashCommand, StopContext, StopHook,
+    StopHookRegistration, ToolDefinition, ToolRenderContext,
 };
 
 use crate::settings::Settings;

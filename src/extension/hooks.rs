@@ -9,6 +9,7 @@ use std::sync::RwLock;
 
 use crate::extension::types::{
     AfterHook, AfterToolCallResult, BeforeHook, BeforeToolCallResult, HookRegistration,
+    StopContext, StopHookRegistration,
 };
 use yoagent::types::ToolResult;
 
@@ -20,10 +21,46 @@ struct ToolHookSet {
 /// Global registry mapping tool names → extension hooks.
 static EXTENSION_HOOKS: RwLock<Option<HashMap<String, ToolHookSet>>> = RwLock::new(None);
 
+/// Global stop-gate hooks, run when an agent turn is about to end.
+static STOP_HOOKS: RwLock<Option<Vec<StopHookRegistration>>> = RwLock::new(None);
+
 /// Clear all registered extension hooks.
 pub fn clear_tool_hooks() {
     let mut map = EXTENSION_HOOKS.write().unwrap();
     *map = None;
+}
+
+/// Clear all registered stop-gate hooks.
+pub fn clear_stop_hooks() {
+    let mut hooks = STOP_HOOKS.write().unwrap();
+    *hooks = None;
+}
+
+/// Register stop-gate hooks (called during startup / reload).
+pub fn register_stop_hooks(registrations: &[StopHookRegistration]) {
+    let mut hooks = STOP_HOOKS.write().unwrap();
+    let list = hooks.get_or_insert_with(Vec::new);
+    list.extend(registrations.iter().map(|r| StopHookRegistration {
+        name: r.name.clone(),
+        hook: r.hook.clone(),
+    }));
+}
+
+/// Run every stop hook in registration order.
+///
+/// The first hook that returns a reason blocks the stop and wins; the
+/// returned name identifies it for diagnostics.
+pub fn run_stop_hooks(ctx: &StopContext) -> Option<(String, String)> {
+    let hooks: Vec<StopHookRegistration> = {
+        let guard = STOP_HOOKS.read().ok()?;
+        guard.as_ref()?.clone()
+    };
+    for reg in &hooks {
+        if let Some(reason) = (reg.hook)(ctx) {
+            return Some((reg.name.to_string(), reason));
+        }
+    }
+    None
 }
 
 /// Register extension hooks for a tool name (called during startup).
@@ -259,5 +296,35 @@ mod tests {
 
         // Clean up
         clear_tool_hooks();
+    }
+
+    #[test]
+    fn stop_hook_lifecycle() {
+        clear_stop_hooks();
+
+        // No hooks: allow the stop.
+        assert!(run_stop_hooks(&StopContext::default()).is_none());
+
+        // A hook that blocks only on the first continuation.
+        register_stop_hooks(&[StopHookRegistration {
+            name: std::borrow::Cow::Borrowed("test-gate"),
+            hook: Arc::new(|ctx: &StopContext| {
+                (ctx.continuation_count == 0).then(|| "run the tests".to_string())
+            }),
+        }]);
+        let ctx = StopContext::default();
+        let blocked = run_stop_hooks(&ctx).expect("first stop should be blocked");
+        assert_eq!(blocked.0, "test-gate");
+        assert_eq!(blocked.1, "run the tests");
+
+        // After one continuation the hook lets the turn end.
+        let ctx = StopContext {
+            continuation_count: 1,
+            ..StopContext::default()
+        };
+        assert!(run_stop_hooks(&ctx).is_none());
+
+        clear_stop_hooks();
+        assert!(run_stop_hooks(&StopContext::default()).is_none());
     }
 }

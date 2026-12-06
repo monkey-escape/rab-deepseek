@@ -3,7 +3,9 @@
 use crate::tui::{Component, Theme};
 use std::borrow::Cow;
 
-use crate::extension::types::{HookRegistration, SlashCommand, ToolDefinition, ToolRenderContext};
+use crate::extension::types::{
+    HookRegistration, SlashCommand, StopHookRegistration, ToolDefinition, ToolRenderContext,
+};
 
 // ── Extension default state ────────────────────────────────────
 
@@ -55,6 +57,12 @@ pub trait Extension: Send + Sync + std::any::Any {
         vec![]
     }
 
+    /// 回合结束闸门：返回 Some(reason) 的扩展会阻止本次结束，并把
+    /// reason 作为继续指令交回模型（例如「先跑通测试再结束」）。
+    fn stop_hooks(&self) -> Vec<StopHookRegistration> {
+        vec![]
+    }
+
     /// Called before the session is shut down or reloaded.
     fn on_session_shutdown(&self, _reason: &str) {}
 
@@ -63,6 +71,9 @@ pub trait Extension: Send + Sync + std::any::Any {
 
     /// 更新当前模型是否支持图片输入（模型切换时由 UI 调用）。
     fn set_image_support(&mut self, _supports_images: bool) {}
+
+    /// 更新当前会话目录（切换/导入会话后由 UI 调用）。
+    fn set_session_dir(&mut self, _session_dir: &std::path::Path) {}
 }
 
 // ── ToolRenderer trait ─────────────────────────────────────────

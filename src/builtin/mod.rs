@@ -1,5 +1,6 @@
 pub mod bash;
 pub mod commands;
+pub mod doctor;
 pub mod edit;
 pub mod export;
 pub mod extension;
@@ -8,7 +9,9 @@ pub mod memory_cmd;
 pub mod memory_read;
 pub mod read;
 pub mod remember;
+pub mod session_cmd;
 pub mod session_search;
+pub mod tasks;
 pub mod write;
 
 // Re-export centralized path utilities for backward compatibility.
