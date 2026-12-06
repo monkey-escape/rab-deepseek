@@ -233,6 +233,7 @@ pub async fn start_agent_loop(
 
     // 真实用户回合重置闸门与溢出恢复计数；闸门/溢出重试的续跑不重置
     // （否则会无限循环）。
+    let resend_complete_message = app.overflow_retry_submission;
     if app.stop_gate_submission {
         app.stop_gate_submission = false;
     } else if app.overflow_retry_submission {
@@ -380,10 +381,13 @@ pub async fn start_agent_loop(
     // Start the turn.
     // Always go through prompt_messages so text + image attachments ride the
     // same user message; the main message is appended to any preloaded ones.
+    // 溢出恢复时 preloaded 已是完整消息（含图片），不再追加纯文本副本。
     let user_msg = yoagent::types::AgentMessage::Llm(
         crate::agent::types::user_message_with_images(&message, &images),
     );
-    all_preloaded.push(user_msg);
+    if !(resend_complete_message && !all_preloaded.is_empty()) {
+        all_preloaded.push(user_msg);
+    }
     let mut rx = agent.prompt_messages(all_preloaded).await;
 
     // Forward events from the agent's receiver to the UI channel.
@@ -536,23 +540,20 @@ pub async fn handle_overflow_recovery(app: &mut App) {
         return;
     }
 
-    // 压缩会重写历史，先把本轮用户输入取出来。
+    // 压缩会重写历史，先把本轮用户消息（含图片）取出来。
     let last_user = app.session.as_ref().and_then(|s| {
         s.session()
             .build_context()
             .messages
             .iter()
             .rev()
-            .find_map(|msg| match msg {
-                yoagent::types::AgentMessage::Llm(yoagent::types::Message::User {
-                    content,
-                    ..
-                }) => {
-                    let text = crate::agent::types::content_text(content);
-                    (!text.trim().is_empty()).then_some(text)
-                }
-                _ => None,
+            .find(|msg| {
+                matches!(
+                    msg,
+                    yoagent::types::AgentMessage::Llm(yoagent::types::Message::User { .. })
+                )
             })
+            .cloned()
     });
 
     // 溢出恢复会重写历史，随后的阈值压缩没有必要再跑一次。
@@ -562,9 +563,13 @@ pub async fn handle_overflow_recovery(app: &mut App) {
     match agent_session.check_overflow_compact(true).await {
         Ok(true) => {
             app.rebuild_from_session_context();
-            if let Some(text) = last_user {
+            if let Some(user_msg) = last_user {
                 show_status(app, "上下文已压缩，正在重试…".to_string());
-                app.pending_submit = Some(text);
+                // `pending_submit` 只用于触发下一回合；实际发送的是携带图片的
+                // 完整消息（start_agent_loop 会根据 overflow_retry_submission
+                // 跳过追加纯文本消息）。
+                app.pending_submit = Some(crate::agent::types::message_text(&user_msg));
+                app.pending_preloaded_msgs = Some(vec![user_msg]);
                 app.overflow_retry_submission = true;
             } else {
                 show_status(app, "上下文已压缩，请重新发送上一条消息。".to_string());
