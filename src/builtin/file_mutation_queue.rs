@@ -1,11 +1,15 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex};
-use tokio::sync::Notify;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-/// Per-file queue entries. Each entry is a `Notify` that the NEXT operation
-/// will wait on. Operations chain through these to serialize access.
-static FILE_QUEUES: LazyLock<Mutex<HashMap<String, Arc<Notify>>>> =
+/// Per-key async mutexes, held weakly so idle files drop their lock eagerly.
+///
+/// A per-key `tokio::sync::Mutex` makes waiting cancellation-safe: dropping a
+/// waiter's future only removes it from the lock queue and never releases the
+/// lock out from under the running holder (the old `Notify` chain could let a
+/// cancelled waiter delete the newest slot and unblock the next operation while
+/// the previous one was still writing the same file).
+static FILE_LOCKS: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Normalize a path for use as a queue key.
@@ -18,45 +22,15 @@ fn normalize_path_key(path: &str, cwd: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// 队列槽位的 RAII guard：无论正常返回、future 被 drop 还是 panic，
-/// `Drop` 都会唤醒下一个等待者并在自己仍是最新条目时清理，
-/// 避免同一文件的后续编辑永久挂起。
-struct QueueSlot {
-    key: String,
-    notify: Arc<Notify>,
-}
-
-impl Drop for QueueSlot {
-    fn drop(&mut self) {
-        // 先唤醒下一个等待者（若它已在本槽位上等待）。
-        self.notify.notify_one();
-        let Ok(mut queues) = FILE_QUEUES.lock() else {
-            return;
-        };
-        if queues
-            .get(&self.key)
-            .is_some_and(|current| Arc::ptr_eq(current, &self.notify))
-        {
-            // 没有新操作注册，移除自己的条目。
-            queues.remove(&self.key);
-        }
-        // 若有新操作注册，它的 Notify 已在表中，留给下一次清理。
-    }
-}
-
 /// Serialize file mutation operations targeting the same file.
 ///
 /// Operations for different files still run in parallel. This mirrors pi's
 /// `withFileMutationQueue` in file-mutation-queue.ts.
 ///
-/// The implementation:
-/// - Each file has a `Notify` stored in a global map, representing the
-///   "next operation" signal.
-/// - An operation registers by replacing the entry with its own `Notify`
-///   (for the operation after it), and picking up the previous `Notify`
-///   to wait on.
-/// - A [`QueueSlot`] guard owns the signalling and cleanup, so a dropped
-///   future cannot strand the next operation.
+/// The implementation uses one `tokio::sync::Mutex` per key, held weakly in a
+/// global map. Locking is cancellation-safe: if a waiting future is dropped,
+/// only that waiter leaves the queue; the current holder keeps the lock and
+/// the next waiter cannot run until it is released.
 pub async fn with_file_mutation_queue<T, E, F, Fut>(
     file_path: &str,
     cwd: &Path,
@@ -68,27 +42,40 @@ where
 {
     let key = normalize_path_key(file_path, cwd);
 
-    // ── Registration phase ─────────────────────────────────────
-    // Atomically: pick up the previous Notify (if any) and store ours.
-    let our_notify = Arc::new(Notify::new());
-    let prev_notify = {
-        let mut queues = FILE_QUEUES.lock().unwrap();
-        queues.insert(key.clone(), our_notify.clone())
+    // ── Resolve (or create) the per-key lock ───────────────────
+    let lock = {
+        let mut map = FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(&key).and_then(Weak::upgrade) {
+            Some(existing) => existing,
+            None => {
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(key.clone(), Arc::downgrade(&created));
+                created
+            }
+        }
     };
 
-    // 从注册开始就由 guard 负责释放：等待期间被取消也不会卡住后续操作。
-    let _slot = QueueSlot {
-        key,
-        notify: our_notify,
-    };
-
-    // ── Wait for the previous operation to finish ──────────────
-    if let Some(prev) = &prev_notify {
-        prev.notified().await;
-    }
+    // ── Wait for our turn ──────────────────────────────────────
+    // The guard is dropped on normal return, cancellation or panic; tokio's
+    // mutex then hands the lock to the next waiter.
+    let _guard = lock.lock().await;
 
     // ── Run the operation ──────────────────────────────────────
-    f().await
+    let result = f().await;
+
+    // ── Opportunistic cleanup ──────────────────────────────────
+    // 在 map 锁内检查引用计数：新 waiter 必须先拿到 map 锁才能升级 Weak，
+    // 因此“仍是同一个 lock 且只有当前持有者”时移除不会让后继并发。
+    if let Ok(mut map) = FILE_LOCKS.lock()
+        && Arc::strong_count(&lock) == 1
+        && map
+            .get(&key)
+            .is_some_and(|weak| Weak::ptr_eq(weak, &Arc::downgrade(&lock)))
+    {
+        map.remove(&key);
+    }
+
+    result
 }
 
 #[cfg(test)]
@@ -96,6 +83,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+    use tokio::sync::Notify;
 
     #[tokio::test]
     async fn runs_without_previous() {
@@ -240,6 +228,62 @@ mod tests {
         assert_eq!(plain, dotted);
 
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// A 运行、B 等待后取消时，C 不能趁 B 被移除而与 A 并发；
+    /// C 必须等 A 真正释放后才能执行。
+    #[tokio::test]
+    async fn cancelled_waiter_does_not_admit_the_next_waiter() {
+        let cwd = Path::new("/tmp");
+        let path = "/tmp/rab_queue_cancel_exclusion_probe.txt";
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        // A 持有锁并保持运行。
+        let (s, r) = (started.clone(), release.clone());
+        let first = tokio::spawn(async move {
+            with_file_mutation_queue::<(), String, _, _>(path, cwd, || async move {
+                s.notify_one();
+                r.notified().await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
+        started.notified().await;
+
+        // B 进入等待队列后被取消。
+        let second = tokio::spawn(async move {
+            with_file_mutation_queue::<(), String, _, _>(path, cwd, || async { Ok(()) })
+                .await
+                .unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        second.abort();
+        let _ = second.await;
+
+        // C 在 B 取消后排队；A 仍持锁时绝不能执行。
+        let third_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = third_ran.clone();
+        let third = tokio::spawn(async move {
+            with_file_mutation_queue::<(), String, _, _>(path, cwd, || async move {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !third_ran.load(Ordering::SeqCst),
+            "C 必须在 A 释放锁之前等待"
+        );
+        assert!(!third.is_finished());
+
+        release.notify_one();
+        first.await.unwrap();
+        third.await.unwrap();
+        assert!(third_ran.load(Ordering::SeqCst));
     }
 
     /// 等待中的 future 被取消（或 panic）后，同文件的下一次操作不得永久挂起。
