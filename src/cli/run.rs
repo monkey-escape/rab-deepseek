@@ -314,6 +314,9 @@ pub fn register_hooks(extensions: &[Box<dyn Extension>], settings: &Settings) {
         .filter(|ext| crate::extension::is_extension_enabled(ext.as_ref(), settings))
         .flat_map(|ext| ext.tool_hooks())
         .collect();
+    // 注册表是全局且累加的：重建前必须清空，否则 /reload 或重复调用会让
+    // 同一个 before/after 钩子执行多次。
+    crate::extension::clear_tool_hooks();
     crate::extension::register_tool_hooks(&all_hooks);
 
     // 回合结束闸门：同一次注册流程里重建，避免 /reload 后残留旧钩子。
