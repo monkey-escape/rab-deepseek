@@ -28,6 +28,9 @@ pub const KIND_COMPACTION: &str = "session/compaction";
 pub const KIND_BRANCH_SUMMARY: &str = "session/branch_summary";
 pub const KIND_LABEL: &str = "session/label";
 const KIND_CUSTOM_MESSAGE: &str = "session/custom_message";
+/// 裁剪后锚定当前分支的元数据条目：不进入 LLM 上下文，只利用
+/// “append 推进 head、加载时 head=最后一行”的规则让分支选择持久化。
+const KIND_HEAD_ANCHOR: &str = "session/head_anchor";
 
 /// Extension kind for storing per-message cost (pre-computed at creation time).
 pub const KIND_SESSION_COST: &str = "session/cost";
@@ -925,27 +928,27 @@ impl Session {
         }
 
         // Rebuild the session from JSONL, dropping the pruned entries.
-        let jsonl = self.inner.to_jsonl();
-        let kept: Vec<&str> = jsonl
-            .lines()
-            .filter(|line| {
-                serde_json::from_str::<serde_json::Value>(line)
-                    .ok()
-                    .and_then(|value| value.get("id")?.as_str().map(str::to_string))
-                    .is_none_or(|id| !remove_ids.contains(&id))
-            })
-            .collect();
+        // 线性会话裁剪后最后一条就是前驱，head 已经正确，不必写锚点；
+        // 只有其它分支排在后面时才追加锚点，避免每次失败都累积空元数据。
+        let (mut new_jsonl, last_kept_id) =
+            filter_pruned_jsonl(&self.inner.to_jsonl(), &remove_ids);
+        if let Some(predecessor) = predecessor_id.as_deref()
+            && last_kept_id.as_deref() != Some(predecessor)
+        {
+            let mut source = self.inner.clone();
+            if source.seek(predecessor).is_err() {
+                return false;
+            }
+            // 在完整克隆树上追加，锚点 id 不会与被删条目冲突。
+            source.append(AgentMessage::Extension(ExtensionMessage::new(
+                KIND_HEAD_ANCHOR,
+                serde_json::json!({}),
+            )));
+            (new_jsonl, _) = filter_pruned_jsonl(&source.to_jsonl(), &remove_ids);
+        }
         // 裁剪后可能为空（整段上下文只有这一轮）：from_jsonl("") 返回空会话。
-        let new_jsonl = kept.join("\n");
         match yoagent::Session::from_jsonl(&new_jsonl) {
-            Ok(mut new_inner) => {
-                // JSONL 的最后一行可能是无关分支；显式回到失败轮次的前驱，
-                // 否则 head 会漂移到废弃分支。
-                if let Some(predecessor) = predecessor_id.as_deref()
-                    && new_inner.seek(predecessor).is_err()
-                {
-                    return false;
-                }
+            Ok(new_inner) => {
                 self.inner = new_inner;
                 // 条目变少；强制下一次 flush 走全量重写，避免追加偏移错位。
                 self.persisted_meta = None;
@@ -1231,6 +1234,27 @@ pub struct SessionContext {
     pub thinking_level: String,
     pub model: Option<(String, String)>,
     pub active_tool_names: Option<Vec<String>>,
+}
+
+/// 过滤被裁剪条目，返回（新 JSONL，最后一条保留条目的 id）。
+/// 最后一条可能是无关分支；调用方据此决定是否需要写 head 锚点。
+fn filter_pruned_jsonl(
+    jsonl: &str,
+    remove_ids: &std::collections::HashSet<String>,
+) -> (String, Option<String>) {
+    let mut kept = Vec::new();
+    let mut last_id = None;
+    for line in jsonl.lines() {
+        let id = serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|value| value.get("id")?.as_str().map(str::to_string));
+        if id.as_ref().is_some_and(|id| remove_ids.contains(id)) {
+            continue;
+        }
+        last_id = id;
+        kept.push(line);
+    }
+    (kept.join("\n"), last_id)
 }
 
 /// Append a session entry's message to the messages list.
@@ -2880,12 +2904,110 @@ mod tests {
         s.append_message(error_msg("context_length_exceeded"));
 
         assert!(s.prune_orphan_user_message());
-        assert_eq!(s.get_leaf_id().as_deref(), Some(predecessor.as_str()));
+        let branch = s.get_branch(None);
+        let anchor = branch.last().expect("head anchor");
+        assert!(matches!(
+            &anchor.message,
+            AgentMessage::Extension(ext) if ext.kind == KIND_HEAD_ANCHOR
+        ));
+        assert_eq!(branch[branch.len() - 2].id, predecessor);
+        assert_eq!(s.get_leaf_id().as_deref(), Some(anchor.id.as_str()));
         assert!(s.get_entry(&failed).is_none());
         assert!(s.get_entry(&unrelated).is_some(), "无关分支应保留");
         let context = s.build_context().messages;
         assert_eq!(context.len(), 2);
         assert_eq!(crate::agent::types::message_text(&context[0]), "one");
+    }
+
+    /// 线性会话裁剪后最后一条仍是前驱，不应写锚点（避免重复失败累积元数据）。
+    #[test]
+    fn prune_linear_turn_needs_no_anchor() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = Session::in_memory(tmp.path());
+        s.append_message(user_msg("one"));
+        let predecessor = s.append_message(asst_msg("ok"));
+        s.append_message(user_msg("failed"));
+        s.append_message(error_msg("context_length_exceeded"));
+
+        assert!(s.prune_orphan_user_message());
+        assert_eq!(s.get_leaf_id().as_deref(), Some(predecessor.as_str()));
+        assert!(
+            !s.get_entries().iter().any(|entry| matches!(
+                &entry.message,
+                AgentMessage::Extension(ext) if ext.kind == KIND_HEAD_ANCHOR
+            )),
+            "线性裁剪不应产生 head 锚点"
+        );
+        let context = s.build_context().messages;
+        assert_eq!(context.len(), 2);
+    }
+
+    /// P1-27：锚点不仅修内存 head；flush 后重开也必须回到原分支。
+    #[test]
+    fn prune_anchor_keeps_branch_across_reopen() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("sessions");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut s = Session::create(&cwd, &dir).unwrap();
+        s.append_message(user_msg("one"));
+        let predecessor = s.append_message(asst_msg("ok"));
+        let root = s.get_entries()[0].id.clone();
+        s.set_leaf_id(&root).unwrap();
+        let unrelated = s.append_message(user_msg("unrelated branch"));
+        s.set_leaf_id(&predecessor).unwrap();
+        let failed = s.append_message(user_msg("failed"));
+        s.append_message(error_msg("context_length_exceeded"));
+        s.flush(Some(&dir)).unwrap();
+
+        assert!(s.prune_orphan_user_message());
+        s.flush(Some(&dir)).unwrap();
+
+        let path = s.session_file().unwrap().to_path_buf();
+        let mut reopened = Session::open(&path, Some(&cwd));
+        let anchor_id = {
+            let branch = reopened.get_branch(None);
+            let anchor = branch.last().expect("head anchor");
+            assert!(matches!(
+                &anchor.message,
+                AgentMessage::Extension(ext) if ext.kind == KIND_HEAD_ANCHOR
+            ));
+            assert_eq!(branch[branch.len() - 2].id, predecessor);
+            anchor.id.clone()
+        };
+        assert_eq!(reopened.get_leaf_id().as_deref(), Some(anchor_id.as_str()));
+        assert!(reopened.get_entry(&failed).is_none());
+        assert!(reopened.get_entry(&unrelated).is_some(), "无关分支应保留");
+        let texts: Vec<String> = reopened
+            .build_context()
+            .messages
+            .iter()
+            .map(crate::agent::types::message_text)
+            .collect();
+        assert_eq!(texts, vec!["one".to_string(), "ok".to_string()]);
+
+        // 重开后的新消息仍挂在原分支的锚点上。
+        let after = reopened.append_message(user_msg("after reopen"));
+        assert_eq!(
+            reopened.get_entry(&after).unwrap().parent_id.as_deref(),
+            Some(anchor_id.as_str())
+        );
+        reopened.flush(Some(&dir)).unwrap();
+        let reopened_again = Session::open(&path, Some(&cwd));
+        let texts: Vec<String> = reopened_again
+            .build_context()
+            .messages
+            .iter()
+            .map(crate::agent::types::message_text)
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "one".to_string(),
+                "ok".to_string(),
+                "after reopen".to_string()
+            ]
+        );
     }
 
     /// 裁剪后条目变少，必须强制下一次 flush 全量重写而不是按旧偏移追加。
