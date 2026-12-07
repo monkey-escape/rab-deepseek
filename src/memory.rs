@@ -356,7 +356,9 @@ impl MemoryStore {
             body: existing.map(|e| e.body.clone()).unwrap_or_default(),
             expires_at,
             volatility,
-            last_verified_at: None,
+            // 更新内容不重置“最后确认”：AGENTS 约定更新保留既有新鲜度，
+            // 仅 `verify` 刷新该时间。
+            last_verified_at: existing.and_then(|e| e.last_verified_at.clone()),
             path,
         };
         write_entry(&entry)?;
@@ -425,6 +427,14 @@ impl MemoryStore {
     /// 标记条目已确认：刷新 freshness 时钟，不修改内容与 updated_at。
     pub fn verify(&self, target: &str) -> anyhow::Result<MemoryEntry> {
         let before = self.find(target)?;
+        // 过期条目仅刷新 `last_verified_at` 不会改变“已过期”状态，反而让
+        // 用户误以为确认成功；要求先更新内容或过期时间。
+        if before.is_expired() {
+            anyhow::bail!(
+                "条目已过期（expires_at: {}）；请先更新内容或过期时间，再执行 verify",
+                before.expires_at.as_deref().unwrap_or("-")
+            );
+        }
         let mut entry = before.clone();
         entry.last_verified_at = Some(chrono::Local::now().to_rfc3339());
         write_entry(&entry)?;
@@ -1925,5 +1935,45 @@ mod tests {
             .overhead_tokens_per_user(),
             0
         );
+    }
+
+    /// P3-18：过期条目不能靠 verify“变新鲜”，必须先更新内容或过期时间。
+    #[test]
+    fn verify_rejects_expired_entries() {
+        let (_root, _agent, store) = store();
+        let past = (chrono::Local::now() - chrono::Duration::days(1)).to_rfc3339();
+        store
+            .upsert_with_meta(
+                MemoryScope::Project,
+                "temp.expired",
+                "过期事实",
+                false,
+                MemoryMeta {
+                    expires_at: Some(past),
+                    volatility: None,
+                },
+            )
+            .unwrap();
+
+        let err = store.verify("temp.expired").unwrap_err().to_string();
+        assert!(err.contains("已过期"), "err={err}");
+        let entry = store.find("temp.expired").unwrap();
+        assert!(entry.last_verified_at.is_none());
+    }
+
+    /// P3-18：upsert 保留既有 `last_verified_at`，与 AGENTS 的“更新保留新鲜度”一致。
+    #[test]
+    fn upsert_preserves_last_verified_at() {
+        let (_root, _agent, store) = store();
+        store
+            .upsert(MemoryScope::Project, "project.deploy", "第一版", false)
+            .unwrap();
+        let verified = store.verify("project.deploy").unwrap();
+        assert!(verified.last_verified_at.is_some());
+
+        let updated = store
+            .upsert(MemoryScope::Project, "project.deploy", "第二版", false)
+            .unwrap();
+        assert_eq!(updated.last_verified_at, verified.last_verified_at);
     }
 }
