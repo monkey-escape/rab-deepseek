@@ -18,7 +18,7 @@
 - `cargo fmt --all`：通过（2026-12-07，PASS7 残余修复）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 702（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 5、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS14 预算修复后）
+- `cargo test --workspace`：lib 710（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 5、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，剪贴板图片输入后）
 - PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
 - PASS13（2026-12-07）：L-4 loop context 注入、L-5 turn 观察钩子与 L-6 Rhai 暴露完成；L-7 可见 steering 评估后暂缓。
 
@@ -554,6 +554,12 @@
 
 - [x] **P3-66** loop context 未计入 compaction 预算：隐藏尾部每次请求最多 4000 字符（UTF-8 最坏约 4026 token），但 `should_compact` 的固定开销只含系统提示与召回块，`estimated_tokens_after` 同样漏算；接近阈值时可能把请求推过窗口，只能靠溢出恢复。
   已解决（2026-12-07）：`extension::hooks` 导出 `MAX_LOOP_CONTEXT_FRAGMENTS/MAX_LOOP_CONTEXT_CHARS` 与 `LOOP_CONTEXT_MAX_TOKENS = 4100`（按 `bytes/4` 估算器的严格上界）；`loop_context_overhead_tokens()` 仅在有注册钩子时返回该上界。`AgentSession` 增加显式 `loop_context_overhead_tokens` 字段（默认 0），由 TUI 启动、模型切换、召回刷新、`refresh_agent_config`（`/extensions`、`/new`、切换、`/reload`）与 print 启动写入；压缩阈值固定开销、二次折叠分母与 `estimated_tokens_after` 均使用该字段。显式字段避免并行测试查询全局注册表导致阈值抖动。回归测试 `loop_context_overhead_is_reserved_only_when_registered`；`fmt/check/clippy/test --workspace` 全过（lib 702）。
+
+### 功能补齐（2026-12-07）
+
+- **edit 语法验证**：tree-sitter 扩展的 `edit` before-hook 不再是空实现。仅当每条 `oldText` 在原文件中精确、唯一、互不重叠匹配时，重建编辑后的最终内容并复用 `write` 的 delimiter-balance + tree-sitter 校验；模糊匹配、未匹配或重叠编辑跳过校验，交给 `edit` 工具自身报错，避免误拦截。验证：`edit_hook_blocks_invalid_replacement_content`、`edit_hook_allows_valid_replacement_content`、`edit_hook_skips_unmatched_edits`、`edit_hook_validates_the_reconstructed_content`；`fmt/check/clippy/test --workspace` 全过（lib 706）。
+
+- **剪贴板图片输入**：新增 `/image paste`（TUI）。Linux 下优先 `wl-paste`（Wayland），回退 `xclip`（X11）；按 PNG/JPEG/GIF/WebP 优先级选择剪贴板类型，原始字节上限 32 MB，写入系统临时文件后复用现有 `/image <path>` 附件管线（格式、缩放、4.5MB base64 与 8/16 张预算不变）。缺少工具、非图片剪贴板、执行失败均返回中文可操作错误。验证：`prefers_png_regardless_of_list_order`、`ignores_unsupported_types`、`maps_supported_mimes_to_extensions`、`writes_temp_image_with_matching_extension`；`fmt/check/clippy/test --workspace` 全过（lib 710）。
 
 ---
 

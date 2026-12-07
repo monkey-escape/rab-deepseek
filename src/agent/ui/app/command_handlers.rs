@@ -25,7 +25,10 @@ fn handle_image_command(app: &mut App, args: &str) {
 
     if args.is_empty() {
         if app.pending_images.is_empty() {
-            show_status(app, "用法：/image <path> 或 /image clear".to_string());
+            show_status(
+                app,
+                "用法：/image <path>、/image paste 或 /image clear".to_string(),
+            );
         } else {
             let list = app
                 .pending_images
@@ -67,6 +70,26 @@ fn handle_image_command(app: &mut App, args: &str) {
                 app.model
             ),
         );
+        return;
+    }
+
+    if args.eq_ignore_ascii_case("paste") {
+        match crate::util::clipboard_image::read_clipboard_image().and_then(|image| {
+            crate::util::clipboard_image::write_temp_image(&image.bytes, image.mime)
+        }) {
+            Ok(path) => {
+                app.pending_images.push(path.clone());
+                show_status(
+                    app,
+                    format!(
+                        "已从剪贴板附加图片（{}）：{}",
+                        app.pending_images.len(),
+                        path.display()
+                    ),
+                );
+            }
+            Err(message) => show_status(app, message),
+        }
         return;
     }
 

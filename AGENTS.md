@@ -68,7 +68,7 @@
 - Archive pointers tell the model to read/grep the fold file. The fold preserves all text plus image counts (`[图片 N 张]`), not image bytes; the session JSONL remains the byte-level archive for attached images.
 
 ## Images and vision
-- `-i/--image <path>` is repeatable and accepts comma-separated paths; without a message it seeds the TUI with attachments for the first prompt. In the TUI use `/image <path>`, `/image` (list) and `/image clear`.
+- `-i/--image <path>` is repeatable and accepts comma-separated paths; without a message it seeds the TUI with attachments for the first prompt. In the TUI use `/image <path>`, `/image paste` (Linux clipboard via `wl-paste` or `xclip`), `/image` (list) and `/image clear`. The clipboard path writes a temp file and then reuses the normal attachment pipeline; a missing clipboard tool or non-image clipboard produces an actionable Chinese error.
 - All attachments go through `util::image` (PNG/JPEG/GIF/WebP, 2000px longest side, 4.5MB base64, iterative downscale). Do not add format guessing beyond the extension list.
 - Gate on the model's catalog `input` modalities: text-only models must fail fast (CLI) or refuse the attachment (TUI) instead of sending base64 to an unsupported endpoint.
 - Images are `Content::Image` blocks in the user message, text first; the same message is persisted, so `-c` replay and later turns include them. Keep the provider's `image_url` data-URL serialization intact.

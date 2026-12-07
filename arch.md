@@ -384,8 +384,11 @@ The project is a **Cargo workspace** with two crates:
   tools: `list_symbols`, `find_definition`, `find_callers`, `get_symbol_body`,
   `find_callees`. 20 language adapters (Rust, TypeScript, Python, Go, Java, C, C++,
   C#, Scala, Swift, Zig, Bash, Clojure, Dart, Elixir, Kotlin, Lua, PHP, Ruby, etc.).
-  Native crate grammars (no WASM). Registers a before-hook on `write` for syntax
-  validation (delimiter balance + tree-sitter parse); `edit` validation is not implemented yet.
+  Native crate grammars (no WASM). Registers before-hooks on `write` and `edit`
+  for syntax validation (delimiter balance + tree-sitter parse). The `edit`
+  hook reconstructs the final content from the original file only when every
+  `oldText` is an exact, unique, non-overlapping match; fuzzy/unmatched edits
+  are left to the tool's own error reporting.
 
 - **Agent loop lives in yoagent** — rab has no `loop.rs`. yoagent's `Agent`
   struct handles streaming, tool execution, and event emission. rab subscribes
@@ -443,7 +446,7 @@ The project is a **Cargo workspace** with two crates:
 | `GrepTool`, `FindTool`, `LsTool` (pi agent tools) | `src/extensions/file_search.rs` | ✅ grep (ripgrep/grep fallback), find (fd/find fallback), ls — all with pluggable operations. |
 | provider registry + model catalog | `src/provider/` | ✅ `ProviderRegistry` loading built-in + user models.json. ✅ `RabOpenAiCompatProvider` for rich OpenAI-compatible streaming. ✅ Direct `deepseek` provider only (no OAuth, no other built-in providers). ✅ `rab sync-models` / `rab generate-models` subcommands. |
 | MCP adapter (pi-mcp-adapter) | `src/extensions/mcp/` (6 modules) | ✅ Proxy `mcp` tool, direct tool adapters, config loading (global+project merge), server lifecycle (lazy connect, idle timeout), persistent metadata cache, tool renderers. |
-| tree-sitter tools (pi-tree-sitter) | `src/extensions/tree_sitter/` (12 modules, 20 adapters) | ✅ `list_symbols`, `find_definition`, `find_callers`, `get_symbol_body`, `find_callees`. 20 language adapters. Native crate grammars (no WASM). Before-hook for write syntax validation (`edit` not implemented). |
+| tree-sitter tools (pi-tree-sitter) | `src/extensions/tree_sitter/` (12 modules, 20 adapters) | ✅ `list_symbols`, `find_definition`, `find_callers`, `get_symbol_body`, `find_callees`. 20 language adapters. Native crate grammars (no WASM). Before-hooks validate `write` and `edit` syntax; `edit` reconstructs exact-match edits before checking the final content. |
 | provider | `yoagent::provider::*` + `rab::provider::RabOpenAiCompatProvider` | ✅ Multi-protocol: RabOpenAiCompatProvider (OpenAiCompletions), others via `Agent::from_config()`. Auto-detection by model config's `ApiProtocol`. |
 | Rhai scripting | `src/extensions/script/` (2 modules) | ✅ Dynamic extensions via Rhai scripts. Tools, commands, hooks, skills definable in `.rhai` files. |
 | `validateToolArguments` | `src/extension/coerce::validate_tool_arguments()` | ✅ Full JSON Schema validation with pi-compatible error paths |
@@ -451,7 +454,7 @@ The project is a **Cargo workspace** with two crates:
 | Theme system | `src/agent/ui/theme.rs` | ✅ JSON theme system with resolution, fallback, detection (~794 lines) |
 | Resource loading (AGENTS.md/CLAUDE.md) | `src/agent/context_files.rs` | ✅ AGENTS.md/CLAUDE.md discovery, `<project_context>` wrapping |
 | Skills | `yoagent::skills::SkillSet` + `SystemPromptBuilder.skills()` | ✅ Skill loading, frontmatter, prompt formatting, /skill:name expansion |
-| Image support (Kitty protocol) | `tui/src/components/image.rs` + markdown.rs hyperlinks | ✅ Image display via Kitty protocol with dedicated Image component. Input (clipboard paste) TBD. |
+| Image support (Kitty protocol) | `tui/src/components/image.rs` + markdown.rs hyperlinks | ✅ Image display via Kitty protocol with dedicated Image component. Input: `/image paste` via `wl-paste` (Wayland) or `xclip` (X11). |
 | Config files | `~/.rab/` | ✅ Same schema as pi. Auth at `~/.rab/agent/auth.json`. |
 | Footer data (git branch, extensions) | `src/agent/footer_data_provider.rs` | ✅ Git branch resolution (worktree/reftable support), extension statuses, provider count. |
 | File mutation queue | `src/builtin/file_mutation_queue.rs` | ✅ Per-file serialization using tokio::sync::Notify, same pattern as pi |
@@ -1362,7 +1365,8 @@ for details.
 ## Open questions
 
 - **Image paste in TUI** — clipboard integration differs per platform
-  (Linux: wl-paste / xclip). Kitty protocol covers display; input TBD.
+  (Linux: wl-paste / xclip). Kitty protocol covers display; `/image paste`
+  reads clipboard bytes through the available tool and queues them like a path.
 - **Command deny-list** — decided: this personal fork has no sandbox or permission
   layer; the former destructive-command guard was removed deliberately.
 - **Provider fallback** — if the primary provider fails, should rab retry
