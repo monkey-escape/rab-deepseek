@@ -31,6 +31,39 @@ static USER_PROMPT_HOOKS: RwLock<Option<Vec<UserPromptHookRegistration>>> = RwLo
 /// `SessionEnd` hooks: notified when a session/process ends.
 static SESSION_END_HOOKS: RwLock<Option<Vec<SessionEndHookRegistration>>> = RwLock::new(None);
 
+/// Rebuild every hook registry from the currently enabled extensions.
+///
+/// 工具 before/after、stop gate 与生命周期钩子必须在同一入口重建：启动、
+/// `/reload`、`/new`、会话切换和 `/extensions` 开关都调用这里，避免某个路径
+/// 只更新一部分注册表而让旧钩子继续生效（HANDOVER_REVIEW P2-33）。
+pub fn install_extension_hooks<'a>(
+    extensions: impl IntoIterator<Item = &'a dyn crate::extension::Extension>,
+) {
+    let extensions: Vec<&dyn crate::extension::Extension> = extensions.into_iter().collect();
+
+    let tool_hooks: Vec<HookRegistration> =
+        extensions.iter().flat_map(|ext| ext.tool_hooks()).collect();
+    clear_tool_hooks();
+    register_tool_hooks(&tool_hooks);
+
+    let stop_hooks: Vec<StopHookRegistration> =
+        extensions.iter().flat_map(|ext| ext.stop_hooks()).collect();
+    clear_stop_hooks();
+    register_stop_hooks(&stop_hooks);
+
+    clear_lifecycle_hooks();
+    let prompt_hooks: Vec<UserPromptHookRegistration> = extensions
+        .iter()
+        .flat_map(|ext| ext.user_prompt_hooks())
+        .collect();
+    register_user_prompt_hooks(&prompt_hooks);
+    let session_end_hooks: Vec<SessionEndHookRegistration> = extensions
+        .iter()
+        .flat_map(|ext| ext.session_end_hooks())
+        .collect();
+    register_session_end_hooks(&session_end_hooks);
+}
+
 /// Clear all registered extension hooks.
 pub fn clear_tool_hooks() {
     let mut map = EXTENSION_HOOKS.write().unwrap();
@@ -89,6 +122,9 @@ pub fn register_session_end_hooks(registrations: &[SessionEndHookRegistration]) 
 }
 
 /// Run `UserPromptSubmit` hooks. The first rejection wins.
+///
+/// 每个钩子用 `catch_unwind` 隔离：原生钩子 panic 时记录警告并跳过该钩子，
+/// 不影响后续钩子，也不把 panic 展开到 TUI/print 主流程。
 pub fn run_user_prompt_hooks(prompt: &str) -> Option<(String, String)> {
     let hooks: Vec<UserPromptHookRegistration> = {
         let guard = USER_PROMPT_HOOKS.read().ok()?;
@@ -98,16 +134,26 @@ pub fn run_user_prompt_hooks(prompt: &str) -> Option<(String, String)> {
         prompt: prompt.to_string(),
     };
     for reg in &hooks {
-        if let Some(reason) = (reg.hook)(&ctx) {
-            return Some((reg.name.to_string(), reason));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (reg.hook)(&ctx)));
+        match outcome {
+            Ok(Some(reason)) => return Some((reg.name.to_string(), reason)),
+            Ok(None) => {}
+            Err(_) => {
+                tracing::warn!(
+                    hook = %reg.name,
+                    "user-prompt 钩子 panic，已跳过该钩子"
+                );
+            }
         }
     }
     None
 }
 
-/// Notify every `SessionEnd` hook. Script (Rhai) hook errors are isolated
-/// per registration, but a panicking native hook is not caught and unwinds
-/// (known gap, HANDOVER_REVIEW.md P3-41).
+/// Notify every `SessionEnd` hook.
+///
+/// 每个钩子用 `catch_unwind` 隔离：脚本错误在 Rhai 侧已转成警告，原生钩子
+/// panic 也只跳过该钩子并记录警告，避免在退出路径上跳过终端清理或把已成功的
+/// print 结果变成 101 退出。
 pub fn run_session_end_hooks(ctx: &SessionEndContext) {
     let hooks: Vec<SessionEndHookRegistration> = {
         let Ok(guard) = SESSION_END_HOOKS.read() else {
@@ -119,7 +165,15 @@ pub fn run_session_end_hooks(ctx: &SessionEndContext) {
         hooks.clone()
     };
     for reg in &hooks {
-        (reg.hook)(ctx);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (reg.hook)(ctx);
+        }));
+        if outcome.is_err() {
+            tracing::warn!(
+                hook = %reg.name,
+                "session-end 钩子 panic，已跳过该钩子"
+            );
+        }
     }
 }
 
@@ -404,16 +458,40 @@ mod tests {
         assert_eq!(name, "prompt-gate");
         assert_eq!(reason, "not allowed");
 
+        // P3-41：panic 的钩子被隔离，后续钩子仍会执行。
+        clear_lifecycle_hooks();
+        register_user_prompt_hooks(&[
+            UserPromptHookRegistration {
+                name: std::borrow::Cow::Borrowed("panicking"),
+                hook: Arc::new(|_: &UserPromptContext| panic!("boom")),
+            },
+            UserPromptHookRegistration {
+                name: std::borrow::Cow::Borrowed("after-panic"),
+                hook: Arc::new(|_: &UserPromptContext| Some("still checked".to_string())),
+            },
+        ]);
+        let (name, reason) =
+            run_user_prompt_hooks("blocked").expect("panic must not skip later hooks");
+        assert_eq!(name, "after-panic");
+        assert_eq!(reason, "still checked");
+        clear_lifecycle_hooks();
+
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = seen.clone();
-        register_session_end_hooks(&[SessionEndHookRegistration {
-            name: std::borrow::Cow::Borrowed("session-end"),
-            hook: Arc::new(move |ctx: &SessionEndContext| {
-                sink.lock()
-                    .unwrap()
-                    .push((ctx.reason.clone(), ctx.session_id.clone()));
-            }),
-        }]);
+        register_session_end_hooks(&[
+            SessionEndHookRegistration {
+                name: std::borrow::Cow::Borrowed("panicking-end"),
+                hook: Arc::new(|_: &SessionEndContext| panic!("bye")),
+            },
+            SessionEndHookRegistration {
+                name: std::borrow::Cow::Borrowed("session-end"),
+                hook: Arc::new(move |ctx: &SessionEndContext| {
+                    sink.lock()
+                        .unwrap()
+                        .push((ctx.reason.clone(), ctx.session_id.clone()));
+                }),
+            },
+        ]);
         run_session_end_hooks(&SessionEndContext {
             reason: "quit".to_string(),
             session_id: "s1".to_string(),
@@ -427,5 +505,52 @@ mod tests {
         assert!(run_user_prompt_hooks("blocked").is_none());
         run_session_end_hooks(&SessionEndContext::default());
         assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // P2-33：启用列表为空时，统一入口必须清空全部钩子注册表
+        // （`/extensions` 关闭扩展后的行为）。
+        register_tool_hooks(&[HookRegistration {
+            tool_name: std::borrow::Cow::Borrowed("test-tool"),
+            before: Some(Arc::new(|_: &serde_json::Value| {
+                Some(BeforeToolCallResult {
+                    block: true,
+                    reason: "blocked".to_string(),
+                })
+            })),
+            after: None,
+        }]);
+        register_stop_hooks(&[StopHookRegistration {
+            name: std::borrow::Cow::Borrowed("stop"),
+            hook: Arc::new(|_: &StopContext| Some("stop".to_string())),
+        }]);
+        register_user_prompt_hooks(&[UserPromptHookRegistration {
+            name: std::borrow::Cow::Borrowed("prompt"),
+            hook: Arc::new(|_: &UserPromptContext| Some("reject".to_string())),
+        }]);
+        let end_sink = seen.clone();
+        register_session_end_hooks(&[SessionEndHookRegistration {
+            name: std::borrow::Cow::Borrowed("end"),
+            hook: Arc::new(move |_: &SessionEndContext| {
+                end_sink
+                    .lock()
+                    .unwrap()
+                    .push(("end".to_string(), String::new()));
+            }),
+        }]);
+
+        install_extension_hooks(std::iter::empty());
+        assert!(
+            run_before_hooks("test-tool", &serde_json::json!({})).is_none(),
+            "工具钩子应被清空"
+        );
+        assert!(
+            run_stop_hooks(&StopContext::default()).is_none(),
+            "stop 钩子应被清空"
+        );
+        assert!(
+            run_user_prompt_hooks("blocked").is_none(),
+            "user-prompt 钩子应被清空"
+        );
+        run_session_end_hooks(&SessionEndContext::default());
+        assert_eq!(seen.lock().unwrap().len(), 1, "session-end 钩子应被清空");
     }
 }

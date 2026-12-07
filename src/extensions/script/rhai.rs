@@ -446,6 +446,10 @@ impl RhaiHookFn {
             Ok(value) => value,
             Err(err) => {
                 tracing::warn!(hook = %self.2, error = %err, "Rhai user-prompt hook 参数转换失败，已跳过");
+                eprintln!(
+                    "警告：扩展钩子「{}」参数转换失败，已放行当前提示词：{err}",
+                    self.2
+                );
                 return None;
             }
         };
@@ -457,6 +461,12 @@ impl RhaiHookFn {
             Ok(value) => value,
             Err(err) => {
                 tracing::warn!(hook = %self.2, error = %err, "Rhai user-prompt hook 执行失败，已跳过");
+                // 契约：user-prompt 脚本错误 fail-open（放行），但必须让用户看见。
+                // RAB_LOG 未设时 tracing 无订阅者，因此直接写 stderr。
+                eprintln!(
+                    "警告：扩展钩子「{}」执行失败，已放行当前提示词：{err}",
+                    self.2
+                );
                 return None;
             }
         };
@@ -729,6 +739,15 @@ pub fn load_plugin(path: &Path) -> Result<Box<dyn Extension>, String> {
     let source = std::fs::read_to_string(path).map_err(|e| format!("read failed: {e}"))?;
 
     let mut engine = Engine::new();
+    // Rhai 默认 print/debug 写 stdout，会污染 print 模式的唯一 JSON 对象并
+    // 打乱 TUI 画面；统一重定向到 stderr。
+    engine.on_print(|text| eprintln!("{text}"));
+    engine.on_debug(|text, source, position| {
+        let location = source
+            .map(|source| format!("{source}:{position}"))
+            .unwrap_or_else(|| position.to_string());
+        eprintln!("[debug] {location}: {text}");
+    });
     register_api(&mut engine);
 
     let plugin_ast = engine
