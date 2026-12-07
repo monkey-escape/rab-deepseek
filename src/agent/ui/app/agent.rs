@@ -19,19 +19,31 @@ fn should_append_text_message(resend_complete_message: bool, had_preloaded: bool
 }
 
 /// 运行 `UserPromptSubmit` 钩子；被拒绝时恢复编辑器内容并返回 true。
+///
+/// 脚本错误是 fail-open，但错误信息不能只靠 eprintln（raw-mode 重绘会覆盖）；
+/// 这里把钩子告警队列一并通过状态栏持久呈现（P3-40）。
 pub(super) fn reject_user_prompt(app: &mut App, prompt: &str, editor_text: &str) -> bool {
-    let Some((name, reason)) = crate::extension::run_user_prompt_hooks(prompt) else {
-        return false;
-    };
-    let reason = reason.trim();
-    let detail = if reason.is_empty() {
-        "扩展未说明原因"
-    } else {
-        reason
-    };
-    show_status(app, format!("提示词被扩展「{name}」拒绝：{detail}"));
-    app.editor.borrow_mut().editor.set_text(editor_text);
-    true
+    let rejection = crate::extension::run_user_prompt_hooks(prompt);
+    let rejected = rejection.is_some();
+    let warnings = crate::extension::take_hook_warnings();
+    let mut status = Vec::new();
+    if let Some((name, reason)) = rejection {
+        let reason = reason.trim();
+        let detail = if reason.is_empty() {
+            "扩展未说明原因"
+        } else {
+            reason
+        };
+        status.push(format!("提示词被扩展「{name}」拒绝：{detail}"));
+    }
+    status.extend(warnings);
+    if !status.is_empty() {
+        show_status(app, status.join("；"));
+    }
+    if rejected {
+        app.editor.borrow_mut().editor.set_text(editor_text);
+    }
+    rejected
 }
 
 /// 回合来源分类。

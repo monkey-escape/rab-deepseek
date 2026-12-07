@@ -241,6 +241,45 @@ mod tests {
         fs::remove_dir_all(&d).ok();
     }
 
+    /// P3-40：user-prompt 钩子返回无法识别的类型时不能静默放行，错误要进
+    /// TUI 读取的告警队列（同时写 stderr）。
+    #[test]
+    fn test_rhai_user_prompt_unrecognized_return_warns() {
+        use crate::extension::UserPromptContext;
+
+        let d = td("prompt-bad-return");
+        let p = d.join("bad_return.rhai");
+        fs::write(
+            &p,
+            r#"
+                fn on_load() {
+                    let ext = Extension("bad-return-ext");
+                    ext.add_user_prompt_hook(|_ctx| 42);
+                    ext
+                }
+            "#,
+        )
+        .unwrap();
+
+        let ext = rhai::load_plugin(&p).unwrap();
+        let hooks = ext.user_prompt_hooks();
+        assert_eq!(hooks.len(), 1);
+        let _ = crate::extension::take_hook_warnings();
+        assert!(
+            (hooks[0].hook)(&UserPromptContext {
+                prompt: "hello".to_string(),
+            })
+            .is_none()
+        );
+        let warnings = crate::extension::take_hook_warnings();
+        assert!(
+            warnings.iter().any(|warning| warning.contains("无法识别")),
+            "警告应进入 TUI 队列：{warnings:?}"
+        );
+
+        fs::remove_dir_all(&d).ok();
+    }
+
     #[test]
     fn test_load_script_empty() {
         let d = td("empty");

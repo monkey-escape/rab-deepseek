@@ -5,7 +5,7 @@
 //! [`run_before_hooks`] / [`run_after_hooks`] during tool execution.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use crate::extension::types::{
     AfterHook, AfterToolCallResult, BeforeHook, BeforeToolCallResult, HookRegistration,
@@ -30,6 +30,28 @@ static USER_PROMPT_HOOKS: RwLock<Option<Vec<UserPromptHookRegistration>>> = RwLo
 
 /// `SessionEnd` hooks: notified when a session/process ends.
 static SESSION_END_HOOKS: RwLock<Option<Vec<SessionEndHookRegistration>>> = RwLock::new(None);
+
+/// 钩子执行失败的进程内告警队列：Rhai 脚本错误只写 stderr 时，TUI 的
+/// 重绘会把整行覆盖掉；TUI 在运行 user-prompt 钩子后取走并显示到状态栏（P3-40）。
+static HOOK_WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// 记录一条钩子告警；队列有上限，print 模式不消费时也不会无限增长。
+pub fn record_hook_warning(message: String) {
+    if let Ok(mut warnings) = HOOK_WARNINGS.lock() {
+        const MAX_PENDING: usize = 32;
+        if warnings.len() < MAX_PENDING {
+            warnings.push(message);
+        }
+    }
+}
+
+/// 取走当前排队的钩子告警（TUI 用于写入状态栏）。
+pub fn take_hook_warnings() -> Vec<String> {
+    HOOK_WARNINGS
+        .lock()
+        .map(|mut warnings| std::mem::take(&mut *warnings))
+        .unwrap_or_default()
+}
 
 /// Rebuild every hook registry from the currently enabled extensions.
 ///
@@ -96,8 +118,12 @@ pub fn run_stop_hooks(ctx: &StopContext) -> Option<(String, String)> {
         guard.as_ref()?.clone()
     };
     for reg in &hooks {
-        if let Some(reason) = (reg.hook)(ctx) {
-            return Some((reg.name.to_string(), reason));
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (reg.hook)(ctx))) {
+            Ok(Some(reason)) => return Some((reg.name.to_string(), reason)),
+            Ok(None) => {}
+            Err(_) => {
+                tracing::warn!(hook = %reg.name, "stop 钩子 panic，已跳过该钩子");
+            }
         }
     }
     None
@@ -199,7 +225,8 @@ pub fn register_tool_hooks(registrations: &[HookRegistration]) {
 /// Run all registered before-hooks for a tool. Returns the first blocking result.
 ///
 /// Clones hook refs under the read lock and releases it before invocation,
-/// so the hook system is reentrant-safe.
+/// so the hook system is reentrant-safe. 每个钩子单独 `catch_unwind`：原生钩子
+/// panic 只跳过该钩子，后续钩子与工具执行不受影响（P3-41）。
 pub fn run_before_hooks(tool_name: &str, args: &serde_json::Value) -> Option<BeforeToolCallResult> {
     let hooks: Vec<BeforeHook> = {
         let map = EXTENSION_HOOKS.read().ok()?;
@@ -208,11 +235,17 @@ pub fn run_before_hooks(tool_name: &str, args: &serde_json::Value) -> Option<Bef
             .map(|set| set.before.clone())
             .unwrap_or_default()
     };
-    for hook in &hooks {
-        if let Some(result) = hook(args)
-            && result.block
-        {
-            return Some(result);
+    for (index, hook) in hooks.iter().enumerate() {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(args))) {
+            Ok(Some(result)) if result.block => return Some(result),
+            Ok(_) => {}
+            Err(_) => {
+                tracing::warn!(
+                    tool = tool_name,
+                    hook_index = index,
+                    "before 钩子 panic，已跳过该钩子"
+                );
+            }
         }
     }
     None
@@ -221,7 +254,8 @@ pub fn run_before_hooks(tool_name: &str, args: &serde_json::Value) -> Option<Bef
 /// Run all registered after-hooks for a tool. Returns merged overrides.
 ///
 /// Clones hook refs under the read lock and releases it before invocation,
-/// so the hook system is reentrant-safe.
+/// so the hook system is reentrant-safe. panic 的钩子只跳过自身，其余覆盖仍生效
+/// （P3-41）。
 pub fn run_after_hooks(
     tool_name: &str,
     result: &ToolResult,
@@ -235,21 +269,33 @@ pub fn run_after_hooks(
             .unwrap_or_default()
     };
     let mut merged: Option<AfterToolCallResult> = None;
-    for hook in &hooks {
-        if let Some(override_result) = hook(result, is_error) {
-            let m = merged.get_or_insert(AfterToolCallResult {
-                content: None,
-                details: None,
-                is_error: None,
-            });
-            if let Some(content) = override_result.content {
-                m.content = Some(content);
+    for (index, hook) in hooks.iter().enumerate() {
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(result, is_error)));
+        match outcome {
+            Ok(Some(override_result)) => {
+                let m = merged.get_or_insert(AfterToolCallResult {
+                    content: None,
+                    details: None,
+                    is_error: None,
+                });
+                if let Some(content) = override_result.content {
+                    m.content = Some(content);
+                }
+                if let Some(details) = override_result.details {
+                    m.details = Some(details);
+                }
+                if let Some(err) = override_result.is_error {
+                    m.is_error = Some(err);
+                }
             }
-            if let Some(details) = override_result.details {
-                m.details = Some(details);
-            }
-            if let Some(err) = override_result.is_error {
-                m.is_error = Some(err);
+            Ok(None) => {}
+            Err(_) => {
+                tracing::warn!(
+                    tool = tool_name,
+                    hook_index = index,
+                    "after 钩子 panic，已跳过该钩子"
+                );
             }
         }
     }
@@ -306,11 +352,20 @@ mod tests {
         }
     }
 
-    /// All hook tests run sequentially (not in parallel) because they share
-    /// the global EXTENSION_HOOKS static. Rust runs tests across modules in
-    /// parallel by default, so we keep all hook assertions in one test.
+    /// Hook 测试共享进程级注册表；Rust 默认并行执行测试，必须用同一把锁
+    /// 串行化，否则一个测试的 `clear`/`install_extension_hooks(empty)` 会清掉
+    /// 另一个测试刚注册的钩子（P2-37）。
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn hook_lifecycle() {
+        let _guard = test_lock();
         // Start clean
         clear_tool_hooks();
 
@@ -408,12 +463,50 @@ mod tests {
         assert!(overridden.is_some());
         assert_eq!(overridden.unwrap().is_error, Some(true));
 
+        // P3-41：panic 的 before/after 钩子被隔离，后续注册仍生效。
+        clear_tool_hooks();
+        let panicking_before: BeforeHook = Arc::new(|_: &serde_json::Value| panic!("boom"));
+        register_tool_hooks(&[
+            HookRegistration {
+                tool_name: std::borrow::Cow::Borrowed("test-tool"),
+                before: Some(panicking_before),
+                after: None,
+            },
+            HookRegistration {
+                tool_name: std::borrow::Cow::Borrowed("test-tool"),
+                before: Some(blocking_before()),
+                after: None,
+            },
+        ]);
+        let result = run_before_hooks("test-tool", &serde_json::json!({}))
+            .expect("panic 后的 before 钩子仍应阻止执行");
+        assert!(result.block);
+
+        clear_tool_hooks();
+        let panicking_after: AfterHook = Arc::new(|_: &ToolResult, _: bool| panic!("after boom"));
+        register_tool_hooks(&[
+            HookRegistration {
+                tool_name: std::borrow::Cow::Borrowed("test-tool"),
+                before: None,
+                after: Some(panicking_after),
+            },
+            HookRegistration {
+                tool_name: std::borrow::Cow::Borrowed("test-tool"),
+                before: None,
+                after: Some(content_after()),
+            },
+        ]);
+        let merged = run_after_hooks("test-tool", &make_result(), false)
+            .expect("panic 后的 after 钩子仍应合并覆盖");
+        assert!(merged.content.is_some());
+
         // Clean up
         clear_tool_hooks();
     }
 
     #[test]
     fn stop_hook_lifecycle() {
+        let _guard = test_lock();
         clear_stop_hooks();
 
         // No hooks: allow the stop.
@@ -438,12 +531,30 @@ mod tests {
         };
         assert!(run_stop_hooks(&ctx).is_none());
 
+        // P3-41：panic 的 stop 钩子被隔离，后续钩子仍能阻止回合结束。
+        clear_stop_hooks();
+        register_stop_hooks(&[
+            StopHookRegistration {
+                name: std::borrow::Cow::Borrowed("panicking"),
+                hook: Arc::new(|_: &StopContext| panic!("stop boom")),
+            },
+            StopHookRegistration {
+                name: std::borrow::Cow::Borrowed("after-panic"),
+                hook: Arc::new(|_: &StopContext| Some("still blocked".to_string())),
+            },
+        ]);
+        let blocked =
+            run_stop_hooks(&StopContext::default()).expect("panic 后的 stop 钩子仍应生效");
+        assert_eq!(blocked.0, "after-panic");
+        assert_eq!(blocked.1, "still blocked");
+
         clear_stop_hooks();
         assert!(run_stop_hooks(&StopContext::default()).is_none());
     }
 
     #[test]
     fn lifecycle_hook_lifecycle() {
+        let _guard = test_lock();
         clear_lifecycle_hooks();
         assert!(run_user_prompt_hooks("hello").is_none());
 

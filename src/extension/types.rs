@@ -155,16 +155,26 @@ impl AgentTool for ToolDefinition {
         validate_tool_arguments(tool_name, &schema, &params).map_err(ToolError::InvalidArgs)?;
 
         // Step 3: before_tool_call hook
-        if let Some(ref hook) = self.before_tool_call
-            && let Some(result) = hook(&params)
-            && result.block
-        {
-            let reason = if result.reason.is_empty() {
-                format!("Tool {} execution blocked", tool_name)
-            } else {
-                result.reason
-            };
-            return Err(ToolError::Failed(reason));
+        // 工具自带的 before 钩子是 `fn` 指针，同样逐注册项隔离 panic，
+        // 避免单个工具的钩子 panic 中断整个工具执行链（P3-41）。
+        if let Some(hook) = self.before_tool_call {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(&params))) {
+                Ok(Some(result)) if result.block => {
+                    let reason = if result.reason.is_empty() {
+                        format!("Tool {} execution blocked", tool_name)
+                    } else {
+                        result.reason
+                    };
+                    return Err(ToolError::Failed(reason));
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    tracing::warn!(
+                        tool = tool_name,
+                        "before_tool_call 钩子 panic，已跳过该钩子"
+                    );
+                }
+            }
         }
 
         // Step 3b: extension before-execution hooks
@@ -195,17 +205,25 @@ impl AgentTool for ToolDefinition {
         };
 
         // Step 5: after_tool_call hook
-        if let Some(ref hook) = self.after_tool_call
-            && let Some(override_result) = hook(&tool_result, is_error)
-        {
-            if let Some(content) = override_result.content {
-                tool_result.content = content;
-            }
-            if let Some(details) = override_result.details {
-                tool_result.details = details;
-            }
-            if let Some(err) = override_result.is_error {
-                is_error = err;
+        if let Some(hook) = self.after_tool_call {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook(&tool_result, is_error)
+            })) {
+                Ok(Some(override_result)) => {
+                    if let Some(content) = override_result.content {
+                        tool_result.content = content;
+                    }
+                    if let Some(details) = override_result.details {
+                        tool_result.details = details;
+                    }
+                    if let Some(err) = override_result.is_error {
+                        is_error = err;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    tracing::warn!(tool = tool_name, "after_tool_call 钩子 panic，已跳过该钩子");
+                }
             }
         }
 

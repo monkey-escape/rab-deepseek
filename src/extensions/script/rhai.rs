@@ -446,10 +446,12 @@ impl RhaiHookFn {
             Ok(value) => value,
             Err(err) => {
                 tracing::warn!(hook = %self.2, error = %err, "Rhai user-prompt hook 参数转换失败，已跳过");
-                eprintln!(
+                let message = format!(
                     "警告：扩展钩子「{}」参数转换失败，已放行当前提示词：{err}",
                     self.2
                 );
+                eprintln!("{message}");
+                crate::extension::record_hook_warning(message);
                 return None;
             }
         };
@@ -462,11 +464,14 @@ impl RhaiHookFn {
             Err(err) => {
                 tracing::warn!(hook = %self.2, error = %err, "Rhai user-prompt hook 执行失败，已跳过");
                 // 契约：user-prompt 脚本错误 fail-open（放行），但必须让用户看见。
-                // RAB_LOG 未设时 tracing 无订阅者，因此直接写 stderr。
-                eprintln!(
+                // RAB_LOG 未设时 tracing 无订阅者，因此直接写 stderr；TUI 另从
+                // 告警队列取走并显示到状态栏（P3-40）。
+                let message = format!(
                     "警告：扩展钩子「{}」执行失败，已放行当前提示词：{err}",
                     self.2
                 );
+                eprintln!("{message}");
+                crate::extension::record_hook_warning(message);
                 return None;
             }
         };
@@ -486,6 +491,16 @@ impl RhaiHookFn {
                     .unwrap_or_default();
                 return Some(reason);
             }
+        }
+        // `()` 是正常的“放行”；其它无法识别的返回类型不能静默吞掉（P3-40）。
+        if !result.is_unit() {
+            tracing::warn!(hook = %self.2, "Rhai user-prompt hook 返回值无法识别，已放行");
+            let message = format!(
+                "警告：扩展钩子「{}」返回值无法识别（应为字符串或 #{{ block, reason }}），已放行当前提示词",
+                self.2
+            );
+            eprintln!("{message}");
+            crate::extension::record_hook_warning(message);
         }
         None
     }
