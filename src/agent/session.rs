@@ -935,8 +935,68 @@ impl Session {
         if let Some(predecessor) = predecessor_id.as_deref()
             && last_kept_id.as_deref() != Some(predecessor)
         {
+            // P3-45：旧锚点没有保留后代时直接回收，避免“裁剪→切分支→再失败”
+            // 每轮新增一个锚点。仍被其它分支引用的锚点必须保留。
+            let parents: std::collections::HashMap<&str, Option<&str>> = self
+                .inner
+                .entries()
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.parent_id.as_deref()))
+                .collect();
+            let mut reclaim: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut candidates = Vec::new();
+            let mut cursor = Some(predecessor);
+            while let Some(id) = cursor {
+                let Some(parent) = parents.get(id) else {
+                    break;
+                };
+                if let Some(entry) = self.inner.entry(id)
+                    && matches!(&entry.message, AgentMessage::Extension(ext) if ext.kind == KIND_HEAD_ANCHOR)
+                {
+                    candidates.push(id.to_string());
+                }
+                cursor = *parent;
+            }
+            loop {
+                let mut changed = false;
+                for candidate in &candidates {
+                    if reclaim.contains(candidate) {
+                        continue;
+                    }
+                    let has_kept_descendant = self.inner.entries().iter().any(|entry| {
+                        if remove_ids.contains(&entry.id) || reclaim.contains(&entry.id) {
+                            return false;
+                        }
+                        let mut parent = entry.parent_id.as_deref();
+                        while let Some(id) = parent {
+                            if id == candidate {
+                                return true;
+                            }
+                            parent = parents.get(id).copied().flatten();
+                        }
+                        false
+                    });
+                    if !has_kept_descendant {
+                        reclaim.insert(candidate.clone());
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            remove_ids.extend(reclaim.iter().cloned());
+
+            // 锚点被回收后，新锚点挂到最近的保留祖先；上下文与旧锚点等价。
+            let mut effective = predecessor;
+            while remove_ids.contains(effective) {
+                let Some(Some(parent)) = parents.get(effective) else {
+                    break;
+                };
+                effective = *parent;
+            }
             let mut source = self.inner.clone();
-            if source.seek(predecessor).is_err() {
+            if source.seek(effective).is_err() {
                 return false;
             }
             // 在完整克隆树上追加，锚点 id 不会与被删条目冲突。
@@ -3008,6 +3068,120 @@ mod tests {
                 "after reopen".to_string()
             ]
         );
+    }
+
+    /// 当前会话里的 head 锚点 id（按插入顺序）。
+    fn head_anchor_ids(session: &Session) -> Vec<String> {
+        session
+            .get_entries()
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.message,
+                    AgentMessage::Extension(ext) if ext.kind == KIND_HEAD_ANCHOR
+                )
+            })
+            .map(|entry| entry.id.clone())
+            .collect()
+    }
+
+    /// P3-45：重复“裁剪→切分支追加→再失败”不得累积 head 锚点。
+    #[test]
+    fn repeated_prune_reclaims_superseded_head_anchors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = Session::in_memory(tmp.path());
+        s.append_message(user_msg("one"));
+        let predecessor = s.append_message(asst_msg("ok"));
+        let root = s.get_entries()[0].id.clone();
+        s.set_leaf_id(&root).unwrap();
+        let unrelated = s.append_message(user_msg("other"));
+
+        s.set_leaf_id(&predecessor).unwrap();
+        s.append_message(user_msg("failed"));
+        s.append_message(error_msg("context_length_exceeded"));
+        assert!(s.prune_orphan_user_message());
+        let mut anchor = s.get_leaf_id().expect("head anchor");
+        assert_eq!(head_anchor_ids(&s).len(), 1);
+
+        for round in 0..3 {
+            // 锚点之后追加另一分支，迫使下一轮写锚点。
+            s.set_leaf_id(&unrelated).unwrap();
+            s.append_message(user_msg(&format!("side {round}")));
+            s.set_leaf_id(&anchor).unwrap();
+            s.append_message(user_msg(&format!("failed {round}")));
+            s.append_message(error_msg("context_length_exceeded"));
+            assert!(s.prune_orphan_user_message());
+            let next = s.get_leaf_id().expect("head anchor");
+            assert_ne!(next, anchor, "新一轮失败应落到新锚点");
+            assert_eq!(
+                head_anchor_ids(&s).len(),
+                1,
+                "第 {round} 轮后锚点不应累积：{:?}",
+                head_anchor_ids(&s)
+            );
+            anchor = next;
+        }
+
+        let texts: Vec<String> = s
+            .build_context()
+            .messages
+            .iter()
+            .map(crate::agent::types::message_text)
+            .collect();
+        assert_eq!(texts, vec!["one".to_string(), "ok".to_string()]);
+        assert!(s.get_entry(&unrelated).is_some(), "无关分支应保留");
+    }
+
+    /// P3-45：仍被其它分支引用的旧锚点必须保留，只回收已被取代的锚点。
+    #[test]
+    fn prune_keeps_anchor_referenced_by_other_branch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = Session::in_memory(tmp.path());
+        s.append_message(user_msg("one"));
+        let predecessor = s.append_message(asst_msg("ok"));
+        let root = s.get_entries()[0].id.clone();
+        s.set_leaf_id(&root).unwrap();
+        s.append_message(user_msg("other"));
+        s.set_leaf_id(&predecessor).unwrap();
+        s.append_message(user_msg("failed"));
+        s.append_message(error_msg("context_length_exceeded"));
+        assert!(s.prune_orphan_user_message());
+        let anchor = s.get_leaf_id().expect("head anchor");
+
+        // 在锚点下分叉出保留分支，再从锚点失败。
+        s.set_leaf_id(&anchor).unwrap();
+        let side = s.append_message(user_msg("side"));
+        s.set_leaf_id(&anchor).unwrap();
+        s.append_message(user_msg("failed again"));
+        s.append_message(error_msg("context_length_exceeded"));
+        assert!(s.prune_orphan_user_message());
+
+        let anchors = head_anchor_ids(&s);
+        assert_eq!(anchors.len(), 2, "被分支引用的锚点应保留：{anchors:?}");
+        assert!(anchors.contains(&anchor), "旧锚点仍有保留后代");
+        let second = s.get_leaf_id().expect("new anchor");
+        assert_ne!(second, anchor);
+        assert!(s.get_entry(&side).is_some());
+
+        // 再从新锚点失败：新锚点可回收，旧锚点仍保留。
+        s.set_leaf_id(&side).unwrap();
+        s.append_message(user_msg("side 2"));
+        s.set_leaf_id(&second).unwrap();
+        s.append_message(user_msg("failed third"));
+        s.append_message(error_msg("context_length_exceeded"));
+        assert!(s.prune_orphan_user_message());
+
+        let anchors = head_anchor_ids(&s);
+        assert_eq!(anchors.len(), 2, "锚点数量应保持稳定：{anchors:?}");
+        assert!(anchors.contains(&anchor), "仍被分支引用的锚点不能回收");
+        assert!(!anchors.contains(&second), "被取代的锚点应回收");
+        let texts: Vec<String> = s
+            .build_context()
+            .messages
+            .iter()
+            .map(crate::agent::types::message_text)
+            .collect();
+        assert_eq!(texts, vec!["one".to_string(), "ok".to_string()]);
     }
 
     /// 裁剪后条目变少，必须强制下一次 flush 全量重写而不是按旧偏移追加。
