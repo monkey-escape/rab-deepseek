@@ -570,7 +570,7 @@
 ### 功能增强（L 系列）
 
 - [x] **L-8** 有界 Goal Supervisor（TUI + print）。
-  - `src/agent/goal.rs`：`GoalSpec` / `GoalPhase` / `GoalAction` / `GoalSupervisor` 状态机。只有验证命令退出码 0 才 `Completed`；默认 20 轮（上限 50）、goal 总时长 3600s（`0` 不限）、可选 USD 上限；验证失败且本轮零编辑连续 2 轮 → 无进展停止；provider error / overflow / stationarity / 用户中断立即停止；TUI `checkpoint_every` 默认 1，失败后等待 `/goal continue`。
+  - `src/agent/goal.rs`：`GoalSpec` / `GoalPhase` / `GoalAction` / `GoalSupervisor` 状态机。只有验证命令退出码 0 才 `Completed`；默认 28 轮（上限 50）、goal 总时长 3600s（`0` 不限）、可选 USD 上限；验证失败且本轮零编辑连续 2 轮 → 无进展停止；provider error / overflow / stationarity / 用户中断立即停止；TUI `checkpoint_every` 默认 1，失败后等待 `/goal continue`。
   - `src/agent/goal_runner.rs`：复用 `builtin::bash::resolve_shell`，在 workspace cwd 执行 `zsh -c <verify>`；`tokio::process` + 进程组 + 超时（默认 900s）杀进程组；输出清理并截尾 4000 字节。
   - TUI：新增 `/goal start|status|continue|stop`（双引号参数解析）；`App.goal` / `goal_verify_rx` / `goal_submission` / `pending_goal_outcome`；`TurnStartKind::Goal` 按新用户回合重置 recovery/coding/stop-gate 计数但保留 goal；`AgentEnd` 记录回合结果，主循环在 recovery/stop-gate/overflow/auto-compact 都结束后才验证；普通用户输入、Esc/Ctrl+C、`/stop` 暂停 goal；footer 通过 `set_extension_status("goal", ...)` 常驻显示；`/new`、会话切换/导入清空。
   - print：`--goal`、`--goal-verify`、`--goal-max-iterations`、`--goal-checkpoint-every`、`--goal-max-cost`、`--goal-max-duration`、`--goal-verify-timeout`；首轮使用 goal prompt，每轮失败后续跑；忽略交互 checkpoint；`--json` 仅在启用 goal 时附加 `goal: {iterations, completed, stopReason, lastExitCode}`；goal 每轮重置 recovery/gate/stationarity/coding 预算。

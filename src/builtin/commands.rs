@@ -178,7 +178,7 @@ impl CommandHandler for FollowUpCommand {
 
 // ── /goal ────────────────────────────────────────────────────────
 
-const GOAL_USAGE: &str = "用法：/goal start --verify \"<命令>\" [--max-iterations 20] [--checkpoint-every 1] [--max-cost USD] [--max-duration 秒] [--verify-timeout 秒] <目标>；/goal status；/goal continue；/goal stop";
+const GOAL_USAGE: &str = "用法：/goal start --verify \"<命令>\" [--max-iterations 28] [--checkpoint-every 1] [--max-cost USD] [--max-duration 秒] [--verify-timeout 秒] <目标>；/goal status；/goal continue；/goal stop";
 
 struct GoalCommand;
 

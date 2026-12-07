@@ -412,7 +412,7 @@ The project is a **Cargo workspace** with two crates:
 - **Bounded goal supervisor** — `src/agent/goal.rs` (state machine) and
   `src/agent/goal_runner.rs` (verification execution) add explicit self-drive
   without replacing the yoagent loop. A goal requires an objective and a
-  `--verify` command; only exit code 0 completes it. Defaults: 20 rounds
+  `--verify` command; only exit code 0 completes it. Defaults: 28 rounds
   (cap 50), 1-hour goal budget, 900-second verification timeout, TUI pauses
   for `/goal continue` after every failed verification (`--checkpoint-every 0`
   disables). Hard brakes include iteration/time/cost limits, two consecutive

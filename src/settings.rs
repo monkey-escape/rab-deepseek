@@ -61,7 +61,7 @@ pub struct AgentLoopConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_reminder: Option<bool>,
 
-    /// Goal supervisor: maximum autonomous rounds. `0` = default 20; capped at 50.
+    /// Goal supervisor: maximum autonomous rounds. `0` = default 28; capped at 50.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_max_iterations: Option<u32>,
 

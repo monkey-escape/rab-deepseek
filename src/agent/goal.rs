@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_MAX_ITERATIONS: u32 = 20;
+pub const DEFAULT_MAX_ITERATIONS: u32 = 28;
 pub const MAX_ITERATIONS_CAP: u32 = 50;
 pub const DEFAULT_CHECKPOINT_EVERY: u32 = 1;
 pub const DEFAULT_MAX_DURATION_SECONDS: u64 = 3600;
@@ -90,7 +90,7 @@ impl Default for GoalLimits {
 }
 
 impl GoalLimits {
-    /// `goalMaxIterations=0` 回退默认 20；超过 50 截断到 50。
+    /// `goalMaxIterations=0` 回退默认 28；超过 50 截断到 50。
     /// `goalCheckpointEvery=0` 表示不设中间 checkpoint。
     /// `goalMaxCostUsd<=0` 表示不限；`goalMaxDurationSeconds=0` 表示不限。
     pub fn from_settings(settings: &crate::settings::Settings) -> Self {
@@ -861,7 +861,7 @@ mod tests {
         assert_eq!(
             spec(0, 0).max_iterations,
             DEFAULT_MAX_ITERATIONS,
-            "0 轮应回退默认 20，而不是无界或 1"
+            "0 轮应回退默认 28，而不是无界或 1"
         );
         let mut high = spec(999, 0);
         assert_eq!(high.max_iterations, MAX_ITERATIONS_CAP);

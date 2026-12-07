@@ -293,7 +293,7 @@ pub fn print_help() {
                                （文本、思考、用量、工具调用、停止原因）
   --goal                       打印模式：启用有界目标自驱（需 --goal-verify）
   --goal-verify <命令>         完成判定命令；退出码 0 才算完成
-  --goal-max-iterations <n>    最大轮数（默认 20，上限 50）
+  --goal-max-iterations <n>    最大轮数（默认 28，上限 50）
   --goal-checkpoint-every <n>  TUI 每 N 轮暂停；打印模式忽略
   --goal-max-cost <USD>        单目标费用上限（0=不限）
   --goal-max-duration <秒>     单目标总时长（0=不限）
@@ -326,7 +326,7 @@ pub fn print_help() {
   rab --thinking low "修复这个问题"  最快、最省钱的 DeepSeek 档位
   rab --json "总结 README"      面向脚本/CI 的结构化结果
   rab --goal --goal-verify "cargo test" "修复测试"
-                               有界自驱到验证命令通过（默认最多 20 轮）
+                               有界自驱到验证命令通过（默认最多 28 轮）
   rab -i screenshot.png "这个报错什么意思？"
                                给打印模式提示附加图片
   rab --image a.png,b.png "对比这两张图"
