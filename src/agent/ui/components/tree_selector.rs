@@ -90,12 +90,16 @@ struct FlatNode {
 
 pub struct TreeSelector {
     flat_nodes: Vec<FlatNode>,
+    /// entry_id → parent_id；过滤切换时按 id 重新定位选择，并用于祖先回溯。
+    parents: HashMap<String, Option<String>>,
     /// Indices into flat_nodes after applying filter + search
     filtered_indices: Vec<usize>,
     selected_index: usize,
     current_leaf_id: Option<String>,
     search_query: String,
     filter_mode: FilterMode,
+    /// 当前 leaf 被过滤且回溯不到任何可见祖先（P3-48）。
+    hidden_leaf_without_ancestor: bool,
     max_visible: usize,
     scroll_offset: usize,
 
@@ -113,39 +117,64 @@ impl TreeSelector {
     ) -> Self {
         let label_map = build_label_map(entries);
         let flat_nodes = flatten_tree(entries, current_leaf_id.as_deref(), &label_map);
+        let parents = entries
+            .iter()
+            .map(|entry| (entry.id.clone(), entry.parent_id.clone()))
+            .collect();
         let total = flat_nodes.len();
         let mut selector = Self {
             flat_nodes,
+            parents,
             filtered_indices: (0..total).collect(),
             selected_index: 0,
             current_leaf_id,
             search_query: String::new(),
             filter_mode: FilterMode::Default,
+            hidden_leaf_without_ancestor: false,
             max_visible: max_visible.max(5),
             scroll_offset: 0,
             on_select: None,
             on_cancel: None,
         };
         selector.apply_filter();
-        selector.select_initial(entries);
+        selector.select_initial();
         selector
     }
 
     /// 初始选中当前 leaf；若它被过滤（如 head 锚点、成本等 bookkeeping 条目），
     /// 沿 parent 链向上选最近的可见祖先，而不是跳到最旧节点。
-    fn select_initial(&mut self, entries: &[SessionEntry]) {
-        let mut cursor = self.current_leaf_id.clone();
+    fn select_initial(&mut self) {
+        self.hidden_leaf_without_ancestor = false;
+        let Some(leaf) = self.current_leaf_id.clone() else {
+            return;
+        };
+        if self.select_entry_or_ancestor(&leaf) {
+            return;
+        }
+        // 没有可见祖先：显式回退到第一条，并在状态栏提示（P3-48）。
+        self.selected_index = 0;
+        self.adjust_scroll();
+        self.hidden_leaf_without_ancestor = !self.filtered_indices.is_empty();
+    }
+
+    /// 选中 `entry_id`；若不可见，沿 parent 链选最近的可见祖先。
+    ///
+    /// 回溯带 `visited` 集合：手工构造的环形条目不能让 UI 线程挂死（P3-46）。
+    fn select_entry_or_ancestor(&mut self, entry_id: &str) -> bool {
+        let mut cursor = Some(entry_id.to_string());
+        let mut visited = HashSet::new();
         while let Some(id) = cursor {
+            if !visited.insert(id.clone()) {
+                break;
+            }
             if let Some(idx) = self.index_of_entry(&id) {
                 self.selected_index = idx;
                 self.adjust_scroll();
-                return;
+                return true;
             }
-            cursor = entries
-                .iter()
-                .find(|entry| entry.id == id)
-                .and_then(|entry| entry.parent_id.clone());
+            cursor = self.parents.get(&id).cloned().flatten();
         }
+        false
     }
 
     /// Find the index in `filtered_indices` for a given entry id.
@@ -159,6 +188,7 @@ impl TreeSelector {
         if self.filtered_indices.is_empty() {
             return;
         }
+        self.hidden_leaf_without_ancestor = false;
         if self.selected_index == 0 {
             self.selected_index = self.filtered_indices.len() - 1;
         } else {
@@ -171,6 +201,7 @@ impl TreeSelector {
         if self.filtered_indices.is_empty() {
             return;
         }
+        self.hidden_leaf_without_ancestor = false;
         let last = self.filtered_indices.len() - 1;
         self.selected_index = if self.selected_index >= last {
             0
@@ -212,6 +243,10 @@ impl TreeSelector {
     }
 
     fn apply_filter(&mut self) {
+        // 过滤/搜索切换后按条目 id 重新定位，而不是按数值 index 钳制；
+        // 当前条目不可见时落最近可见祖先（P3-47）。
+        let previous = self.selected_entry_id();
+        self.hidden_leaf_without_ancestor = false;
         let search_lower = self.search_query.to_lowercase();
         let search_tokens: Vec<&str> = if search_lower.is_empty() {
             vec![]
@@ -266,11 +301,15 @@ impl TreeSelector {
             })
             .collect();
 
-        // Clamp selection
-        self.selected_index = self
-            .selected_index
-            .min(self.filtered_indices.len().saturating_sub(1));
-        self.adjust_scroll();
+        match previous {
+            Some(id) if self.select_entry_or_ancestor(&id) => {}
+            _ => {
+                self.selected_index = self
+                    .selected_index
+                    .min(self.filtered_indices.len().saturating_sub(1));
+                self.adjust_scroll();
+            }
+        }
     }
 
     /// Get the entry ID currently selected, if any.
@@ -332,6 +371,10 @@ impl Component for TreeSelector {
             self.filtered_indices.len(),
             self.filter_mode.label()
         )));
+
+        if self.hidden_leaf_without_ancestor {
+            lines.push(theme.dim("  当前叶不可见：没有可见祖先，已选中第一条"));
+        }
 
         // ── Filter hint ──
         let mut hints = Vec::new();
@@ -868,16 +911,116 @@ mod tests {
     use yoagent::types::{AgentMessage, ExtensionMessage, Message};
 
     /// 当前 leaf 被默认过滤器隐藏时，选最近的可见祖先而不是最旧节点。
+    ///
+    /// fixture 必须让可见祖先落在过滤后的 index ≥1，否则“回退到 index 0”
+    /// 也会选中同一个节点，测试无法区分修复是否生效（P2-36）。
     #[test]
     fn hidden_current_leaf_selects_nearest_visible_ancestor() {
         let mut session = yoagent::Session::new();
         let root = session.append(AgentMessage::Llm(Message::user("hello")));
+        let visible = session.append(AgentMessage::Llm(Message::user("second")));
+        session.append(AgentMessage::Extension(ExtensionMessage::new(
+            KIND_SESSION_COST,
+            serde_json::json!({"total": 0.1}),
+        )));
         let anchor = session.append(AgentMessage::Extension(ExtensionMessage::new(
             "session/head_anchor",
             serde_json::json!({}),
         )));
         let selector = TreeSelector::new(session.entries(), Some(anchor), 10);
-        assert_eq!(selector.selected_entry_id().as_deref(), Some(root.as_str()));
+        // 默认过滤后只剩 root、visible；最近可见祖先 visible 位于 index 1。
+        assert_eq!(
+            selector.selected_entry_id().as_deref(),
+            Some(visible.as_str()),
+            "应选中最近可见祖先而非过滤后的第一条（root {root}）"
+        );
+        assert_ne!(selector.selected_entry_id().as_deref(), Some(root.as_str()));
+    }
+
+    /// P3-46：环形 parent 链不能挂死（回溯带 visited 集合）。
+    #[test]
+    fn cyclic_parent_chain_terminates() {
+        let mut session = yoagent::Session::new();
+        session.append(AgentMessage::Llm(Message::user("a")));
+        session.append(AgentMessage::Llm(Message::user("b")));
+        let mut entries = session.entries().to_vec();
+        entries[0].parent_id = Some(entries[1].id.clone());
+        entries[1].parent_id = Some(entries[0].id.clone());
+        // 环上的节点都不是 root，flatten 后没有可见条目；关键是构造不死循环。
+        let selector = TreeSelector::new(&entries, Some(entries[1].id.clone()), 10);
+        assert!(selector.selected_entry_id().is_none());
+    }
+
+    /// P3-47：过滤切换按条目 id 重定位；数值 index 会落到别的分支。
+    #[test]
+    fn filter_switch_keeps_selection_identity() {
+        let mut session = yoagent::Session::new();
+        session.append(AgentMessage::Llm(Message::user("root")));
+        for index in 0..4 {
+            session.append(AgentMessage::Extension(ExtensionMessage::new(
+                KIND_SESSION_COST,
+                serde_json::json!({"total": index}),
+            )));
+            session.append(AgentMessage::Llm(Message::user("filler")));
+        }
+        let selected = session.append(AgentMessage::Llm(Message::user("selected")));
+        session.append(AgentMessage::Extension(ExtensionMessage::new(
+            KIND_SESSION_COST,
+            serde_json::json!({"total": 9}),
+        )));
+        let root = session.entries()[0].id.clone();
+        session.seek(&root).unwrap();
+        session.append(AgentMessage::Llm(Message::user("other branch A")));
+        session.append(AgentMessage::Llm(Message::user("other branch B")));
+
+        let mut selector = TreeSelector::new(session.entries(), Some(selected.clone()), 20);
+        assert_eq!(
+            selector.selected_entry_id().as_deref(),
+            Some(selected.as_str())
+        );
+
+        // [全部] 下 selected 位于 index 9；切到 [用户] 后数值 index 会落到
+        // 另一分支的 user，按 id 重定位才仍选中 selected。
+        selector.filter_mode = FilterMode::All;
+        selector.apply_filter();
+        assert_eq!(
+            selector.selected_entry_id().as_deref(),
+            Some(selected.as_str())
+        );
+
+        selector.filter_mode = FilterMode::UserOnly;
+        selector.apply_filter();
+        assert_eq!(
+            selector.selected_entry_id().as_deref(),
+            Some(selected.as_str()),
+            "过滤后必须保留原选中条目身份"
+        );
+        assert_eq!(selector.selected_index, 5);
+    }
+
+    /// P3-48：没有可见祖先时回退第一条，并在状态行提示当前叶不可见。
+    #[test]
+    fn hidden_leaf_without_visible_ancestor_falls_back_with_notice() {
+        let mut session = yoagent::Session::new();
+        let hidden_root = session.append(AgentMessage::Extension(ExtensionMessage::new(
+            KIND_SESSION_COST,
+            serde_json::json!({"total": 0}),
+        )));
+        let visible = session.append(AgentMessage::Llm(Message::user("visible")));
+        session.seek(&hidden_root).unwrap();
+        let anchor = session.append(AgentMessage::Extension(ExtensionMessage::new(
+            "session/head_anchor",
+            serde_json::json!({}),
+        )));
+
+        let mut selector = TreeSelector::new(session.entries(), Some(anchor), 10);
+        assert_eq!(
+            selector.selected_entry_id().as_deref(),
+            Some(visible.as_str())
+        );
+        assert!(selector.hidden_leaf_without_ancestor);
+        let rendered = selector.render(80).join("\n");
+        assert!(rendered.contains("当前叶不可见"), "rendered={rendered}");
     }
 
     /// 可见的当前 leaf 仍按原逻辑选中。
