@@ -192,15 +192,17 @@
 
 > 复核 `af15be8..f4b5bec` 的 17 个提交（召回冻结/预算、PrefixGuard 指纹化、prune-images 分支化、失败轮次裁剪、摘要成本入账、生命周期钩子、文件队列 mutex 化、会话级快照）。验证基线全过（见顶部）。下列问题为本轮新发现，均待修复后才可勾选。文档修正（2026-12-07）：AGENTS.md 与 `arch.md` 中“最坏上界 / 约 10% / `/reload` 重建快照”等不准确保证已按现状改写并标注对应条目号，`memory.rs`/`hooks.rs` 相关注释同步；代码修复时须删除这些 known-gap 标注。
 >
-> 全部解决（2026-12-07）：17 条均已按各自“方案”实现并补回归测试（`prune_*`、`recall_overhead_is_a_strict_token_upper_bound`、`recall_max_chars_is_clamped`、`second_fold_counts_fixed_overhead_in_denominator`、`snapshot_views_share_one_expiry_clock`、`memory_recall_new_at_uses_the_caller_snapshot`、`follow_up_rejection_restores_full_command`、`lifecycle_hook_lifecycle`、`print_prompt_rejection_still_runs_session_end`、`partial_summary_cost_survives_second_segment_failure`、`prune_images_dry_run_uses_write_format_for_unpersisted_session` 等）。P3-42 同时在 print 溢出恢复失败分支把已计费的 summary usage 并入 JSON；P3-38 的启动快照经 `AppConfig.memory_snapshot_at` 传入 TUI，print 则复用 `main` 的 `memory_now`。验证：WSL `/root/rab-target` 下 `cargo fmt/check/clippy/test --workspace --all-targets` 全过（lib 652，全部集成测试通过）。
+> 全部解决（2026-12-07）：17 条均已解决并补回归测试（`prune_*`、`recall_overhead_is_a_strict_token_upper_bound`、`recall_max_chars_is_clamped`、`second_fold_counts_fixed_overhead_in_denominator`、`snapshot_views_share_one_expiry_clock`、`memory_recall_new_at_uses_the_caller_snapshot`、`follow_up_rejection_restores_full_command`、`lifecycle_hook_lifecycle`、`print_prompt_rejection_still_runs_session_end`、`partial_summary_cost_survives_second_segment_failure`、`prune_images_dry_run_uses_write_format_for_unpersisted_session`、`prune_anchor_keeps_branch_across_reopen`、`prune_linear_turn_needs_no_anchor`、`hidden_current_leaf_selects_nearest_visible_ancestor` 等）。P3-42 同时在 print 溢出恢复失败分支把已计费的 summary usage 并入 JSON；P3-38 的启动快照经 `AppConfig.memory_snapshot_at` 传入 TUI，print 则复用 `main` 的 `memory_now`。验证：WSL `/root/rab-target` 下 `cargo fmt/check/clippy/test --workspace --all-targets` 全过（lib 656，全部集成测试通过）。
 
 ### P1（功能失效 / 数据正确性）
 
 - [x] **P1-26** `/reload` 重建的召回快照到不了运行中的 provider：reload 分支只替换 `App.memory_recall`（`command_handlers.rs:340`），不丢弃现有 agent；而 provider 的快照在构建时克隆注入（`agent.rs:212,227`），`start_agent_loop` 复用现有 agent 只改 thinking level，`refresh_agent_config` 只推 system prompt/tools。已运行过一轮后改 `memoryRecallLimit: 0` 再 `/reload`，后续每轮仍注入旧快照（含已禁用状态），而会话侧开销计数已按 0 计算，索引与召回视图分叉，直到模型切换/新会话/切会话重建 agent。
   方案：reload 分支在 `refresh_memory_recall()` 后丢弃 agent（`app.agent = None`，注意流式中复用语义，与模型切换一致）；或给 provider 增加召回快照 setter 并同步 live agent。补回归测试：运行一轮 → 改设置 → `/reload` → 下一请求不再含旧召回块。
+  已实现（2026-12-07）：`/reload` 设置 `pending_agent_rebuild`，主循环在**非流式**回合丢弃旧 agent（保留已入队 steer/follow-up），下一回合按新快照重建；`reload_rebuild_waits_for_idle` 覆盖等待条件。
 - [x] **P1-27** `prune_orphan_user_message` 重建后 head 落到最后一条保留条目而非失败轮次的前驱：`from_jsonl` 把 head 置为 JSONL 最后一行（`session.rs:937-943`），裁剪没有 seek 回 `branch[user_index - 1]`。场景：主分支对话 → 在早期消息分叉出另一支（其条目先于失败轮次写入）→ 回主分支产生失败轮次 → 裁剪后 head 变成另一支的末条，当前上下文复活废弃分支并丢掉主分支前驱，后续追加（重试 user、模型变更、压缩条目）全部挂错分支。对照 `prune_images` 在 `session.rs:189-194` 写盘前正确 seek。
   方案：保留 `user_index > 0` 时的 `branch[user_index - 1].id`，`from_jsonl` 成功后先 `seek(predecessor)` 再赋值，seek 失败返回 false 保持原会话；补“无关分支在前、失败轮次在后”的回归测试（现有 off-branch 测试只覆盖失败轮次自身后代，末条恰好是正确前驱）。
   残余边界（2026-12-07）：若失败 user 本身就是分支根（`user_index == 0`），且会话里还保留其它根分支，yoagent 没有“把 head 置空”的公开 API；当前实现只能保留最后一条 kept 条目为 head，无法回到空分支。该形态需要 import 或手工多根 JSONL，正常 UI 流程不产生；未修改 yoagent。
+  补充修复（2026-12-07）：`seek` 只修内存 head，重启会按 JSONL 最后一行恢复；现在裁剪时只有在过滤后最后一条 kept 不是前驱（通常是其它分支排在后面）时，才在完整克隆树上向前驱追加 `session/head_anchor` 元数据（不进入 LLM 上下文），再过滤被删条目，使锚点成为最后一行、head 随 append 持久化，且锚点 id 不复用被删 id。线性失败轮次不写锚点，避免重复失败累积；树选择器把隐藏的当前 leaf 解析到最近可见祖先。`prune_anchor_keeps_branch_across_reopen` 覆盖 flush→reopen→继续追加，`prune_linear_turn_needs_no_anchor` 覆盖线性路径。上述多根残余仍存在。
 
 ### P2（契约 / 预算 / 一致性）
 
