@@ -359,8 +359,11 @@ The project is a **Cargo workspace** with two crates:
   hook panics (tool before/after, stop gate and lifecycle hooks) are isolated
   per registration; while the TUI owns the terminal the panic hook's terminal
   restore is suppressed for that call, and the payload goes to the hook-warning
-  queue. Rhai user-prompt script errors are fail-open with a stderr warning and
-  a TUI-visible status notice.
+  queue as one line with all control characters replaced by spaces. The queue
+  is drained at turn end and once more after the terminal is restored on quit.
+  Rhai user-prompt script errors are fail-open with a stderr warning and a
+  TUI-visible status notice; returning `()` or any map (`#{}`, `#{ block:
+  false }`) passes.
 
 - **Pluggable operations** — every built-in tool (read, write, edit, bash,
   grep, find, ls) delegates filesystem/shell operations through a trait
@@ -380,6 +383,26 @@ The project is a **Cargo workspace** with two crates:
   is created per turn (new agent loop per user message), using yoagent's
   native `follow_up()` for mid-turn message queuing, `steer()` for
   turn-level message injection.
+
+- **Loop policies** — `src/agent/loop_policy.rs` maps the `agent` settings
+  block (`maxTurns`, `maxTotalTokens`, `maxDurationSeconds`) to yoagent
+  `ExecutionLimits`; the default is 256 model rounds, with `0` meaning
+  unlimited. It also owns `StationarityGuard`: identical consecutive read-only
+  calls are nudged on the third repeat and hard-stopped on the fifth, while
+  side-effecting tools reset the streak. This is loop protection, not a
+  permission layer. TUI and print mode install the same guard/middleware.
+  `CodingTurnState` in the same module tracks read/edited files and
+  verification commands per user turn; unread overwrites and missing
+  verification produce soft status notices only (`agent.verifyReminder`),
+  never tool blocks.
+
+- **Final-answer recovery** — `src/agent/recovery.rs` classifies the last
+  assistant message: no visible text/tool call (e.g. DeepSeek reasoning-only)
+  or `StopReason::Length`. It appends an ephemeral synthetic user prompt marked
+  `[rab-recovery]`, retries at most twice per kind, and surfaces a Chinese error
+  when the budget is exhausted. The prompt is append-only for the provider but
+  is never persisted or displayed; provider errors, overflow and tool-use turns
+  are excluded, and recovery suppresses the stop gate for that turn.
 
 - **Types from yoagent** — `AgentMessage`, `Message`, `Content`, `AgentTool`,
   `AgentEvent`, `StreamDelta`, `ExtensionMessage`, `ToolResult` are all
@@ -750,7 +773,10 @@ skipped, so messages folded by an earlier summary are not replayed.
 
 Any compaction attempt first prunes an orphan failed turn; failed-turn pruning
 skips all trailing `session/*` entries, including a `session/compaction` added
-after the failure, before locating the error assistant.
+after the failure, before locating the error assistant. If the skipped tail
+contains a `session/branch_summary` and the last conversation entry is a user
+message, that user is a deliberate branch target (not an orphan), so pruning is
+skipped and the paid summary is preserved.
 
 Compaction calls are not cancellable mid-request (the former abort API was
 removed); a failure leaves the previous session state intact and is surfaced to

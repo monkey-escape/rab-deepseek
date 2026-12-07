@@ -18,7 +18,8 @@
 - `cargo fmt --all`：通过（2026-12-07，PASS7 残余修复）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 678（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 2、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS10 修复后）
+- `cargo test --workspace`：lib 695（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 5、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS12 Phase 2 完成后）
+- PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20），无实现改动。
 
 ---
 
@@ -388,7 +389,134 @@
 
 - [x] **P3-55** 分支切换后部分 UI 仍按“全部条目”统计：footer 的 context% 取 `get_entries()` 中最后一条 assistant（可能是刚放弃的分支），model/thinking 也取最后一个变更条目；`/copy` 的 `CopyLastMessage` 同样从全部条目倒序找 assistant。切到旧分支但尚未追加新消息时，footer 与复制结果会指向错误分支。
   方案：这些“当前状态”读取改用 `get_branch(None)`；成本/token 累计若希望保留文件级总账，明确区分并注明。
-  已解决（2026-12-07）：footer 的 context%/最新缓存命中率/thinking 与 `FooterDataProvider` 的模型变更改读 `get_branch(None)`；`/copy` 的最后 assistant 同样取当前分支；成本/token 累计保持文件级总账不变。回归测试 `model_refresh_uses_the_current_branch`。
+  已解决（2026-12-07）：footer 的 context%/最新缓存命中率与 `FooterDataProvider` 的模型变更改读 `get_branch(None)`；`/copy` 的最后 assistant 同样取当前分支；成本/token 累计保持文件级总账不变。回归测试 `model_refresh_uses_the_current_branch`。
+  后续修正（P3-62）：model/thinking 是全局运行时状态，不随分支回退；相关读取已从会话条目移到 `Footer::set_active_model` / `set_thinking_level`，context%/缓存命中率仍按当前分支。`model_refresh_uses_the_current_branch` 已随 `FooterDataProvider` 的模型扫描一并移除。
+
+## 第十轮（2026-12-07，PASS11 OCR 审查）
+
+> 使用 Alibaba Open Code Review（`ocr` v1.14.9，`deepseek` provider + `deepseek-flash`）审查 `055d8cc..9bc7ada`。三轮合并覆盖 11/19 个文件（其余因 provider 响应中断/预算耗尽未完成），共 13 条不同意见；修复 10 条，微优化与测试竞态 3 条经复核不成立或收益不足（→ D-18）。修复顺序：分支裁剪 → Rhai/panic → provider/print/API 守卫 → UI 告警。
+
+### P1（数据正确性）
+
+- [x] **P1-30** 切到 user 节点后的分支摘要会被孤儿裁剪误删：P2-40 把所有尾部 `session/*` 当作元数据跳过；`set_branch` 在 seek 到 user 后追加 `session/branch_summary`，下一回合开始或压缩前的 `prune_orphan_user_message` 会跳过摘要、把该 user 当成失败回合，从它起删除 user 与已付费摘要。
+  证据（OCR）：`session.rs` 的尾部跳过逻辑；布局 `... user_id -> branch_summary` 由 `AgentSession::set_branch` 直接产生。
+  方案：尾部扫描记录是否跳过 `branch_summary`；若最后非元数据条目是 user 且尾部含 `branch_summary`，判定为分支目标并跳过裁剪；error assistant 仍按失败回合裁剪。
+  已解决（2026-12-07）：`prune_orphan_user_message` 按上述规则区分分支目标与失败回合；回归测试 `prune_keeps_branch_target_before_trailing_summary` 断言 user 与摘要都保留；AGENTS/arch 同步契约。
+
+### P2（功能 / 健壮性）
+
+- [x] **P2-42** Rhai user-prompt 钩子的合法 map 返回被误报：`#{}` / `#{ block: false }` 在 map 分支中 `blocked=false` 后落到 `!result.is_unit()`，每次提示都产生“返回值无法识别”告警，而告警内容恰好建议用户返回该形式。
+  已解决（2026-12-07）：map 分支在 `blocked=false` 时直接 `return None`（放行）；只有非 unit/string/map 的类型告警。回归测试 `test_rhai_user_prompt_pass_map_does_not_warn`；AGENTS/arch 补充放行返回值契约。
+
+- [x] **P2-43** panic payload 只把 `\n`/`\r` 换成空格，`\t`、ESC/OSC 等控制字符会原样进入 `status_text`；`theme::apply_style` 会重新输出文本中的转义码，恶意或异常的钩子 panic 可破坏 TUI 显示。
+  已解决（2026-12-07）：`panic_payload_text` 单次遍历把全部 `char::is_control()` 替换为空格，并在截断 200 字符后追加省略号；测试 `panic_payload_text_strips_control_chars`、`panic_payload_text_truncates_after_sanitizing`。
+
+### P3（一致性 / 体验）
+
+- [x] **P3-56** 工具结果的空文本块会产生多余换行：P2-41 的无图片路径拼接所有 `Content::Text`，但未过滤空串；`["", "result"]` 会变成 `"\nresult"`，与图片路径 `content_to_openai` 跳过空文本块的行为不一致。
+  已解决（2026-12-07）：拼接前过滤 `text.is_empty()`；`tool_result_keeps_all_text_blocks` 增加空块断言，输出仍为 `first block\nsecond block`。
+
+- [x] **P3-57** print 模式把自动压缩的 `Err` 结果打印成“自动压缩已跳过”，与实际失败语义不符，也不利于排查 P3-42 的 usage 差异。
+  已解决（2026-12-07）：改为“自动压缩失败：{message}”；`Skipped` 仍不输出。
+
+- [x] **P3-58** `PanicHookSuppression` 是 `pub` 守卫但未标记 `#[must_use]`；调用点若丢弃返回值会立即恢复 panic hook，静默破坏 P2-38 的隔离。
+  已解决（2026-12-07）：给守卫类型加 `#[must_use = "..."]`。
+
+- [x] **P3-59** 树选择器每次过滤/搜索按键都通过 `index_of_entry` 线性扫描 `filtered_indices`，祖先回溯叠加后为 O(n·depth)，大会话搜索可能卡顿。
+  已解决（2026-12-07）：`apply_filter` 重建 `visible_positions: HashMap<entry_id, position>`，`index_of_entry` 改为 O(1)；现有过滤/重定位/隐藏 leaf 测试继续覆盖行为。
+
+- [x] **P3-60** TUI 内 `render_memory_blocks` 用 `eprintln!` 输出记忆加载告警，raw mode 下会被下一次重绘覆盖，用户看不到。
+  已解决（2026-12-07）：告警改走 `tracing::warn!` + `record_hook_warning`，由回合结束的状态栏统一显示。
+
+- [x] **P3-61** 会话结束钩子期间产生的 panic 告警进入队列后，TUI 退出路径不再消费，诊断丢失。
+  已解决（2026-12-07）：退出时在终端恢复后调用 `pending_hook_warnings()` 并写到 stderr；与 P3-60 共用同一队列。
+
+- [x] **P3-62** 分支切换后 footer 的模型显示可能旧值/错误：P3-55 改为只读当前分支的 `session/model_change`，但模型/thinking 变更实际是 app 全局状态，不随分支或会话切换回退。若当前分支没有该条目，footer 保留上一个值；若当前分支只有较旧的条目，则会用旧模型覆盖当前模型；切到旧会话时也会显示该会话的历史模型，而下一请求仍用 `app.model`。
+  已解决（2026-12-07，采用“显示运行时状态”）：footer 的 model/provider/thinking 不再从会话条目推断，改由 `Footer::set_active_model` / `set_thinking_level` 在启动、模型切换、思考切换时直接同步；`FooterDataProvider` 删除模型扫描字段与方法。P3-55 的 context%/缓存命中率仍保持当前分支作用域。回归测试 `refresh_keeps_runtime_model_and_thinking` 验证刷新统计不会覆盖运行时模型/思考。
+
+---
+
+## 第十一轮（2026-12-07，PASS12 编码 loop 特化规划）
+
+> 背景：PASS11 后对比了 Strix、Reasonix、grok-build 的 agent loop。结论已记录为 D-19：**保留 yoagent 作为薄内核，在 rab 侧新增 CodingTurnPolicy，不整体替换 loop**。Phase 1 的 loop 健壮性与 Phase 2 的 L-1/L-2 已完成；Phase 3 的 L-3 已评估，结论为暂缓（→ D-20）。
+>
+> 编码特化的判断标准：plan → edit → verify → repair 闭环是否稳定；DeepSeek 前缀缓存是否保持 append-only；长会话 compaction 是否不丢上下文；中文状态/错误是否可解释。
+
+### 已确认的 loop 缺陷 / 风险
+
+- [x] **P2-44** DeepSeek reasoning-only / 空最终答复不恢复：`events.rs` 在 `AgentEnd` 检测到没有可见文本/工具调用时只显示“模型返回了空响应”，没有重试或可见最终答复恢复。DeepSeek 可能返回 `reasoning_content` 而没有 `content`，用户看到的是一条空回复。
+  证据：`src/agent/ui/app/events.rs:303-320`（只检测、不恢复）；`openai_compat.rs` 已正确处理 `reasoning_content` 重放，但没有空答复恢复。空响应与 stop gate 的关系另见 P3-65。
+  方案：在回合结束策略中识别“无可见最终答复”（无 Text、无 ToolCall、非 provider error/overflow），追加一条合成恢复消息并重新进入循环；最多 2–3 次；耗尽后以明确错误结束。合成消息必须 append-only，不重写历史；TUI 与 print 共用同一策略，print 失败走 `--json` 错误契约；持久化/UI 展示语义在实现前单独定稿。
+  已解决（2026-12-07）：新增 `src/agent/recovery.rs`，TUI 与 print mode 共用 `detect_final_issue`/`RecoveryState`；空答复最多 2 次恢复，合成消息带 `[rab-recovery]` 标记、仅存在于当前请求、不写入 session 也不显示。print 集成测试 `empty_final_recovers_with_visible_answer`、`empty_final_stops_after_recovery_budget` 覆盖成功与预算耗尽。
+
+- [x] **P2-45** `StopReason::Length` 被当作正常结束：provider 把 `finish_reason=length` 映射为 `StopReason::Length`，但事件层/loop 没有专门处理；只要 assistant 有文本，就按普通最终答复结束（或触发 stop gate），用户不知道代码/回答被截断。
+  证据：`src/provider/openai_compat.rs:584`；`events.rs` 只按 `ToolUse`/错误/空内容分类，没有 `Length` 分支。
+  方案：对 `Length` 且无工具调用的文本回合追加一次“继续未完成回答”的合成消息，最多 1–2 次；TUI 状态栏与 print 输出都标注“已续写/仍被截断”；仍为 `Length` 时明确报错。保持 append-only，不与空答复恢复重复触发。
+  已解决（2026-12-07）：同一 `RecoveryState` 对 Length 独立计 2 次；TUI 状态“模型输出被截断，正在续写…”，print 输出同名状态；预算耗尽以中文错误结束。print 集成测试 `length_final_recovers_with_continuation` 覆盖“部分文本 + 续写”两段保留。
+
+- [x] **P3-63** 主 loop 没有实际预算上限：TUI 与 print 模式都设置 `max_turns: usize::MAX`、`max_total_tokens: usize::MAX`、`max_duration: u64::MAX`；模型连续调用工具时可能长时间运行/产生不可控费用。
+  证据：`src/agent/ui/app/agent.rs:270-274`、`src/cli/print_mode.rs:199-203`；摘要压缩仍使用独立的 `max_turns=1`，不受影响。
+  方案：增加 `agent.maxTurns`（默认 256，`0` 表示不限制）及可选的 `maxDurationSeconds`/`maxTotalTokens` 设置；TUI 状态栏与 print `--json` 都报告停止原因。默认值在实现前确认，避免破坏合法长任务。
+  已解决（2026-12-07）：新增 `src/agent/loop_policy.rs` 的 `LoopLimits::from_settings`，TUI 从 `app.settings`、print 从 `AgentSession::loop_limits` 使用同一映射；设置解析/默认值测试覆盖 `maxTurns/maxTotalTokens/maxDurationSeconds` 与 `0=unlimited`。摘要压缩的固定限制不变。
+
+- [x] **P3-64** 缺少重复工具调用/无进展守卫：连续相同 `tool + 参数`（例如反复 `read`/`grep` 同一路径）不会被识别；模型可能在原地打转并持续消耗上下文。当前只有扩展 stop gate，且它面向“要求继续”，不是无进展检测。
+  证据：全仓无 stationarity/repeated-tool/no-progress 逻辑；只有 `stop_hooks` 扩展点。
+  方案：每回合记录 `(tool_name, normalized_args)` 指纹；连续 3 次相同调用注入一次提醒，连续 5 次停止本轮并报告；v2 再考虑结果哈希/无副作用调用。守卫只做自动保护，不是权限层，不改变 `bash` 按命令执行的约定。
+  已解决（2026-12-07）：新增 `StationarityGuard` 并作为 yoagent tool middleware 安装到 TUI/print 主 Agent；只对只读导航工具计数，第 3 次返回 Deny 提醒、第 5 次由 `before_turn` 停止；`bash/edit/write` 等副作用工具重置连击。单元测试覆盖 nudge/hard-stop 与不同参数/工具重置；TUI/print 状态与错误使用同一 `stop_reason`。
+
+- [x] **P3-65** 空响应的 stop gate 契约不一致：`events.rs` 的注释称“用户主动停止、供应商错误、空响应时不触发” stop gate，但实际只有用户主动停止路径设置 `suppress_stop_gate`（`:242`）；空响应分支没有设置，stop hooks 仍会收到空的 `last_assistant_text` 并可能要求继续。
+  证据：`src/agent/ui/app/events.rs:242`、`:303-324`；空响应分支只 `break`，未设置 `suppress_stop_gate`。
+  方案：先定契约——空响应恢复（P2-44）期间应抑制 stop gate，避免验证钩子把空答复当成“可继续”；恢复失败后是否允许 stop gate 再介入需明确。实现时让注释与代码一致，并补测试。
+  已解决（2026-12-07）：`recovery::stop_gate_allowed(recovery_requested, suppressed, had_error)` 统一 TUI/print 判断；空答复/长度恢复及预算耗尽均跳过 stop gate，注释与行为一致。回归测试 `recovery_suppresses_stop_gate`。
+
+### 功能增强（L 系列，不计入缺陷编号）
+
+- [x] **L-1** 编码回合状态：当前 rab 靠 system prompt 要求“先读再改”，但 loop 没有 `read_files`/`edited_files` 状态。增加内存态 `CodingTurnState`，按用户回合重置；先做软策略：`write` 覆盖未读的既有文件时提示。默认不硬阻断，不引入权限层；验证状态由 L-2 处理。
+  已解决（2026-12-07）：`CodingTurnState` 在 TUI/print 的 `ToolExecutionStart` 记录 read/write/edit；`write` 覆盖已存在且本回合未读的文件时只显示软状态/print 警告；新文件与 read-before-write 不告警。状态在 fresh 用户回合重置，stop gate/溢出/恢复续跑保留。
+  验收：单元测试 `coding_state_warns_on_unread_overwrite` 覆盖未读写、重复写、新文件、读后写；前缀缓存不受影响。
+
+- [x] **L-2** 验证闭环增强：在 L-1 的回合状态上增加 `verification` 跟踪，提供可配置的“编辑后验证提醒/stop gate 建议”，识别 `fmt`/`check`/`clippy`/`test` 等命令；默认软提醒，用户可关闭；是否升级为 stop gate 由后续决策，不默认硬门禁。
+  已解决（2026-12-07）：`CodingTurnState` 记录 bash 中的常见验证命令（cargo/pnpm/npm/yarn/go/make/just + fmt/check/clippy/test/lint/build，以及 pytest/eslint/tsc）；验证结果记录 Passed/Failed，编辑后重置为 NotRun；`agent.verifyReminder`（默认 true）控制回合结束的一次性软提醒，不做硬门禁。单元测试覆盖验证通过/失败、编辑后失效、关闭提醒与命令识别。
+
+- [ ] **L-3** 最小 todo/plan 状态：当前没有持久任务清单，只有 prompt 的“先方案后代码”。评估结论：**暂缓，不实现**（→ D-20）。现有 system prompt 的“先方案后代码”、session tree、compaction 和 stop gate 已覆盖个人交互式编码的大部分计划需求；专用 todo 会增加常驻工具 schema、TUI/分支/压缩语义，收益未验证。触发条件与最小设计见 D-20。
+  验收（若未来实现）：多步任务可读写清单；清单不污染 LLM 前缀（或作为 append-only 用户可见提示）；TUI 有最小展示；不影响单步任务。
+
+### 范围外（本轮明确不做）
+
+- Strix 的自主渗透生命周期、沙箱、多 agent、审批：与个人编码 agent 目标不符。
+- Reasonix 的 evidence ledger、guardian、delivery readiness、plan mode：产品假设过重，且上游已停止维护。
+- grok-build 的 actor/ACP/telemetry/TUI 架构：耦合过深，只借 loop 机制。
+- 自研 loop kernel：会重复 yoagent 已做对的流式/工具/steering/compaction 逻辑，并放大前缀缓存与 session 回归风险。
+
+### 分阶段开发计划
+
+**Phase 0 — 契约与测试夹具（不改变行为）**
+- 明确合成恢复消息的持久化/UI 语义（是否进入 session、是否显示、如何避免被后续 prune 误删）。
+- 增加 mock provider / 循环事件测试夹具，先覆盖空答复、`Length`、重复工具调用、预算停止四类场景。
+- 更新 HANDOVER/AGENTS/arch 的 draft 契约；不勾选任何实现项。
+
+**Phase 1 — loop 健壮性（P2-44 / P2-45 / P3-63 / P3-64 / P3-65）**
+1. [x] 公共 `RecoveryPolicy`、空答复恢复（P2-44）、stop gate 契约（P3-65）。
+2. [x] `Length` 续写（P2-45）。
+3. [x] 接入可配置预算（P3-63），TUI/print 都报告停止原因。
+4. [x] 增加 stationarity 指纹与提醒/停止（P3-64）。
+- 依赖：Phase 0 的合成消息语义与测试夹具（已完成恢复部分）。
+- 验证：mock 集成测试、缓存 `cache shape` 仍为 `Append`、print `--json` 契约、正常回合回归。
+
+**Phase 2 — 编码不变量（L-1 / L-2）— 已完成**
+- [x] 在 Phase 1 的回合状态上增加 read/edited/verification 跟踪与软提醒。
+- [x] 先只做状态与提示，不改变工具执行；验证提醒可配置（`agent.verifyReminder`）。
+- 验证：工具事件/状态测试、无前缀重写、TUI 状态与 print 输出。
+
+**Phase 3 — 任务结构（L-3）：评估完成，暂缓**
+- [x] 评估最小 todo/plan 的收益与成本；结论为暂缓（→ D-20）。
+- 未实现；若未来出现明确的计划丢失/多步任务需求，再按 D-20 的最小设计重开。
+- 验证（未来）：多步任务、分支切换、压缩后清单保留语义。
+
+**Phase 4 — 收尾**
+- 全量 `fmt/check/clippy/test`、`check-eol.sh`；更新 HANDOVER 勾选与验证基线。
+- 用 `RAB_LOG=debug` 对比改动前后的 `cache shape`/`cache usage`，确认没有引入 `Rewrite`。
+- 未经明确要求不 commit/push。
 
 ---
 

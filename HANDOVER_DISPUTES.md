@@ -81,6 +81,13 @@
 - [x] **D-17** `P3-52`“P3-36 测试硬编码 token 算术会成为误报源”不成立（不作为缺陷）。
   证据：两条测试的 fixture 均为 ASCII，`yoagent::context::message_tokens` 对 user 文本按 `bytes/4 + 4` 计算，结果确定；实际阈值 104/208/312 与 1004/2004 仍满足断言。AGENTS 已把 `bytes/4` 写成历史估算的明确口径，估算器变更属于契约变更，相关测试需要同步复核而不是被视作误报。保留可选重构：用 `estimate_entry_tokens` 反推阈值，降低耦合，但不阻塞。
 
+## 已核实（PASS11 OCR 补充）
+
+- [x] **D-18** OCR 的 3 条低收益/不成立意见（不作为缺陷）。
+  - 工具钩子每次调用构造 `label` 字符串：仅在 panic/日志路径使用，但 `catch_hook_panic` 的签名依赖它；为省一次分配改 API 不划算，且钩子调用本身已有 Arc/JSON 开销。
+  - `test_rhai_user_prompt_unrecognized_return_warns` 与 hooks 测试争用全局告警队列：全仓只有该测试调用 `take_hook_warnings()`，hooks 测试只注册/清除钩子，不会取走告警；断言只要求包含“无法识别”，并发追加不会造成误报。
+  - `prune_orphan_user_message` 的锚点回收 fixpoint：候选只来自当前分支前驱链上的 `session/head_anchor`；长线性会话没有锚点，候选集为空；只有交错分支失败才会产生少量锚点，未观察到实际热点。
+
 ## 已决策（不采纳）
 
 - [x] **D-9** 全屏 / 鼠标 / 滚动条 / ratatui 替换。
@@ -93,3 +100,13 @@
   决策（2026-12-06）：暂不采纳。增量维护成本高；全量注入会每轮改变前缀，触发 DeepSeek 前缀缓存 `Rewrite`。如要做，必须会话启动时生成一次并保持字节稳定。
 - [x] **D-13** 产品化外设：语音输入、Mermaid 渲染、dashboard、telemetry/OTel、自动更新、插件市场。
   决策（2026-12-06）：不采纳。属于 grok-build 的产品化能力，与 rab 精简定位无关。
+
+- [x] **D-19** 编码 loop 底座替换（Strix / Reasonix / grok-build）。
+  决策（2026-12-07，保留 yoagent + rab CodingTurnPolicy）：rab 的主身份是 coding agent（`system_prompt.rs` 明确“只处理编程相关任务，以修改和验证代码为交付物”），因此评价 loop 的标准是 plan→edit→verify→repair 闭环与长上下文/前缀缓存稳定性，而不是多 agent 或渗透扫描。Strix 的 loop 主要是 OpenAI Agents SDK 之上的自主渗透编排（生命周期工具、沙箱、多 agent）；Reasonix 是已停止维护的 Go 产品控制面（evidence/guardian/readiness/plan）；grok-build 的 Rust loop 与 session actor/ACP/TUI 深度耦合。三者整体替换都会把 rab 已有 session tree、compaction、DeepSeek 前缀缓存和中文 TUI 重新接一遍，收益低于风险。
+  采用：yoagent `agent_loop` 作为薄内核；在 rab 侧新增 CodingTurnPolicy，借 Reasonix 的空答复恢复与缓存纪律、grok-build 的 stationarity/length salvage、Strix 的“自主任务需显式生命周期”思想。
+  不采纳：自研 loop kernel；Strix 多 agent/沙箱/审批；Reasonix evidence/guardian/readiness/plan mode；grok-build actor/ACP/telemetry。
+
+- [x] **D-20** 最小 todo/plan 状态（L-3）：暂缓，不实现。
+  决策（2026-12-07）：不为 todo 增加专用工具/面板。现有 system prompt 的“先方案后代码”、session tree、compaction 与 stop gate 已覆盖个人交互式编码的大部分计划需求；专用 todo 会常驻工具 schema、要求 TUI 展示与分支/压缩语义，且没有证据表明计划丢失是当前主要失败模式。Reasonix/grok 的 todo 服务于更长的自主任务，与 rab 的轻量定位不匹配。
+  重开条件：多步任务在 compaction 后反复丢失计划、用户明确提出清单需求，或 stop gate/验证闭环无法覆盖任务状态。
+  未来最小设计：`todo_write`/`todo_read` 只维护 session-backed 清单，作为 append-only 用户可见提示注入，不做 plan mode/审批/硬门禁；TUI 仅显示紧凑清单；需先补分支切换与压缩后的清单语义测试。
