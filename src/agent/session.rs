@@ -220,17 +220,18 @@ fn merge_image_placeholder(content: &mut Vec<serde_json::Value>, index: usize) {
     let is_text =
         |block: &serde_json::Value| block.get("type").and_then(|v| v.as_str()) == Some("text");
 
-    if index > 0 && is_text(&content[index - 1]) {
-        if let Some(serde_json::Value::String(text)) = content[index - 1].get_mut("text") {
-            text.push_str(PLACEHOLDER);
-        }
+    if index > 0
+        && is_text(&content[index - 1])
+        && let Some(serde_json::Value::String(text)) = content[index - 1].get_mut("text")
+    {
+        text.push_str(PLACEHOLDER);
         content.remove(index);
         return;
     }
-    if content.get(index + 1).is_some_and(is_text) {
-        if let Some(serde_json::Value::String(text)) = content[index + 1].get_mut("text") {
-            text.insert_str(0, PLACEHOLDER);
-        }
+    if content.get(index + 1).is_some_and(is_text)
+        && let Some(serde_json::Value::String(text)) = content[index + 1].get_mut("text")
+    {
+        text.insert_str(0, PLACEHOLDER);
         content.remove(index);
         return;
     }
@@ -840,8 +841,10 @@ impl Session {
     /// Two shapes count as an orphan:
     /// - the last conversation entry is a user message (turn cancelled before
     ///   any response), or
-    /// - it is an assistant error message (provider failure) whose preceding
-    ///   conversation entry is the user message.
+    /// - it is an assistant error message (provider failure). The failed turn
+    ///   may contain tool calls/results before the overflow/failure, so prune
+    ///   starts at the **last user message** before it rather than requiring
+    ///   the user to be immediately adjacent.
     ///
     /// Trailing `session/*` metadata (cost, model/thinking/tools changes,
     /// labels), which the event persistence writes after every message, is
@@ -864,31 +867,30 @@ impl Session {
                 return false;
             }
 
-            match &branch[idx - 1].message {
-                AgentMessage::Llm(Message::User { .. }) => branch[idx - 1].id.clone(),
-                AgentMessage::Llm(Message::Assistant {
-                    error_message: Some(_),
-                    ..
-                }) => {
-                    // 跳过错误助手与其之前会话元数据，要求前一条是 user。
-                    let mut prev = idx - 1;
-                    while prev > 0 && is_session_metadata(&branch[prev - 1].message) {
-                        prev -= 1;
-                    }
-                    if prev == 0 {
-                        return false;
-                    }
-                    match &branch[prev - 1].message {
-                        AgentMessage::Llm(Message::User { .. }) => branch[prev - 1].id.clone(),
-                        _ => return false,
-                    }
-                }
-                _ => return false,
+            let prune = matches!(
+                &branch[idx - 1].message,
+                AgentMessage::Llm(Message::User { .. })
+                    | AgentMessage::Llm(Message::Assistant {
+                        error_message: Some(_),
+                        ..
+                    })
+            );
+            if !prune {
+                return false;
+            }
+            // 失败轮次可能已经产生 tool call/result；从该轮最后一个 user
+            // 开始整轮移除，不能要求 user 紧邻错误 assistant。
+            match branch[..idx]
+                .iter()
+                .rposition(|entry| matches!(entry.message, AgentMessage::Llm(Message::User { .. })))
+            {
+                Some(user_index) => branch[user_index].id.clone(),
+                None => return false,
             }
         };
 
         // 删除该 user 及其后的所有分支条目（错误助手、成本元数据等）。
-        let remove_ids: std::collections::HashSet<String> = self
+        let mut remove_ids: std::collections::HashSet<String> = self
             .get_branch(None)
             .into_iter()
             .skip_while(|entry| entry.id != user_id)
@@ -896,6 +898,27 @@ impl Session {
             .collect();
         if remove_ids.is_empty() {
             return false;
+        }
+        // 失败轮次上可能已分叉出其他分支；其 parent 若被删除，重写后的
+        // JSONL 会因未知 parent 无法解析。把被删条目的后代一并移除。
+        loop {
+            let mut added = false;
+            for entry in self.inner.entries() {
+                if remove_ids.contains(&entry.id) {
+                    continue;
+                }
+                if entry
+                    .parent_id
+                    .as_deref()
+                    .is_some_and(|parent| remove_ids.contains(parent))
+                {
+                    remove_ids.insert(entry.id.clone());
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
         }
 
         // Rebuild the session from JSONL, dropping the pruned entries.
@@ -2815,6 +2838,74 @@ mod tests {
         assert!(info.contains("Input: 10"), "info={info}");
         assert!(info.contains("Output: 5"), "info={info}");
         assert!(info.contains("Cache Read: 2"), "info={info}");
+    }
+
+    /// 失败轮次上分叉出的子分支也一并移除，避免重写后出现未知 parent。
+    #[test]
+    fn prune_failed_turn_removes_off_branch_children() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = Session::in_memory(tmp.path());
+        s.append_message(user_msg("one"));
+        s.append_message(asst_msg("ok"));
+        let failed_user = s.append_message(user_msg("failed"));
+        let failed_error = s.append_message(error_msg("context_length_exceeded"));
+        s.set_leaf_id(&failed_user).unwrap();
+        let child = s.append_message(user_msg("child of failed turn"));
+        s.set_leaf_id(&failed_error).unwrap();
+
+        assert!(s.prune_orphan_user_message());
+        assert!(s.get_entry(&child).is_none(), "子分支应随失败轮次移除");
+        let context = s.build_context().messages;
+        assert_eq!(context.len(), 2);
+        assert_eq!(crate::agent::types::message_text(&context[0]), "one");
+    }
+
+    /// 相邻 text 块结构异常（text 非字符串）时不能把图片删得无占位符。
+    #[test]
+    fn placeholder_survives_malformed_neighbor_text() {
+        let mut content = vec![
+            serde_json::json!({"type": "text", "text": 42}),
+            serde_json::json!({"type": "image", "data": "QUJD", "mimeType": "image/png"}),
+        ];
+        merge_image_placeholder(&mut content, 1);
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(content[1]["text"], "[图片已清理]");
+    }
+
+    /// 失败轮次已经产生 tool call/result 时，仍要从该轮 user 起整轮裁剪。
+    #[test]
+    fn prune_failed_turn_after_tool_calls() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = Session::in_memory(tmp.path());
+        s.append_message(user_msg("read the big file"));
+        s.append_message(AgentMessage::Llm(
+            Message::assistant(
+                vec![Content::tool_call(
+                    "call-1".to_string(),
+                    "read".to_string(),
+                    serde_json::json!({"path": "big.txt"}),
+                )],
+                yoagent::types::StopReason::ToolUse,
+                "test-model",
+                "test-provider",
+                yoagent::types::Usage::default(),
+            )
+            .with_timestamp(yoagent::types::now_ms()),
+        ));
+        s.append_message(AgentMessage::Llm(Message::ToolResult {
+            tool_call_id: "call-1".to_string(),
+            tool_name: "read".to_string(),
+            content: vec![Content::Text {
+                text: "huge output".to_string(),
+            }],
+            is_error: false,
+            timestamp: yoagent::types::now_ms(),
+        }));
+        s.append_message(error_msg("context_length_exceeded"));
+
+        assert!(s.prune_orphan_user_message());
+        assert!(s.build_context().messages.is_empty());
     }
 
     /// 只有 user（回合在响应前被取消）时也能裁剪。
