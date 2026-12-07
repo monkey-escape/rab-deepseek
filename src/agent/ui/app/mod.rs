@@ -12,6 +12,7 @@
 //! - [`chat`]      — Chat rendering utilities
 //! - [`command_handlers`] — Slash command dispatch and result handling
 //! - [`agent`]     — Agent lifecycle (submission, creation, compaction)
+//! - [`goal`]      — Bounded goal supervisor wiring
 //! - [`overlays`]  — Overlay openers (model selector, settings, etc.)
 //! - [`app_impl`]  — `App` struct, `AppConfig`, `impl App`, `run()`
 
@@ -19,6 +20,7 @@ pub mod agent;
 pub mod chat;
 pub mod command_handlers;
 pub mod events;
+pub mod goal;
 pub mod handlers;
 pub mod helpers;
 pub mod overlays;

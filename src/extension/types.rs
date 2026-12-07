@@ -371,6 +371,19 @@ pub enum CommandResult {
     FollowUp {
         text: String,
     },
+    /// `/goal start`：解析后的目标与预算覆盖项（默认值由 settings 补齐）。
+    GoalStart {
+        objective: String,
+        verify_command: String,
+        max_iterations: Option<u32>,
+        checkpoint_every: Option<u32>,
+        max_cost_usd: Option<f64>,
+        max_duration_seconds: Option<u64>,
+        verify_timeout_seconds: Option<u64>,
+    },
+    GoalStatus,
+    GoalContinue,
+    GoalStop,
 }
 
 /// A registered slash command.

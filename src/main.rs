@@ -113,6 +113,9 @@ async fn main() -> anyhow::Result<()> {
     if args.json_output && args.message_parts.is_empty() {
         anyhow::bail!("--json requires a message (it only applies to print mode)");
     }
+    if args.goal && args.message_parts.is_empty() {
+        anyhow::bail!("--goal 需要一条目标消息（打印模式）；TUI 请使用 /goal start");
+    }
 
     // Load settings and auth
     let settings = Settings::load(&cwd)?;
@@ -408,6 +411,60 @@ async fn main() -> anyhow::Result<()> {
             });
             anyhow::bail!(msg);
         }
+        let goal = if args.goal {
+            if message.trim_start().starts_with('/') {
+                let msg = "--goal 不能与斜杠命令一起使用。".to_string();
+                if args.json_output {
+                    rab::cli::print_mode::emit_local_json_error(&model, &provider, &msg)?;
+                }
+                anyhow::bail!(msg);
+            }
+            let verify = args.goal_verify.as_deref().unwrap_or("").trim().to_string();
+            if verify.is_empty() {
+                let msg = "--goal 需要 --goal-verify \"<命令>\"。".to_string();
+                if args.json_output {
+                    rab::cli::print_mode::emit_local_json_error(&model, &provider, &msg)?;
+                }
+                anyhow::bail!(msg);
+            }
+            let mut limits = rab::agent::goal::GoalLimits::from_settings(&settings);
+            if let Some(value) = args.goal_max_iterations {
+                limits.max_iterations = value;
+            }
+            if let Some(value) = args.goal_max_duration_seconds {
+                limits.max_duration_seconds = value;
+            }
+            if let Some(value) = args.goal_verify_timeout_seconds {
+                limits.verify_timeout_seconds = value;
+            }
+            if let Some(value) = args.goal_max_cost_usd {
+                if !value.is_finite() || value < 0.0 {
+                    let msg = format!("--goal-max-cost 需要非负有限数字，收到：{value}");
+                    if args.json_output {
+                        rab::cli::print_mode::emit_local_json_error(&model, &provider, &msg)?;
+                    }
+                    anyhow::bail!(msg);
+                }
+                limits.max_cost_usd = (value > 0.0).then_some(value);
+            }
+            if args.goal_checkpoint_every.is_some_and(|value| value != 0) {
+                eprintln!("提示：打印模式忽略 --goal-checkpoint-every（无交互 checkpoint）。");
+            }
+            Some(rab::agent::goal::GoalSpec::from_limits(
+                message.clone(),
+                verify,
+                limits,
+            ))
+        } else {
+            if args.goal_verify.is_some() {
+                let msg = "--goal-verify 需要配合 --goal 使用。".to_string();
+                if args.json_output {
+                    rab::cli::print_mode::emit_local_json_error(&model, &provider, &msg)?;
+                }
+                anyhow::bail!(msg);
+            }
+            None
+        };
         let result = run::run_print(
             message,
             model,
@@ -422,6 +479,7 @@ async fn main() -> anyhow::Result<()> {
             args.json_output,
             args.images,
             memory_now,
+            goal,
         )
         .await;
         rab::extension::run_session_end_hooks(&rab::extension::SessionEndContext {

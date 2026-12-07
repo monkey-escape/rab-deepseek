@@ -233,6 +233,15 @@ pub struct App {
     /// Auto-compact toggle state.
     pub auto_compact: bool,
 
+    /// 有界 goal supervisor（v1 仅内存态，不跨会话/进程持久化）。
+    pub goal: Option<crate::agent::goal::GoalSupervisor>,
+    /// Goal 验证任务的结果接收端（后台执行，避免冻结 TUI）。
+    pub goal_verify_rx: Option<tokio::sync::oneshot::Receiver<crate::agent::goal::VerifyResult>>,
+    /// 下一次 `pending_submit` 是否来自 goal 续跑。
+    pub goal_submission: bool,
+    /// `AgentEnd` 记录的本轮回合结果；主循环确认无其它续跑后交给 goal。
+    pub pending_goal_outcome: Option<crate::agent::goal::TurnOutcome>,
+
     /// Settings reference for persisting toggle changes.
     pub settings: crate::settings::Settings,
 
@@ -615,6 +624,10 @@ impl App {
             memory_recall,
             memory_snapshot_at: config.memory_snapshot_at,
             auto_compact: true,
+            goal: None,
+            goal_verify_rx: None,
+            goal_submission: false,
+            pending_goal_outcome: None,
             status_text: None,
             context_files: context_file_paths.clone(),
             header: Rc::new(RefCell::new(
@@ -774,6 +787,8 @@ impl App {
         self.stop_requested.store(false, Ordering::Relaxed);
         self.stationarity.reset();
         self.coding_state.reset();
+        // goal 状态不跨会话：v1 只保留在当前会话的内存中。
+        crate::agent::ui::app::goal::clear_goal(self);
     }
 
     /// Rebuild chat and agent messages from the current session context.
@@ -1383,6 +1398,11 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
         {
             app.stop_gate_submission = true;
             app.pending_submit = Some(reason);
+            dirty = true;
+        }
+
+        // Goal supervisor：所有其它续跑/压缩都处理完之后，验证或提交下一轮。
+        if super::goal::handle_goal_step(&mut app) {
             dirty = true;
         }
 

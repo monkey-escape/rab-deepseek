@@ -32,6 +32,14 @@ pub struct CliArgs {
     /// Print mode: emit one JSON result object on stdout instead of
     /// streaming plain text.
     pub json_output: bool,
+    /// Print mode: bounded goal supervisor.
+    pub goal: bool,
+    pub goal_verify: Option<String>,
+    pub goal_max_iterations: Option<u32>,
+    pub goal_checkpoint_every: Option<u32>,
+    pub goal_max_cost_usd: Option<f64>,
+    pub goal_max_duration_seconds: Option<u64>,
+    pub goal_verify_timeout_seconds: Option<u64>,
     /// 参数解析错误（未知参数、缺少取值）；调用方应在启动前报告并退出。
     pub cli_errors: Vec<String>,
 }
@@ -77,6 +85,72 @@ pub fn parse_args(args: &[String]) -> CliArgs {
             }
             "--json" => {
                 result.json_output = true;
+            }
+            "--goal" => {
+                result.goal = true;
+            }
+            "--goal-verify" => {
+                i += 1;
+                if i < args.len() {
+                    result.goal_verify = Some(args[i].clone());
+                } else {
+                    result.cli_errors.push("参数 --goal-verify 缺少取值".into());
+                }
+            }
+            "--goal-max-iterations" => {
+                i += 1;
+                if let Some(raw) = args.get(i) {
+                    result.goal_max_iterations =
+                        parse_cli_number(raw, "--goal-max-iterations", &mut result.cli_errors);
+                } else {
+                    result
+                        .cli_errors
+                        .push("参数 --goal-max-iterations 缺少取值".into());
+                }
+            }
+            "--goal-checkpoint-every" => {
+                i += 1;
+                if let Some(raw) = args.get(i) {
+                    result.goal_checkpoint_every =
+                        parse_cli_number(raw, "--goal-checkpoint-every", &mut result.cli_errors);
+                } else {
+                    result
+                        .cli_errors
+                        .push("参数 --goal-checkpoint-every 缺少取值".into());
+                }
+            }
+            "--goal-max-cost" => {
+                i += 1;
+                if let Some(raw) = args.get(i) {
+                    result.goal_max_cost_usd =
+                        parse_cli_number(raw, "--goal-max-cost", &mut result.cli_errors);
+                } else {
+                    result
+                        .cli_errors
+                        .push("参数 --goal-max-cost 缺少取值".into());
+                }
+            }
+            "--goal-max-duration" => {
+                i += 1;
+                if let Some(raw) = args.get(i) {
+                    result.goal_max_duration_seconds =
+                        parse_cli_number(raw, "--goal-max-duration", &mut result.cli_errors);
+                } else {
+                    result
+                        .cli_errors
+                        .push("参数 --goal-max-duration 缺少取值".into());
+                }
+            }
+            "--goal-verify-timeout" => {
+                i += 1;
+                if let Some(raw) = args.get(i) {
+                    result.goal_verify_timeout_seconds =
+                        parse_cli_number(raw, "--goal-verify-timeout", &mut result.cli_errors);
+                } else {
+                    result
+                        .cli_errors
+                        .push("参数 --goal-verify-timeout 缺少取值".into());
+                }
             }
             "--help" | "-h" => {
                 print_help();
@@ -187,6 +261,19 @@ pub fn parse_args(args: &[String]) -> CliArgs {
 }
 
 /// Print usage information and supported flags.
+fn parse_cli_number<T>(raw: &str, name: &str, errors: &mut Vec<String>) -> Option<T>
+where
+    T: std::str::FromStr,
+{
+    match raw.parse::<T>() {
+        Ok(value) => Some(value),
+        Err(_) => {
+            errors.push(format!("参数 {name} 取值无效：{raw}"));
+            None
+        }
+    }
+}
+
 pub fn print_help() {
     let help = r#"rab — 轻量、可扩展的 Rust 编码代理。
 
@@ -204,6 +291,13 @@ pub fn print_help() {
                                PNG/JPEG/GIF/WebP）
   --json                       打印模式：在 stdout 输出单个 JSON 结果对象
                                （文本、思考、用量、工具调用、停止原因）
+  --goal                       打印模式：启用有界目标自驱（需 --goal-verify）
+  --goal-verify <命令>         完成判定命令；退出码 0 才算完成
+  --goal-max-iterations <n>    最大轮数（默认 20，上限 50）
+  --goal-checkpoint-every <n>  TUI 每 N 轮暂停；打印模式忽略
+  --goal-max-cost <USD>        单目标费用上限（0=不限）
+  --goal-max-duration <秒>     单目标总时长（0=不限）
+  --goal-verify-timeout <秒>   单次验证超时（默认 900）
   -c, --continue               继续最近的会话
   -r, --resume                 选择要恢复的会话
   --session <路径|id>          使用指定会话文件或部分 UUID
@@ -231,6 +325,8 @@ pub fn print_help() {
   rab --model deepseek-v4-pro "修复这个问题"  指定模型
   rab --thinking low "修复这个问题"  最快、最省钱的 DeepSeek 档位
   rab --json "总结 README"      面向脚本/CI 的结构化结果
+  rab --goal --goal-verify "cargo test" "修复测试"
+                               有界自驱到验证命令通过（默认最多 20 轮）
   rab -i screenshot.png "这个报错什么意思？"
                                给打印模式提示附加图片
   rab --image a.png,b.png "对比这两张图"
@@ -430,6 +526,53 @@ mod tests {
         let args = parse_args(&["--json".into(), "hi".into()]);
         assert!(args.json_output);
         assert_eq!(args.message_parts, vec!["hi"]);
+    }
+
+    #[test]
+    fn parse_args_goal_flags() {
+        let args = parse_args(&[
+            "--goal".into(),
+            "--goal-verify".into(),
+            "cargo test".into(),
+            "--goal-max-iterations".into(),
+            "5".into(),
+            "--goal-checkpoint-every".into(),
+            "0".into(),
+            "--goal-max-cost".into(),
+            "2.5".into(),
+            "--goal-max-duration".into(),
+            "60".into(),
+            "--goal-verify-timeout".into(),
+            "30".into(),
+            "修复".into(),
+        ]);
+        assert!(args.goal);
+        assert_eq!(args.goal_verify.as_deref(), Some("cargo test"));
+        assert_eq!(args.goal_max_iterations, Some(5));
+        assert_eq!(args.goal_checkpoint_every, Some(0));
+        assert_eq!(args.goal_max_cost_usd, Some(2.5));
+        assert_eq!(args.goal_max_duration_seconds, Some(60));
+        assert_eq!(args.goal_verify_timeout_seconds, Some(30));
+        assert_eq!(args.message_parts, vec!["修复"]);
+        assert!(args.cli_errors.is_empty());
+    }
+
+    #[test]
+    fn parse_args_goal_invalid_number_reports_error() {
+        let args = parse_args(&[
+            "--goal".into(),
+            "--goal-max-iterations".into(),
+            "abc".into(),
+            "修复".into(),
+        ]);
+        assert_eq!(args.goal_max_iterations, None);
+        assert!(
+            args.cli_errors
+                .iter()
+                .any(|error| error.contains("--goal-max-iterations")),
+            "{:?}",
+            args.cli_errors
+        );
     }
 
     #[test]

@@ -511,6 +511,7 @@ mod tests {
             max_total_tokens: Some(0),
             max_duration_seconds: Some(30),
             verify_reminder: Some(false),
+            ..Default::default()
         });
         let limits = LoopLimits::from_settings(&settings);
         assert!(!limits.verify_reminder);
@@ -523,6 +524,7 @@ mod tests {
             max_total_tokens: Some(1000),
             max_duration_seconds: Some(0),
             verify_reminder: None,
+            ..Default::default()
         });
         let limits = LoopLimits::from_settings(&settings);
         assert!(limits.verify_reminder);

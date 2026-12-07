@@ -807,6 +807,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             app.pending_compact = Some(custom_instructions);
         }
         CommandResult::Stop => {
+            super::goal::pause_goal(app, "用户请求停止");
             app.stop_requested
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             app.status_text = Some("已请求停止——正在完成当前回合…".into());
@@ -816,6 +817,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                 app.status_text = Some("用法：/follow-up <消息>".into());
                 return;
             }
+            super::goal::pause_goal(app, "检测到用户输入");
             if super::agent::reject_user_prompt(app, &text, &follow_up_editor_text(&text)) {
                 return;
             }
@@ -829,6 +831,12 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             }
 
             app.pending_submit = Some(text);
+        }
+        goal_result @ (CommandResult::GoalStart { .. }
+        | CommandResult::GoalStatus
+        | CommandResult::GoalContinue
+        | CommandResult::GoalStop) => {
+            super::goal::handle_goal_command(app, goal_result);
         }
     }
 }

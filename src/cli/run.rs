@@ -458,6 +458,7 @@ pub async fn run_print(
     json_output: bool,
     image_paths: Vec<String>,
     memory_snapshot_at: chrono::DateTime<chrono::Local>,
+    goal: Option<crate::agent::goal::GoalSpec>,
 ) -> anyhow::Result<()> {
     let provider = resolved
         .as_ref()
@@ -677,6 +678,7 @@ pub async fn run_print(
         json_output,
         memory_recall,
         images,
+        goal,
     )
     .await
 }

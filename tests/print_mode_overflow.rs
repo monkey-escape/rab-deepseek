@@ -243,6 +243,7 @@ async fn overflow_recovery_rebuilds_agent_and_keeps_one_user_copy() {
         true,
         None,
         Vec::new(),
+        None,
     )
     .await
     .expect("压缩后重试应成功");
@@ -364,6 +365,7 @@ async fn partial_summary_cost_survives_second_segment_failure() {
         true,
         None,
         Vec::new(),
+        None,
     )
     .await;
     assert!(result.is_err(), "第二段摘要失败应向上返回错误");
@@ -407,6 +409,7 @@ async fn empty_final_recovers_with_visible_answer() {
         true,
         None,
         Vec::new(),
+        None,
     )
     .await
     .expect("空答复恢复后应成功");
@@ -458,6 +461,7 @@ async fn length_final_recovers_with_continuation() {
         true,
         None,
         Vec::new(),
+        None,
     )
     .await
     .expect("长度截断恢复后应成功");
@@ -512,6 +516,7 @@ async fn empty_final_stops_after_recovery_budget() {
         true,
         None,
         Vec::new(),
+        None,
     )
     .await;
     assert!(result.is_err(), "恢复预算耗尽后应返回错误");

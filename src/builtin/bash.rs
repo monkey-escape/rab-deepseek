@@ -91,9 +91,9 @@ const EXIT_STDIO_GRACE_MS: u64 = 100;
 // ── Shell resolution (matching pi's getShellConfig) ──────────────
 
 /// Shell configuration: which shell binary to use and how to pass commands.
-struct ShellConfig {
-    shell: String,
-    args: Vec<String>,
+pub(crate) struct ShellConfig {
+    pub(crate) shell: String,
+    pub(crate) args: Vec<String>,
 }
 
 /// Resolve the shell to use for command execution (Linux/zsh specialized).
@@ -101,7 +101,7 @@ struct ShellConfig {
 /// 1. User-specified shell_path (from BashTool.shell_path)
 /// 2. `zsh` on PATH (via `which zsh`)
 /// 3. Fallback to plain `zsh` (spawn error surfaces if zsh is absent)
-fn resolve_shell(shell_path: Option<&str>) -> ShellConfig {
+pub(crate) fn resolve_shell(shell_path: Option<&str>) -> ShellConfig {
     if let Some(path) = shell_path {
         return ShellConfig {
             shell: path.to_string(),

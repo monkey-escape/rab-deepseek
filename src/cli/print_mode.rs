@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::time::Instant;
 
+use crate::agent::goal::{GoalAction, GoalReport, GoalSpec, GoalSupervisor, TurnOutcome};
+use crate::agent::goal_runner::run_verification;
 use crate::provider::compat::RabOpenAiCompat;
 use yoagent::types::{AgentMessage, AgentTool, Message, Usage};
 
@@ -27,6 +29,7 @@ struct JsonReport {
     stop_reason: Option<serde_json::Value>,
     error: Option<String>,
     rejected: Vec<String>,
+    goal: Option<GoalReport>,
 }
 
 /// 自动压缩收尾结果（仅用于决定 print 模式提示文案）。
@@ -79,7 +82,7 @@ impl JsonReport {
     }
 
     fn to_json(&self, duration_ms: u64) -> serde_json::Value {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "ok": self.error.is_none(),
             "model": self.model,
             "provider": self.provider,
@@ -107,7 +110,12 @@ impl JsonReport {
             "durationMs": duration_ms,
             "error": self.error,
             "rejected": self.rejected,
-        })
+        });
+        // 非 goal 模式的 JSON 形状保持不变；只有启用 goal 时才附加字段。
+        if let Some(goal) = &self.goal {
+            value["goal"] = serde_json::to_value(goal).unwrap_or(serde_json::Value::Null);
+        }
+        value
     }
 }
 
@@ -167,6 +175,7 @@ pub async fn run_print_mode(
     json_output: bool,
     memory_recall: Option<crate::provider::openai_compat::MemoryRecall>,
     images: Vec<crate::util::image::ImageAttachment>,
+    goal: Option<GoalSpec>,
 ) -> anyhow::Result<()> {
     use yoagent::provider::model::ApiProtocol;
 
@@ -211,6 +220,15 @@ pub async fn run_print_mode(
         });
 
     let (yo_tx, mut yo_rx) = tokio::sync::mpsc::unbounded_channel();
+    // 有界 goal：print 模式没有交互 checkpoint，强制连续执行到完成/刹车。
+    let mut goal = goal.map(|mut spec| {
+        spec.checkpoint_every = 0;
+        GoalSupervisor::new(spec, agent_session.session().total_cost())
+    });
+    let message = match &goal {
+        Some(supervisor) => supervisor.initial_prompt(),
+        None => message,
+    };
     // One user message carrying text and any attached images; the same message
     // is persisted so later turns and resumed sessions can see the images.
     let user_message = crate::agent::types::user_message_with_images(&message, &images);
@@ -262,6 +280,7 @@ pub async fn run_print_mode(
         (settings.overflow_recovery, settings.overflow_retry_limit)
     };
     let mut overflow_retries: u32 = 0;
+    let mut system_stop_detected = false;
 
     // Process events from yoagent with a timeout.
     'turns: loop {
@@ -562,6 +581,100 @@ pub async fn run_print_mode(
                         }
                     }
 
+                    // 有界 goal：本轮没有 recovery/stop-gate/overflow 续跑时，运行验证并
+                    // 决定下一轮。续跑提示是可见的 user 消息，append-only。
+                    if !continuation_requested && let Some(ref mut supervisor) = goal {
+                        let edited_files = coding_state.edited_count();
+                        coding_state.reset();
+                        let outcome = TurnOutcome {
+                            provider_error: error_reported
+                                && !overflow_detected
+                                && !stationarity_stopped,
+                            context_overflow: overflow_detected,
+                            stationarity_stopped,
+                            user_interrupted: system_stop_detected,
+                            edited_files,
+                        };
+                        let cost = agent_session.session().total_cost();
+                        if let Some(action) = supervisor.on_turn_finished(outcome, cost) {
+                            match action {
+                                GoalAction::Verify => {
+                                    let spec = supervisor.spec().clone();
+                                    eprintln!(
+                                        "{} [goal {}/{}] 验证：{}",
+                                        colored::Colorize::dimmed("↻"),
+                                        supervisor.iterations_done(),
+                                        spec.max_iterations,
+                                        spec.verify_command
+                                    );
+                                    let result = run_verification(
+                                        &spec.verify_command,
+                                        coding_cwd.as_path(),
+                                        spec.verify_timeout(),
+                                    )
+                                    .await;
+                                    match supervisor.on_verification(result, cost) {
+                                        GoalAction::Continue { prompt } => {
+                                            eprintln!(
+                                                "{} [goal {}/{}] 验证未通过，继续…",
+                                                colored::Colorize::dimmed("↻"),
+                                                supervisor.iterations_done(),
+                                                spec.max_iterations
+                                            );
+                                            // 下一轮是新的终点：只保留最终回合的文本，
+                                            // usage/tools 继续累计。
+                                            report.text.clear();
+                                            report.thinking.clear();
+                                            report.stop_reason = None;
+                                            // goal 轮是新的用户回合：恢复/闸门/
+                                            // 重复调用预算与编码状态都重新计。
+                                            recovery =
+                                                crate::agent::recovery::RecoveryState::default();
+                                            gate_continuations = 0;
+                                            stationarity.reset();
+                                            let msg = AgentMessage::Llm(
+                                                crate::agent::types::user_message_with_images(
+                                                    &prompt,
+                                                    &[],
+                                                ),
+                                            );
+                                            let _ = req_tx.send(DriverCommand::Prompt(vec![msg]));
+                                            continuation_requested = true;
+                                        }
+                                        GoalAction::Complete { notice } => {
+                                            eprintln!(
+                                                "{} {}",
+                                                colored::Colorize::green("✓"),
+                                                notice
+                                            );
+                                            report.goal = Some(supervisor.report());
+                                        }
+                                        GoalAction::Stop { reason } => {
+                                            eprintln!("{}{}", colored::Colorize::red("✗ "), reason);
+                                            report.error = Some(reason);
+                                            report.goal = Some(supervisor.report());
+                                        }
+                                        GoalAction::Pause { notice } => {
+                                            // print 模式强制 checkpoint_every=0；
+                                            // 若仍出现暂停，按失败结束，避免无交互悬挂。
+                                            report.error = Some(notice);
+                                            report.goal = Some(supervisor.report());
+                                        }
+                                        GoalAction::Verify => {}
+                                    }
+                                }
+                                GoalAction::Stop { reason } => {
+                                    eprintln!("{}{}", colored::Colorize::red("✗ "), reason);
+                                    report.error = Some(reason);
+                                    report.goal = Some(supervisor.report());
+                                }
+                                GoalAction::Continue { .. }
+                                | GoalAction::Pause { .. }
+                                | GoalAction::Complete { .. } => {}
+                            }
+                        }
+                    }
+
                     // Agent 每轮结束时只发一次 AgentEnd：除停止闸门要求续跑外，
                     // 本轮到此为止。继续等事件只会白等到空闲超时（默认 120 秒）。
                     if !continuation_requested {
@@ -592,6 +705,7 @@ pub async fn run_print_mode(
                             report.error = Some(msg);
                         }
                     } else if crate::agent::types::message_is_system_stop(message) {
+                        system_stop_detected = true;
                         let text = crate::agent::types::message_text(message);
                         eprintln!(
                             "{}{}",

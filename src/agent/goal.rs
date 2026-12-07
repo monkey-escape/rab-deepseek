@@ -1,0 +1,878 @@
+//! 有界 Goal Supervisor：围绕一个目标自动续跑，直到验证命令通过或触发刹车。
+//!
+//! 设计约束：
+//! - 只有显式启动（TUI `/goal start` / print `--goal`）才会运行；
+//! - 完成判定只信用户提供的验证命令退出码，模型自称完成无效；
+//! - 续跑提示由调用方作为**可见、持久化**的 user 消息提交，不使用隐藏注入；
+//! - 所有刹车（轮数/时长/费用/无进展/人工 checkpoint）都在本模块内判定。
+
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_MAX_ITERATIONS: u32 = 20;
+pub const MAX_ITERATIONS_CAP: u32 = 50;
+pub const DEFAULT_CHECKPOINT_EVERY: u32 = 1;
+pub const DEFAULT_MAX_DURATION_SECONDS: u64 = 3600;
+pub const DEFAULT_VERIFY_TIMEOUT_SECONDS: u64 = 900;
+pub const MAX_NO_PROGRESS_ROUNDS: u32 = 2;
+
+/// 续跑提示里保留的验证输出字符数。
+const PROMPT_OUTPUT_CHARS: usize = 1500;
+
+/// 目标与预算配置。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoalSpec {
+    pub objective: String,
+    pub verify_command: String,
+    pub max_iterations: u32,
+    pub checkpoint_every: u32,
+    pub max_cost_usd: Option<f64>,
+    /// `0` = 不限。
+    pub max_duration_seconds: u64,
+    pub verify_timeout_seconds: u64,
+}
+
+impl GoalSpec {
+    /// 从设置默认值与目标文本构造，并做安全 clamp。
+    pub fn from_limits(
+        objective: impl Into<String>,
+        verify: impl Into<String>,
+        limits: GoalLimits,
+    ) -> Self {
+        Self {
+            objective: objective.into().trim().to_string(),
+            verify_command: verify.into().trim().to_string(),
+            max_iterations: limits.max_iterations,
+            checkpoint_every: limits.checkpoint_every,
+            max_cost_usd: limits.max_cost_usd,
+            max_duration_seconds: limits.max_duration_seconds,
+            verify_timeout_seconds: limits.verify_timeout_seconds,
+        }
+        .normalized()
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.max_iterations = if self.max_iterations == 0 {
+            DEFAULT_MAX_ITERATIONS
+        } else {
+            self.max_iterations.min(MAX_ITERATIONS_CAP)
+        };
+        if self.verify_timeout_seconds == 0 {
+            self.verify_timeout_seconds = DEFAULT_VERIFY_TIMEOUT_SECONDS;
+        }
+        self
+    }
+
+    pub fn verify_timeout(&self) -> Duration {
+        Duration::from_secs(self.verify_timeout_seconds)
+    }
+}
+
+/// 从 `agent` 设置解析出的 goal 默认预算；命令/CLI 可覆盖。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoalLimits {
+    pub max_iterations: u32,
+    pub checkpoint_every: u32,
+    pub max_cost_usd: Option<f64>,
+    pub max_duration_seconds: u64,
+    pub verify_timeout_seconds: u64,
+}
+
+impl Default for GoalLimits {
+    fn default() -> Self {
+        Self {
+            max_iterations: DEFAULT_MAX_ITERATIONS,
+            checkpoint_every: DEFAULT_CHECKPOINT_EVERY,
+            max_cost_usd: None,
+            max_duration_seconds: DEFAULT_MAX_DURATION_SECONDS,
+            verify_timeout_seconds: DEFAULT_VERIFY_TIMEOUT_SECONDS,
+        }
+    }
+}
+
+impl GoalLimits {
+    /// `goalMaxIterations=0` 回退默认 20；超过 50 截断到 50。
+    /// `goalCheckpointEvery=0` 表示不设中间 checkpoint。
+    /// `goalMaxCostUsd<=0` 表示不限；`goalMaxDurationSeconds=0` 表示不限。
+    pub fn from_settings(settings: &crate::settings::Settings) -> Self {
+        let config = settings.agent.as_ref();
+        let max_iterations = config
+            .and_then(|config| config.goal_max_iterations)
+            .map(|value| {
+                if value == 0 {
+                    DEFAULT_MAX_ITERATIONS
+                } else {
+                    value.min(MAX_ITERATIONS_CAP)
+                }
+            })
+            .unwrap_or(DEFAULT_MAX_ITERATIONS);
+        let checkpoint_every = config
+            .and_then(|config| config.goal_checkpoint_every)
+            .unwrap_or(DEFAULT_CHECKPOINT_EVERY);
+        let max_cost_usd = config
+            .and_then(|config| config.goal_max_cost_usd)
+            .filter(|value| *value > 0.0);
+        let max_duration_seconds = config
+            .and_then(|config| config.goal_max_duration_seconds)
+            .unwrap_or(DEFAULT_MAX_DURATION_SECONDS);
+        let verify_timeout_seconds = config
+            .and_then(|config| config.goal_verify_timeout_seconds)
+            .map(|value| {
+                if value == 0 {
+                    DEFAULT_VERIFY_TIMEOUT_SECONDS
+                } else {
+                    value
+                }
+            })
+            .unwrap_or(DEFAULT_VERIFY_TIMEOUT_SECONDS);
+        Self {
+            max_iterations,
+            checkpoint_every,
+            max_cost_usd,
+            max_duration_seconds,
+            verify_timeout_seconds,
+        }
+    }
+}
+
+/// 一轮结束后的可见结果（由事件层采集）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnOutcome {
+    pub provider_error: bool,
+    pub context_overflow: bool,
+    pub stationarity_stopped: bool,
+    pub user_interrupted: bool,
+    /// 本轮修改过的文件数（`CodingTurnState::edited_count`）。
+    pub edited_files: usize,
+}
+
+/// 验证命令的一次执行结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyResult {
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub output_tail: String,
+    pub duration: Duration,
+    pub timed_out: bool,
+}
+
+impl VerifyResult {
+    pub fn failure_reason(&self) -> String {
+        if self.timed_out {
+            "验证命令超时".to_string()
+        } else {
+            match self.exit_code {
+                Some(code) => format!("exit {code}"),
+                None => "验证命令被信号终止".to_string(),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalPhase {
+    Running,
+    Verifying,
+    AwaitingCheckpoint,
+    Paused(String),
+    Completed,
+    Stopped(String),
+    Failed(String),
+}
+
+impl GoalPhase {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::Running | Self::Verifying | Self::AwaitingCheckpoint | Self::Paused(_)
+        )
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        !self.is_active()
+    }
+}
+
+/// supervisor 交给调用方的下一步动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoalAction {
+    /// 启动验证命令。
+    Verify,
+    /// 提交下一轮可见 goal prompt。
+    Continue { prompt: String },
+    /// 已到 checkpoint / 被用户暂停，等待 `/goal continue`。
+    Pause { notice: String },
+    /// 验证通过，目标完成。
+    Complete { notice: String },
+    /// 触发刹车，目标停止。
+    Stop { reason: String },
+}
+
+/// `--json` 输出中的 goal 结果。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalReport {
+    pub iterations: u32,
+    pub completed: bool,
+    pub stop_reason: Option<String>,
+    pub last_exit_code: Option<i32>,
+}
+
+/// 单个目标的运行时状态机。
+#[derive(Debug, Clone)]
+pub struct GoalSupervisor {
+    spec: GoalSpec,
+    phase: GoalPhase,
+    iterations_done: u32,
+    started_at: Instant,
+    cost_baseline_usd: f64,
+    last_verify: Option<VerifyResult>,
+    no_progress_rounds: u32,
+    last_edited_files: usize,
+}
+
+impl GoalSupervisor {
+    pub fn new(spec: GoalSpec, cost_baseline_usd: f64) -> Self {
+        Self {
+            spec: spec.normalized(),
+            phase: GoalPhase::Running,
+            iterations_done: 0,
+            started_at: Instant::now(),
+            cost_baseline_usd,
+            last_verify: None,
+            no_progress_rounds: 0,
+            last_edited_files: 0,
+        }
+    }
+
+    pub fn phase(&self) -> &GoalPhase {
+        &self.phase
+    }
+
+    pub fn spec(&self) -> &GoalSpec {
+        &self.spec
+    }
+
+    pub fn iterations_done(&self) -> u32 {
+        self.iterations_done
+    }
+
+    pub fn last_verify(&self) -> Option<&VerifyResult> {
+        self.last_verify.as_ref()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.phase.is_active()
+    }
+
+    /// 首轮可见 prompt。
+    pub fn initial_prompt(&self) -> String {
+        format!(
+            "[goal 1/{}] 目标：{}\n验证命令：{}\n系统会在每轮结束后运行该命令；只有退出码 0 才算完成。不要自行宣布完成。\n请开始执行：阅读相关代码、修改并自行运行必要的验证。",
+            self.spec.max_iterations, self.spec.objective, self.spec.verify_command
+        )
+    }
+
+    /// 一轮真正结束（没有 recovery/stop-gate/overflow 续跑）后调用。
+    ///
+    /// 返回 `None` 表示不再处理（已终止或状态不匹配）。
+    pub fn on_turn_finished(
+        &mut self,
+        outcome: TurnOutcome,
+        _cost_now_usd: f64,
+    ) -> Option<GoalAction> {
+        if self.phase != GoalPhase::Running {
+            return None;
+        }
+        if outcome.provider_error {
+            return Some(self.fail("供应商错误，目标已停止。"));
+        }
+        if outcome.context_overflow {
+            return Some(self.fail("上下文溢出，目标已停止。"));
+        }
+        if outcome.stationarity_stopped {
+            return Some(self.fail("检测到重复工具调用，目标已停止。"));
+        }
+        if outcome.user_interrupted {
+            return Some(self.stop("用户中断，目标已停止。"));
+        }
+        self.iterations_done = self.iterations_done.saturating_add(1);
+        self.last_edited_files = outcome.edited_files;
+        self.phase = GoalPhase::Verifying;
+        Some(GoalAction::Verify)
+    }
+
+    /// 验证命令返回后调用。
+    pub fn on_verification(&mut self, result: VerifyResult, cost_now_usd: f64) -> GoalAction {
+        if self.phase != GoalPhase::Verifying {
+            return self.stop("目标状态不一致，已停止。");
+        }
+        self.last_verify = Some(result.clone());
+        if result.success {
+            self.phase = GoalPhase::Completed;
+            return GoalAction::Complete {
+                notice: format!(
+                    "目标完成：验证命令通过（{}/{} 轮，耗时 {}）。",
+                    self.iterations_done,
+                    self.spec.max_iterations,
+                    format_duration(self.elapsed())
+                ),
+            };
+        }
+
+        // 无进展：验证失败且本轮没有修改任何文件，连续两轮即停。
+        if self.last_edited_files == 0 {
+            self.no_progress_rounds = self.no_progress_rounds.saturating_add(1);
+        } else {
+            self.no_progress_rounds = 0;
+        }
+        if self.no_progress_rounds >= MAX_NO_PROGRESS_ROUNDS {
+            return self.stop(format!(
+                "连续 {} 轮未修改文件且验证失败，目标已停止。",
+                self.no_progress_rounds
+            ));
+        }
+
+        if let Some(reason) = self.budget_stop_reason(cost_now_usd) {
+            return self.stop(reason);
+        }
+
+        if self.checkpoint_due() {
+            self.phase = GoalPhase::AwaitingCheckpoint;
+            return GoalAction::Pause {
+                notice: format!(
+                    "目标第 {}/{} 轮验证未通过（{}）。输入 /goal continue 继续，或 /goal stop 停止。",
+                    self.iterations_done,
+                    self.spec.max_iterations,
+                    result.failure_reason()
+                ),
+            };
+        }
+
+        self.phase = GoalPhase::Running;
+        GoalAction::Continue {
+            prompt: self.continue_prompt(&result),
+        }
+    }
+
+    /// `/goal continue`：从 checkpoint 或用户暂停恢复，提交下一轮。
+    pub fn continue_after_checkpoint(&mut self, cost_now_usd: f64) -> GoalAction {
+        match &self.phase {
+            GoalPhase::AwaitingCheckpoint | GoalPhase::Paused(_) => {}
+            _ => {
+                return GoalAction::Pause {
+                    notice: "当前没有等待确认的目标。".to_string(),
+                };
+            }
+        }
+        if let Some(reason) = self.budget_stop_reason(cost_now_usd) {
+            return self.stop(reason);
+        }
+        if let Some(result) = self.last_verify.clone()
+            && result.success
+        {
+            self.phase = GoalPhase::Completed;
+            return GoalAction::Complete {
+                notice: format!(
+                    "目标完成：验证命令通过（{}/{} 轮）。",
+                    self.iterations_done, self.spec.max_iterations
+                ),
+            };
+        }
+        self.phase = GoalPhase::Running;
+        let prompt = match self.last_verify.clone() {
+            Some(result) => self.continue_prompt(&result),
+            None => format!(
+                "[goal {}/{}] 继续推进目标：{}\n验证命令：{}\n请直接修改/验证；不要只解释，也不要自行宣布完成。",
+                self.iterations_done.saturating_add(1),
+                self.spec.max_iterations,
+                self.spec.objective,
+                self.spec.verify_command
+            ),
+        };
+        GoalAction::Continue { prompt }
+    }
+
+    /// 用户输入 / 中断时暂停；终止态不会被覆盖。
+    pub fn pause(&mut self, reason: impl Into<String>) {
+        // 验证中也可以暂停：调用方会丢弃验证结果接收端，后台任务自行结束。
+        if self.phase.is_active() {
+            self.phase = GoalPhase::Paused(reason.into());
+        }
+    }
+
+    pub fn stop(&mut self, reason: impl Into<String>) -> GoalAction {
+        let reason = reason.into();
+        self.phase = GoalPhase::Stopped(reason.clone());
+        GoalAction::Stop { reason }
+    }
+
+    pub fn fail(&mut self, reason: impl Into<String>) -> GoalAction {
+        let reason = reason.into();
+        self.phase = GoalPhase::Failed(reason.clone());
+        GoalAction::Stop { reason }
+    }
+
+    /// `/goal status` 的多行中文摘要。
+    pub fn status_text(&self) -> String {
+        let mut text = format!(
+            "目标：{}\n验证命令：{}\n状态：{}\n轮次：{}/{}",
+            self.spec.objective,
+            self.spec.verify_command,
+            self.phase_text(),
+            self.iterations_done,
+            self.spec.max_iterations
+        );
+        if let Some(result) = &self.last_verify {
+            text.push_str(&format!(
+                "\n最近验证：{}（{}）",
+                result.failure_reason(),
+                format_duration(result.duration)
+            ));
+        }
+        text
+    }
+
+    /// footer 常驻的短状态。
+    pub fn footer_status(&self) -> String {
+        match &self.phase {
+            GoalPhase::Running => {
+                format!("goal {}/{}", self.iterations_done, self.spec.max_iterations)
+            }
+            GoalPhase::Verifying => format!(
+                "goal {}/{} 验证中",
+                self.iterations_done, self.spec.max_iterations
+            ),
+            GoalPhase::AwaitingCheckpoint | GoalPhase::Paused(_) => format!(
+                "goal {}/{} 待确认",
+                self.iterations_done, self.spec.max_iterations
+            ),
+            GoalPhase::Completed => "goal 完成".to_string(),
+            GoalPhase::Stopped(_) => "goal 已停止".to_string(),
+            GoalPhase::Failed(_) => "goal 失败".to_string(),
+        }
+    }
+
+    /// `--json` 使用的结构化结果。
+    pub fn report(&self) -> GoalReport {
+        GoalReport {
+            iterations: self.iterations_done,
+            completed: matches!(self.phase, GoalPhase::Completed),
+            stop_reason: match &self.phase {
+                GoalPhase::Stopped(reason) | GoalPhase::Failed(reason) => Some(reason.clone()),
+                _ => None,
+            },
+            last_exit_code: self
+                .last_verify
+                .as_ref()
+                .and_then(|result| result.exit_code),
+        }
+    }
+
+    fn phase_text(&self) -> String {
+        match &self.phase {
+            GoalPhase::Running => "运行中".to_string(),
+            GoalPhase::Verifying => "验证中".to_string(),
+            GoalPhase::AwaitingCheckpoint => "等待确认".to_string(),
+            GoalPhase::Paused(reason) => format!("已暂停（{reason}）"),
+            GoalPhase::Completed => "已完成".to_string(),
+            GoalPhase::Stopped(reason) => format!("已停止（{reason}）"),
+            GoalPhase::Failed(reason) => format!("失败（{reason}）"),
+        }
+    }
+
+    fn checkpoint_due(&self) -> bool {
+        self.spec.checkpoint_every > 0
+            && self.iterations_done > 0
+            && self
+                .iterations_done
+                .is_multiple_of(self.spec.checkpoint_every)
+    }
+
+    fn budget_stop_reason(&self, cost_now_usd: f64) -> Option<String> {
+        if self.iterations_done >= self.spec.max_iterations {
+            return Some(format!(
+                "达到最大轮数 {}，验证仍未通过，目标已停止。",
+                self.spec.max_iterations
+            ));
+        }
+        if self.spec.max_duration_seconds > 0
+            && self.elapsed().as_secs() >= self.spec.max_duration_seconds
+        {
+            return Some(format!(
+                "目标总时长超过 {} 秒，已停止。",
+                self.spec.max_duration_seconds
+            ));
+        }
+        if let Some(limit) = self.spec.max_cost_usd {
+            let spent = (cost_now_usd - self.cost_baseline_usd).max(0.0);
+            if spent > limit {
+                return Some(format!(
+                    "目标费用 ${spent:.2} 超过上限 ${limit:.2}，已停止。"
+                ));
+            }
+        }
+        None
+    }
+
+    fn continue_prompt(&self, result: &VerifyResult) -> String {
+        let tail = result.output_tail.trim();
+        let tail = if tail.is_empty() {
+            "（无输出）".to_string()
+        } else {
+            let (mut text, truncated) =
+                crate::util::truncate::truncate_chars(tail, PROMPT_OUTPUT_CHARS);
+            if truncated {
+                text.push('…');
+            }
+            text
+        };
+        format!(
+            "[goal {}/{}] 验证未通过（{}）。本轮修改文件数：{}。\n验证输出摘要：\n{}\n继续推进目标：{}\n请直接修改/验证；不要只解释，也不要自行宣布完成。",
+            self.iterations_done.saturating_add(1),
+            self.spec.max_iterations,
+            result.failure_reason(),
+            self.last_edited_files,
+            tail,
+            self.spec.objective
+        )
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.started_at.elapsed()
+    }
+
+    #[cfg(test)]
+    fn backdate(&mut self, duration: Duration) {
+        self.started_at = Instant::now() - duration;
+    }
+}
+
+fn format_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m{}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h{}m", seconds / 3600, (seconds % 3600) / 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(max_iterations: u32, checkpoint_every: u32) -> GoalSpec {
+        GoalSpec {
+            objective: "修复测试".to_string(),
+            verify_command: "cargo test".to_string(),
+            max_iterations,
+            checkpoint_every,
+            max_cost_usd: None,
+            max_duration_seconds: 0,
+            verify_timeout_seconds: DEFAULT_VERIFY_TIMEOUT_SECONDS,
+        }
+        .normalized()
+    }
+
+    fn failure() -> VerifyResult {
+        VerifyResult {
+            success: false,
+            exit_code: Some(1),
+            output_tail: "test failed".to_string(),
+            duration: Duration::from_millis(120),
+            timed_out: false,
+        }
+    }
+
+    fn success() -> VerifyResult {
+        VerifyResult {
+            success: true,
+            exit_code: Some(0),
+            output_tail: "ok".to_string(),
+            duration: Duration::from_millis(80),
+            timed_out: false,
+        }
+    }
+
+    #[test]
+    fn completes_only_when_verification_passes() {
+        let mut goal = GoalSupervisor::new(spec(20, 0), 0.0);
+        let action = goal
+            .on_turn_finished(
+                TurnOutcome {
+                    edited_files: 1,
+                    ..Default::default()
+                },
+                0.0,
+            )
+            .expect("running goal verifies");
+        assert_eq!(action, GoalAction::Verify);
+        assert_eq!(*goal.phase(), GoalPhase::Verifying);
+        assert!(matches!(
+            goal.on_verification(success(), 0.0),
+            GoalAction::Complete { .. }
+        ));
+        assert_eq!(*goal.phase(), GoalPhase::Completed);
+    }
+
+    #[test]
+    fn pauses_at_checkpoint_and_continues() {
+        let mut goal = GoalSupervisor::new(spec(5, 1), 0.0);
+        assert_eq!(
+            goal.on_turn_finished(
+                TurnOutcome {
+                    edited_files: 1,
+                    ..Default::default()
+                },
+                0.0,
+            ),
+            Some(GoalAction::Verify)
+        );
+        let action = goal.on_verification(failure(), 0.0);
+        let GoalAction::Pause { notice } = action else {
+            panic!("expected pause, got {action:?}");
+        };
+        assert!(notice.contains("/goal continue"));
+        assert!(matches!(goal.phase(), GoalPhase::AwaitingCheckpoint));
+        let action = goal.continue_after_checkpoint(0.0);
+        let GoalAction::Continue { prompt } = action else {
+            panic!("expected continue, got {action:?}");
+        };
+        assert!(prompt.contains("[goal 2/5]"));
+        assert_eq!(*goal.phase(), GoalPhase::Running);
+    }
+
+    #[test]
+    fn stops_at_max_iterations() {
+        let mut goal = GoalSupervisor::new(spec(2, 0), 0.0);
+        for _ in 0..2 {
+            assert_eq!(
+                goal.on_turn_finished(
+                    TurnOutcome {
+                        edited_files: 1,
+                        ..Default::default()
+                    },
+                    0.0,
+                ),
+                Some(GoalAction::Verify)
+            );
+            let action = goal.on_verification(failure(), 0.0);
+            if goal.iterations_done() == 2 {
+                assert!(
+                    matches!(&action, GoalAction::Stop { reason } if reason.contains("最大轮数")),
+                    "expected iteration stop, got {action:?}"
+                );
+            } else {
+                assert!(matches!(action, GoalAction::Continue { .. }));
+            }
+        }
+        assert!(matches!(goal.phase(), GoalPhase::Stopped(_)));
+    }
+
+    #[test]
+    fn stops_when_two_failed_rounds_make_no_edits() {
+        let mut goal = GoalSupervisor::new(spec(5, 0), 0.0);
+        assert_eq!(
+            goal.on_turn_finished(
+                TurnOutcome {
+                    edited_files: 0,
+                    ..Default::default()
+                },
+                0.0,
+            ),
+            Some(GoalAction::Verify)
+        );
+        assert!(matches!(
+            goal.on_verification(failure(), 0.0),
+            GoalAction::Continue { .. }
+        ));
+        assert_eq!(
+            goal.on_turn_finished(
+                TurnOutcome {
+                    edited_files: 0,
+                    ..Default::default()
+                },
+                0.0,
+            ),
+            Some(GoalAction::Verify)
+        );
+        let action = goal.on_verification(failure(), 0.0);
+        assert!(
+            matches!(&action, GoalAction::Stop { reason } if reason.contains("未修改文件")),
+            "expected no-progress stop, got {action:?}"
+        );
+    }
+
+    #[test]
+    fn edits_reset_the_no_progress_counter() {
+        let mut goal = GoalSupervisor::new(spec(5, 0), 0.0);
+        for edited in [0, 1, 0] {
+            assert_eq!(
+                goal.on_turn_finished(
+                    TurnOutcome {
+                        edited_files: edited,
+                        ..Default::default()
+                    },
+                    0.0
+                ),
+                Some(GoalAction::Verify)
+            );
+            let action = goal.on_verification(failure(), 0.0);
+            if goal.iterations_done() < 3 {
+                assert!(
+                    matches!(action, GoalAction::Continue { .. }),
+                    "round {} should continue, got {action:?}",
+                    goal.iterations_done()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hard_failures_stop_the_goal() {
+        for (outcome, needle) in [
+            (
+                TurnOutcome {
+                    provider_error: true,
+                    ..Default::default()
+                },
+                "供应商错误",
+            ),
+            (
+                TurnOutcome {
+                    context_overflow: true,
+                    ..Default::default()
+                },
+                "上下文溢出",
+            ),
+            (
+                TurnOutcome {
+                    stationarity_stopped: true,
+                    ..Default::default()
+                },
+                "重复工具调用",
+            ),
+            (
+                TurnOutcome {
+                    user_interrupted: true,
+                    ..Default::default()
+                },
+                "用户中断",
+            ),
+        ] {
+            let mut goal = GoalSupervisor::new(spec(5, 0), 0.0);
+            let action = goal
+                .on_turn_finished(outcome, 0.0)
+                .expect("hard failure returns stop");
+            assert!(
+                matches!(&action, GoalAction::Stop { reason } if reason.contains(needle)),
+                "expected {needle}, got {action:?}"
+            );
+            assert!(goal.phase().is_terminal());
+        }
+    }
+
+    #[test]
+    fn cost_and_duration_brakes_stop_after_failed_verification() {
+        let mut goal = GoalSupervisor::new(spec(5, 0), 1.0);
+        goal.spec_mut_for_tests().max_cost_usd = Some(0.5);
+        assert_eq!(
+            goal.on_turn_finished(
+                TurnOutcome {
+                    edited_files: 1,
+                    ..Default::default()
+                },
+                2.0,
+            ),
+            Some(GoalAction::Verify)
+        );
+        let action = goal.on_verification(failure(), 2.0);
+        assert!(
+            matches!(&action, GoalAction::Stop { reason } if reason.contains("费用")),
+            "expected cost stop, got {action:?}"
+        );
+
+        let mut goal = GoalSupervisor::new(spec(5, 0), 0.0);
+        goal.spec_mut_for_tests().max_duration_seconds = 30;
+        goal.backdate(Duration::from_secs(31));
+        assert_eq!(
+            goal.on_turn_finished(
+                TurnOutcome {
+                    edited_files: 1,
+                    ..Default::default()
+                },
+                0.0,
+            ),
+            Some(GoalAction::Verify)
+        );
+        let action = goal.on_verification(failure(), 0.0);
+        assert!(
+            matches!(&action, GoalAction::Stop { reason } if reason.contains("时长")),
+            "expected duration stop, got {action:?}"
+        );
+    }
+
+    #[test]
+    fn user_pause_then_continue_keeps_the_same_iteration() {
+        let mut goal = GoalSupervisor::new(spec(5, 0), 0.0);
+        goal.pause("用户输入");
+        assert!(matches!(goal.phase(), GoalPhase::Paused(_)));
+        let action = goal.continue_after_checkpoint(0.0);
+        let GoalAction::Continue { prompt } = action else {
+            panic!("expected continue, got {action:?}");
+        };
+        assert!(prompt.contains("[goal 1/5]"));
+    }
+
+    #[test]
+    fn limits_from_settings_apply_defaults_and_clamps() {
+        let mut settings = crate::settings::Settings::default();
+        let limits = GoalLimits::from_settings(&settings);
+        assert_eq!(limits.max_iterations, DEFAULT_MAX_ITERATIONS);
+        assert_eq!(limits.checkpoint_every, 1);
+        assert_eq!(limits.max_duration_seconds, DEFAULT_MAX_DURATION_SECONDS);
+        assert_eq!(
+            limits.verify_timeout_seconds,
+            DEFAULT_VERIFY_TIMEOUT_SECONDS
+        );
+
+        settings.agent = Some(crate::settings::AgentLoopConfig {
+            goal_max_iterations: Some(999),
+            goal_checkpoint_every: Some(0),
+            goal_max_cost_usd: Some(0.0),
+            goal_max_duration_seconds: Some(0),
+            goal_verify_timeout_seconds: Some(0),
+            ..Default::default()
+        });
+        let limits = GoalLimits::from_settings(&settings);
+        assert_eq!(limits.max_iterations, MAX_ITERATIONS_CAP);
+        assert_eq!(limits.checkpoint_every, 0);
+        assert_eq!(limits.max_cost_usd, None);
+        assert_eq!(limits.max_duration_seconds, 0);
+        assert_eq!(
+            limits.verify_timeout_seconds,
+            DEFAULT_VERIFY_TIMEOUT_SECONDS
+        );
+    }
+
+    #[test]
+    fn zero_iterations_falls_back_to_default_and_upper_cap_applies() {
+        assert_eq!(
+            spec(0, 0).max_iterations,
+            DEFAULT_MAX_ITERATIONS,
+            "0 轮应回退默认 20，而不是无界或 1"
+        );
+        let mut high = spec(999, 0);
+        assert_eq!(high.max_iterations, MAX_ITERATIONS_CAP);
+        high.max_iterations = 0;
+        assert_eq!(high.normalized().max_iterations, DEFAULT_MAX_ITERATIONS);
+    }
+
+    // 测试辅助：允许修改预算而不重建 supervisor。
+    impl GoalSupervisor {
+        fn spec_mut_for_tests(&mut self) -> &mut GoalSpec {
+            &mut self.spec
+        }
+    }
+}

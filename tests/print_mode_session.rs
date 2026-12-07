@@ -76,6 +76,7 @@ async fn print_mode_persists_the_user_message_once() {
         true,
         None,
         Vec::new(),
+        None,
     )
     .await
     .expect("print mode should succeed");

@@ -3,6 +3,8 @@ pub mod compaction;
 pub mod context_files;
 pub mod default_renderer;
 pub mod footer_data_provider;
+pub mod goal;
+pub mod goal_runner;
 pub mod loop_policy;
 pub mod prompt_templates;
 pub mod recovery;

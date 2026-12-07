@@ -60,6 +60,28 @@ pub struct AgentLoopConfig {
     /// Unset = enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_reminder: Option<bool>,
+
+    /// Goal supervisor: maximum autonomous rounds. `0` = default 20; capped at 50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_max_iterations: Option<u32>,
+
+    /// Goal supervisor: pause for `/goal continue` every N failed rounds.
+    /// `0` = no intermediate checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_checkpoint_every: Option<u32>,
+
+    /// Goal supervisor: optional USD cap for one goal. `0`/unset = unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_max_cost_usd: Option<f64>,
+
+    /// Goal supervisor: total wall-clock seconds for one goal.
+    /// `0` = unlimited; unset = 3600.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_max_duration_seconds: Option<u64>,
+
+    /// Goal supervisor: per-verification timeout. `0`/unset = 900 seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_verify_timeout_seconds: Option<u64>,
 }
 
 /// Terminal display settings (pi's `terminal` block).
@@ -195,6 +217,11 @@ impl_deep_merge!(AgentLoopConfig, {
     max_total_tokens => merge_opt,
     max_duration_seconds => merge_opt,
     verify_reminder => merge_opt,
+    goal_max_iterations => merge_opt,
+    goal_checkpoint_every => merge_opt,
+    goal_max_cost_usd => merge_opt,
+    goal_max_duration_seconds => merge_opt,
+    goal_verify_timeout_seconds => merge_opt,
 });
 
 impl_deep_merge!(TerminalConfig, {

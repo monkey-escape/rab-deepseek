@@ -137,6 +137,11 @@ pub(crate) fn make_commands(
             description: "排队一条追问：在助手回复后投递；空闲时直接提交。".to_string(),
             handler: Box::new(FollowUpCommand),
         },
+        SlashCommand {
+            name: "goal".to_string(),
+            description: "有界自动推进目标（start/status/continue/stop）".to_string(),
+            handler: Box::new(GoalCommand),
+        },
     ]
 }
 
@@ -169,6 +174,172 @@ impl CommandHandler for FollowUpCommand {
         let text = args.trim().to_string();
         Ok(CommandResult::FollowUp { text })
     }
+}
+
+// ── /goal ────────────────────────────────────────────────────────
+
+const GOAL_USAGE: &str = "用法：/goal start --verify \"<命令>\" [--max-iterations 20] [--checkpoint-every 1] [--max-cost USD] [--max-duration 秒] [--verify-timeout 秒] <目标>；/goal status；/goal continue；/goal stop";
+
+struct GoalCommand;
+
+impl CommandHandler for GoalCommand {
+    fn execute(&self, args: &str) -> anyhow::Result<CommandResult> {
+        let tokens = match tokenize_goal_args(args) {
+            Ok(tokens) => tokens,
+            Err(err) => return Ok(CommandResult::Info(format!("{err}\n{GOAL_USAGE}"))),
+        };
+        let Some(sub) = tokens.first() else {
+            return Ok(CommandResult::Info(GOAL_USAGE.to_string()));
+        };
+        match sub.as_str() {
+            "start" => match parse_goal_start(&tokens[1..]) {
+                Ok(result) => Ok(result),
+                Err(err) => Ok(CommandResult::Info(format!("{err}\n{GOAL_USAGE}"))),
+            },
+            "status" if tokens.len() == 1 => Ok(CommandResult::GoalStatus),
+            "continue" if tokens.len() == 1 => Ok(CommandResult::GoalContinue),
+            "stop" if tokens.len() == 1 => Ok(CommandResult::GoalStop),
+            "status" | "continue" | "stop" => Ok(CommandResult::Info(format!(
+                "该子命令不接受参数。\n{GOAL_USAGE}"
+            ))),
+            other => Ok(CommandResult::Info(format!(
+                "未知子命令：{other}\n{GOAL_USAGE}"
+            ))),
+        }
+    }
+}
+
+fn parse_goal_start(tokens: &[String]) -> Result<CommandResult, String> {
+    let mut verify: Option<String> = None;
+    let mut max_iterations: Option<u32> = None;
+    let mut checkpoint_every: Option<u32> = None;
+    let mut max_cost_usd: Option<f64> = None;
+    let mut max_duration_seconds: Option<u64> = None;
+    let mut verify_timeout_seconds: Option<u64> = None;
+    let mut objective = Vec::new();
+
+    let mut index = 0;
+    while index < tokens.len() {
+        match tokens[index].as_str() {
+            "--verify" => {
+                let value = tokens
+                    .get(index + 1)
+                    .ok_or_else(|| "参数 --verify 缺少取值".to_string())?;
+                verify = Some(value.clone());
+                index += 2;
+            }
+            "--max-iterations" => {
+                let value = tokens
+                    .get(index + 1)
+                    .ok_or_else(|| "参数 --max-iterations 缺少取值".to_string())?;
+                max_iterations = Some(parse_goal_u32(value, "--max-iterations")?);
+                index += 2;
+            }
+            "--checkpoint-every" => {
+                let value = tokens
+                    .get(index + 1)
+                    .ok_or_else(|| "参数 --checkpoint-every 缺少取值".to_string())?;
+                checkpoint_every = Some(parse_goal_u32(value, "--checkpoint-every")?);
+                index += 2;
+            }
+            "--max-cost" => {
+                let value = tokens
+                    .get(index + 1)
+                    .ok_or_else(|| "参数 --max-cost 缺少取值".to_string())?;
+                let parsed = value
+                    .parse::<f64>()
+                    .map_err(|_| format!("参数 --max-cost 需要数字，收到：{value}"))?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(format!("参数 --max-cost 需要非负有限数字，收到：{value}"));
+                }
+                max_cost_usd = (parsed > 0.0).then_some(parsed);
+                index += 2;
+            }
+            "--max-duration" => {
+                let value = tokens
+                    .get(index + 1)
+                    .ok_or_else(|| "参数 --max-duration 缺少取值".to_string())?;
+                max_duration_seconds = Some(parse_goal_u64(value, "--max-duration")?);
+                index += 2;
+            }
+            "--verify-timeout" => {
+                let value = tokens
+                    .get(index + 1)
+                    .ok_or_else(|| "参数 --verify-timeout 缺少取值".to_string())?;
+                verify_timeout_seconds = Some(parse_goal_u64(value, "--verify-timeout")?);
+                index += 2;
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!("未知参数：{flag}"));
+            }
+            word => {
+                objective.push(word.to_string());
+                index += 1;
+            }
+        }
+    }
+
+    let verify_command = verify
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "缺少 --verify \"<命令>\"".to_string())?;
+    let objective = objective.join(" ").trim().to_string();
+    if objective.is_empty() {
+        return Err("缺少目标描述".to_string());
+    }
+
+    Ok(CommandResult::GoalStart {
+        objective,
+        verify_command,
+        max_iterations,
+        checkpoint_every,
+        max_cost_usd,
+        max_duration_seconds,
+        verify_timeout_seconds,
+    })
+}
+
+fn parse_goal_u32(value: &str, flag: &str) -> Result<u32, String> {
+    value
+        .parse::<u32>()
+        .map_err(|_| format!("参数 {flag} 需要非负整数，收到：{value}"))
+}
+
+fn parse_goal_u64(value: &str, flag: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("参数 {flag} 需要非负整数，收到：{value}"))
+}
+
+/// 按空白切分，支持双引号包裹带空格的参数与 `\"` 转义。
+fn tokenize_goal_args(input: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            '\\' if in_quotes => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if in_quotes {
+        return Err("引号未闭合".to_string());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    Ok(tokens)
 }
 
 // ── /extensions ────────────────────────────────────────────────────
@@ -490,5 +661,69 @@ impl CommandHandler for CompactCommand {
             Some(args.trim().to_string())
         };
         Ok(CommandResult::CompactSession(custom_instructions))
+    }
+}
+
+#[cfg(test)]
+mod goal_command_tests {
+    use super::*;
+
+    fn parse(args: &str) -> CommandResult {
+        GoalCommand.execute(args).unwrap()
+    }
+
+    #[test]
+    fn parses_quoted_verify_and_objective() {
+        let CommandResult::GoalStart {
+            objective,
+            verify_command,
+            max_iterations,
+            checkpoint_every,
+            max_cost_usd,
+            max_duration_seconds,
+            verify_timeout_seconds,
+        } = parse(
+            r#"start --verify "cargo test --workspace" --max-iterations 5 --checkpoint-every 0 --max-cost 2.5 --max-duration 600 --verify-timeout 120 修复 测试"#,
+        )
+        else {
+            panic!("expected GoalStart");
+        };
+        assert_eq!(verify_command, "cargo test --workspace");
+        assert_eq!(objective, "修复 测试");
+        assert_eq!(max_iterations, Some(5));
+        assert_eq!(checkpoint_every, Some(0));
+        assert_eq!(max_cost_usd, Some(2.5));
+        assert_eq!(max_duration_seconds, Some(600));
+        assert_eq!(verify_timeout_seconds, Some(120));
+    }
+
+    #[test]
+    fn missing_verify_reports_usage() {
+        let CommandResult::Info(text) = parse("start 修好它") else {
+            panic!("expected usage info");
+        };
+        assert!(text.contains("--verify"));
+        assert!(text.contains("/goal start"));
+    }
+
+    #[test]
+    fn unknown_flag_and_unclosed_quote_are_rejected() {
+        let CommandResult::Info(text) = parse("start --nope x") else {
+            panic!("expected usage info");
+        };
+        assert!(text.contains("未知参数"));
+
+        let CommandResult::Info(text) = parse(r#"start --verify "cargo test 修好"#) else {
+            panic!("expected usage info");
+        };
+        assert!(text.contains("引号未闭合"));
+    }
+
+    #[test]
+    fn status_continue_stop_parse() {
+        assert!(matches!(parse("status"), CommandResult::GoalStatus));
+        assert!(matches!(parse("continue"), CommandResult::GoalContinue));
+        assert!(matches!(parse("stop"), CommandResult::GoalStop));
+        assert!(matches!(parse("status extra"), CommandResult::Info(_)));
     }
 }

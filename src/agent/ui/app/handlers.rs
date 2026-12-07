@@ -718,6 +718,8 @@ pub fn handle_dequeue(app: &mut App) -> bool {
 
 /// Interrupt streaming agent and restore queued messages to editor.
 pub fn interrupt_streaming(app: &mut App) {
+    // 用户中断必须暂停目标，绝不让 supervisor 在后台自动续跑。
+    super::goal::pause_goal(app, "用户中断");
     if let Some(ref agent) = app.agent {
         agent.abort();
     }

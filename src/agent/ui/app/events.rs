@@ -285,6 +285,7 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
             app.pending_auto_compact = app.auto_compact;
             let mut recovery_requested = false;
             let mut terminal_error = false;
+            let mut overflow_detected = false;
             let stationarity_stopped = app.stationarity.should_stop();
             // Detect provider errors / context overflow before recovery; recovery
             // itself is classified from the last assistant message below.
@@ -297,6 +298,7 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
                     && stop_reason != &yoagent::types::StopReason::ToolUse
                 {
                     if crate::agent::AgentSession::is_context_overflow_error(msg) {
+                        overflow_detected = true;
                         // 自动恢复受 `compaction.overflowRecovery` 与
                         // `compaction.overflowRetryLimit` 控制。
                         let (enabled, limit) = app
@@ -423,6 +425,21 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
                     }
                 }
             }
+
+            // 记录本轮回合结果；主循环在确认没有 recovery/stop-gate/overflow
+            // 续跑后交给 goal supervisor 决定验证或刹车。
+            super::goal::record_turn_outcome(
+                app,
+                crate::agent::goal::TurnOutcome {
+                    provider_error: terminal_error && !overflow_detected,
+                    context_overflow: overflow_detected,
+                    stationarity_stopped,
+                    user_interrupted: app
+                        .stop_requested
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    edited_files: app.coding_state.edited_count(),
+                },
+            );
         }
         E::MessageEnd { message } => {
             // 用真实 output token 结算本段生成速度（中断时由兜底估算）。

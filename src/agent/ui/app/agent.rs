@@ -74,16 +74,20 @@ pub(super) fn combine_turn_status(
 enum TurnStartKind {
     StopGate,
     OverflowRetry,
+    Goal,
     Fresh,
 }
 
 fn classify_turn_start(
     stop_gate_submission: bool,
+    goal_submission: bool,
     overflow_retry_submission: bool,
     had_preloaded: bool,
 ) -> TurnStartKind {
     if stop_gate_submission {
         TurnStartKind::StopGate
+    } else if goal_submission {
+        TurnStartKind::Goal
     } else if overflow_retry_submission && had_preloaded {
         TurnStartKind::OverflowRetry
     } else {
@@ -153,6 +157,11 @@ pub fn submit_message(app: &mut App, message: String) {
 
     if reject_user_prompt(app, &trimmed, &message) {
         return;
+    }
+
+    // 任何普通用户输入都会暂停活跃目标，避免目标在用户介入后继续自动续跑。
+    if app.goal.as_ref().is_some_and(|goal| goal.is_active()) {
+        super::goal::pause_goal(app, "检测到用户输入");
     }
 
     if app.is_streaming {
@@ -321,8 +330,10 @@ pub async fn start_agent_loop(
     let had_preloaded = preloaded.as_ref().is_some_and(|msgs| !msgs.is_empty());
     let recovery_submission = app.recovery_submission;
     app.recovery_submission = false;
+    let goal_submission = std::mem::take(&mut app.goal_submission);
     let turn_start = classify_turn_start(
         app.stop_gate_submission,
+        goal_submission,
         app.overflow_retry_submission,
         had_preloaded,
     );
@@ -331,6 +342,16 @@ pub async fn start_agent_loop(
         TurnStartKind::StopGate => {
             app.stop_gate_submission = false;
             app.overflow_retry_submission = false;
+        }
+        TurnStartKind::Goal => {
+            // goal 续跑是一轮新的用户回合：重置回合级恢复/重复调用/编码状态，
+            // 但保留 goal 计数与预算。
+            app.stop_gate_submission = false;
+            app.overflow_retry_submission = false;
+            app.stop_gate_retries = 0;
+            app.overflow_recoveries = 0;
+            app.recovery = crate::agent::recovery::RecoveryState::default();
+            app.coding_state.reset();
         }
         TurnStartKind::OverflowRetry => {
             app.overflow_retry_submission = false;
@@ -737,17 +758,22 @@ mod tests {
     #[test]
     fn dequeued_overflow_retry_becomes_a_fresh_turn() {
         assert_eq!(
-            classify_turn_start(false, true, false),
+            classify_turn_start(false, false, true, false),
             TurnStartKind::Fresh
         );
         assert_eq!(
-            classify_turn_start(false, true, true),
+            classify_turn_start(false, false, true, true),
             TurnStartKind::OverflowRetry
         );
         // stop 闸门优先，且不受 preloaded 影响。
         assert_eq!(
-            classify_turn_start(true, true, false),
+            classify_turn_start(true, false, true, false),
             TurnStartKind::StopGate
+        );
+        // goal 续跑优先于残留的溢出重试标志，并重置回合级状态。
+        assert_eq!(
+            classify_turn_start(false, true, true, true),
+            TurnStartKind::Goal
         );
     }
 
