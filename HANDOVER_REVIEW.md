@@ -18,7 +18,7 @@
 - `cargo fmt --all`：通过（2026-12-07，PASS7 残余修复）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 670（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、print_mode_overflow 2、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS8 后续处理）
+- `cargo test --workspace`：lib 672（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、print_mode_overflow 2、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS8 后续处理）
 
 ---
 
@@ -327,6 +327,27 @@
 - [x] **P3-52** P3-36 的两条回归测试硬编码 token 算术（400 字符≈100 token、4000 字符≈1000 token），依赖 `message_tokens = bytes/4`。估算器一旦调整（例如 CJK 感知）测试会误报。
   方案：用 `estimate_entry_tokens` / `message_tokens` 从 fixture 反推 `keep_recent_tokens` 与 overhead 阈值，而不是写死 250/100 与 0.15。
   二次复核（2026-12-07，PASS8）：**不成立（不作为缺陷）** → `D-17`。fixture 全是 ASCII、估算器确定性；`message_tokens` 实际为 bytes/4 + 4，阈值仍成立（104/208/312 与 1004/2004）；bytes/4 是 AGENTS 明确的历史估算口径，估算器变更属于契约变更，相关测试本就需要同步复核。若将来确实要降低耦合，可再从 `estimate_entry_tokens` 反推阈值，属可选重构。
+
+---
+
+## 第八轮（2026-12-07，PASS9 复核）
+
+> 复核 `1cefeef`（P1-27 根级 head_anchor）与 `d3b0302`（文档）。逐项检查了失败根裁剪、根锚点构造/序列化、单根空会话、P3-45 回收交互、flush/reopen 与后续 append，未发现功能缺陷；另登记 2 条体验/可观测性缺口，待逐步修复。
+
+### P3（体验 / 可观测性）
+
+- [x] **P3-53** 根级 `head_anchor` 在树选择器中不可见，空分支切换走后无法再选回。
+  证据：`entry_display_info` 把未识别的扩展条目归为 `("settings", true, text)`（`tree_selector.rs`），默认过滤隐藏；P1-27 生成的根锚点 `parent_id = None`，`select_initial` 的祖先回溯找不到可见祖先，只能回退第一条并显示“当前叶不可见”。通过树选择器切到其它根后，树里没有任何可见节点代表这条空分支，无法把 head 切回它（空分支无内容，因此无数据损失，但会丢失该分支的继续位置/身份）。
+  方案 A（推荐）：在 `entry_display_info` 中把 `kind == KIND_HEAD_ANCHOR && entry.parent_id.is_none()` 渲染为可见节点（如 role `empty`、文本 `（空分支）`），非根锚点继续隐藏；补树选择器测试（默认过滤可见、可选中、切换后恢复）。需要把 `KIND_HEAD_ANCHOR` 提升为 `pub(crate)` 或在 tree 模块复用常量。
+  方案 B：维持隐藏，在 AGENTS/帮助中注明“空分支不可从树中重新选中”，不修代码。
+  已解决（2026-12-07，采用方案 A）：`KIND_HEAD_ANCHOR` 提升为 `pub(crate)`；`entry_display_info` 对 `parent_id.is_none()` 的锚点返回 `("empty", false, "（空分支）")`，默认过滤可见、可直接选中，非根锚点仍隐藏；渲染时省略 role 标签，行内容保持为可读的 `（空分支）`。回归测试 `root_head_anchor_is_a_visible_empty_branch`（根锚点直接选中、渲染文案、切到其它根后仍在过滤列表）；`fmt/check/clippy/test --workspace` 全过（lib 671）。
+
+- [x] **P3-54** 工具/stop 钩子的 panic 告警要等到下一次用户提示词才显示。
+  证据：P2-38 的 `catch_hook_panic` 对所有钩子 panic 调用 `record_hook_warning`，但 TUI 只在 `reject_user_prompt` 里 `take_hook_warnings()`；user-prompt 钩子错误即时显示，工具/stop 钩子的告警会滞留到下一次提交（若用户直接退出则丢失；session-end 的告警也不会被消费）。
+  方案 A（推荐）：新增 `drain_hook_warnings(app)`（与 `reject_user_prompt` 共用），在 `TurnEnd`/`AgentEnd` 处理时取走并合并到状态栏；若同时存在 provider 错误，合并显示而不是互相覆盖。补测试覆盖“工具钩子 panic 后回合结束即出现告警”。
+  方案 B：仅在 A 的基础上把告警并入 `status_text` 持久字段，避免占用聊天区。
+  说明：print 模式终端未激活时 panic 仍由默认 hook 打到 stderr，本项只针对 TUI。
+  已解决（2026-12-07，采用方案 A）：`pending_hook_warnings()` 统一取走并拼成一条状态文本，`reject_user_prompt` 复用它；`TurnEnd` 用 `combine_turn_status(provider_error, hook_warnings)` 合并 provider 错误与钩子告警后一次 `show_status`，不再互相覆盖。工具/stop 钩子的 panic 在回合结束时即时显示；session-end 发生在退出路径，告警仅记录到 tracing（终端随后关闭，无法可靠呈现）。回归测试 `turn_status_merges_provider_error_and_hook_warnings`；`fmt/check/clippy/test --workspace` 全过（lib 672）。
 
 ---
 
