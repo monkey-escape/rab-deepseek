@@ -580,9 +580,9 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             show_status(app, msg.clone());
         }
         CommandResult::CopyLastMessage => {
-            // Get last assistant message text (pi-compatible)
+            // Get last assistant message text from the current branch (pi-compatible)
             let text = app.session.as_ref().and_then(|s| {
-                let entries = s.session().get_entries();
+                let entries = s.session().get_branch(None);
                 entries.iter().rev().find_map(|entry| {
                     #[allow(clippy::collapsible_if)]
                     if let Some(yoagent::types::Message::Assistant { stop_reason, .. }) =

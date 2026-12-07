@@ -154,6 +154,7 @@ impl Footer {
         // (system + accumulated history). Using the last message avoids
         // summing all historical usage values (which would overcount).
         let mut last_context_tokens: Option<u64> = None;
+        let branch = session.get_branch(None);
 
         // Walk session entries summing usage and cost from all assistant messages.
         // Cost is pre-computed per message and stored in the session (pi-style),
@@ -164,9 +165,14 @@ impl Footer {
                 total_output += usage.output;
                 total_cache_read += usage.cache_read;
                 total_cache_write += usage.cache_write;
-                // Keep updating — after the loop this holds the LAST assistant's usage
-                last_context_tokens = Some(usage.input + usage.output + usage.cache_read);
+            }
+        }
 
+        // “当前上下文/缓存命中率”只看当前分支：切换分支后最后一条 assistant
+        // 不能来自刚放弃的分支（P3-55）。
+        for entry in &branch {
+            if let Some(yoagent::types::Message::Assistant { usage, .. }) = entry.message.as_llm() {
+                last_context_tokens = Some(usage.input + usage.output + usage.cache_read);
                 let total_prompt = usage.input + usage.cache_read + usage.cache_write;
                 if total_prompt > 0 {
                     latest_cache_hit_rate =
@@ -228,8 +234,8 @@ impl Footer {
             }
         }
 
-        // Extract latest thinking level from session
-        for entry in session.get_entries() {
+        // Extract latest thinking level from the current branch
+        for entry in &branch {
             if let yoagent::types::AgentMessage::Extension(ext) = &entry.message
                 && ext.kind == "session/thinking_level_change"
                 && let Some(level) = ext.data.get("level").and_then(|v| v.as_str())

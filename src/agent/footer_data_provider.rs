@@ -91,7 +91,8 @@ impl FooterDataProvider {
         let mut latest_provider: Option<String> = None;
         let mut latest_model_id: Option<String> = None;
 
-        for entry in session.get_entries() {
+        // 切换分支后，footer 的模型信息只取当前分支的最后一个变更（P3-55）。
+        for entry in session.get_branch(None) {
             if let yoagent::types::AgentMessage::Extension(ext) = &entry.message
                 && ext.kind == "session/model_change"
             {
@@ -232,6 +233,25 @@ mod tests {
     }
 
     // ── Model / provider tests ──
+
+    /// P3-55：模型显示只取当前分支，不取刚放弃分支的最后一次变更。
+    #[test]
+    fn model_refresh_uses_the_current_branch() {
+        use crate::agent::session::Session;
+        use yoagent::types::{AgentMessage, Message};
+
+        let mut session = Session::in_memory(std::path::Path::new("/tmp"));
+        let root = session.append_message(AgentMessage::Llm(Message::user("root")));
+        let main_model = session.append_model_change("deepseek", "main-model");
+        session.set_leaf_id(&root).unwrap();
+        session.append_model_change("deepseek", "abandoned-model");
+        session.set_leaf_id(&main_model).unwrap();
+
+        let mut provider = FooterDataProvider::new(PathBuf::from("/tmp"));
+        provider.refresh_from_session(&session);
+        assert_eq!(provider.get_model_id(), Some("main-model"));
+        assert_eq!(provider.get_model_provider(), Some("deepseek"));
+    }
 
     #[test]
     fn test_model_provider_defaults() {
