@@ -34,7 +34,7 @@ pub(crate) fn start_goal(app: &mut App, spec: GoalSpec) {
     let goal = GoalSupervisor::new(spec, current_cost(app));
     let prompt = goal.initial_prompt();
     app.goal = Some(goal);
-    app.goal_verify_rx = None;
+    abort_verification(app);
     app.pending_goal_outcome = None;
     app.goal_submission = true;
     app.pending_submit = Some(prompt);
@@ -127,10 +127,13 @@ pub(crate) fn handle_goal_step(app: &mut App) -> bool {
     }
 
     // 1) 验证任务结果
-    if let Some(rx) = app.goal_verify_rx.as_mut() {
-        match rx.try_recv() {
-            Ok(result) => {
+    if app.goal_verify_rx.is_some() {
+        let received = app.goal_verify_rx.as_mut().map(|rx| rx.try_recv());
+        match received {
+            Some(Ok(result)) => {
                 app.goal_verify_rx = None;
+                // 任务已完成，句柄只需丢弃。
+                app.goal_verify_handle = None;
                 let cost = current_cost(app);
                 let action = app
                     .goal
@@ -141,9 +144,9 @@ pub(crate) fn handle_goal_step(app: &mut App) -> bool {
                 }
                 return true;
             }
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return false,
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                app.goal_verify_rx = None;
+            Some(Err(tokio::sync::oneshot::error::TryRecvError::Empty)) => return false,
+            Some(Err(tokio::sync::oneshot::error::TryRecvError::Closed)) => {
+                abort_verification(app);
                 let action = app
                     .goal
                     .as_mut()
@@ -153,6 +156,7 @@ pub(crate) fn handle_goal_step(app: &mut App) -> bool {
                 }
                 return true;
             }
+            None => {}
         }
     }
 
@@ -188,7 +192,7 @@ pub(crate) fn pause_goal(app: &mut App, reason: &str) {
         return;
     }
     goal.pause(reason);
-    app.goal_verify_rx = None;
+    abort_verification(app);
     app.pending_goal_outcome = None;
     cancel_queued_goal_prompt(app);
     refresh_goal_status(app);
@@ -201,7 +205,7 @@ pub(crate) fn pause_goal(app: &mut App, reason: &str) {
 /// `/new`、切换/导入会话时清空目标（v1 不持久化）。
 pub(crate) fn clear_goal(app: &mut App) {
     app.goal = None;
-    app.goal_verify_rx = None;
+    abort_verification(app);
     app.goal_submission = false;
     app.pending_goal_outcome = None;
     app.footer_provider
@@ -222,7 +226,7 @@ fn apply_goal_action(app: &mut App, action: GoalAction) {
             refresh_goal_status(app);
         }
         GoalAction::Stop { reason } => {
-            app.goal_verify_rx = None;
+            abort_verification(app);
             cancel_queued_goal_prompt(app);
             super::show_status(app, reason);
             refresh_goal_status(app);
@@ -245,14 +249,25 @@ fn spawn_verification(app: &mut App) {
     let command = goal.spec().verify_command.clone();
     let timeout = goal.spec().verify_timeout();
     let cwd = app.cwd.clone();
+    abort_verification(app);
     let (tx, rx) = tokio::sync::oneshot::channel::<VerifyResult>();
-    app.goal_verify_rx = Some(rx);
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let result = run_verification(&command, &cwd, timeout).await;
         let _ = tx.send(result);
     });
+    app.goal_verify_rx = Some(rx);
+    app.goal_verify_handle = Some(handle);
     refresh_goal_status(app);
     super::show_status(app, "目标验证中…".to_string());
+}
+
+/// 中止验证任务并清理接收端；任务 future 被 drop 时 runner 的
+/// `ProcessGroupGuard` 会杀掉整个进程组。
+fn abort_verification(app: &mut App) {
+    if let Some(handle) = app.goal_verify_handle.take() {
+        handle.abort();
+    }
+    app.goal_verify_rx = None;
 }
 
 fn refresh_goal_status(app: &mut App) {

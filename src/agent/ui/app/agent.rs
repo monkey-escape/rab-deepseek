@@ -124,6 +124,11 @@ pub fn submit_message(app: &mut App, message: String) {
         if reject_user_prompt(app, &expanded, &message) {
             return;
         }
+        // 技能/模板展开同样属于用户输入；必须暂停目标，否则该回合会被
+        // supervisor 当成 goal 轮次自动验证并续跑（OCR PASS15 P2-48）。
+        if app.goal.as_ref().is_some_and(|goal| goal.is_active()) {
+            super::goal::pause_goal(app, "检测到用户输入");
+        }
         // Handle streaming for expanded content (same logic as below)
         if app.is_streaming {
             // Attachments cannot ride a steer message; defer the whole turn.

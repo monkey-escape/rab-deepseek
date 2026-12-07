@@ -280,11 +280,12 @@ pub async fn run_print_mode(
         (settings.overflow_recovery, settings.overflow_retry_limit)
     };
     let mut overflow_retries: u32 = 0;
-    let mut system_stop_detected = false;
 
     // Process events from yoagent with a timeout.
     'turns: loop {
         let mut overflow_detected = false;
+        // 系统停止（执行预算/最大 token）是单轮状态，不能跨 goal 轮粘滞。
+        let mut system_stop_detected = false;
         loop {
             let event = tokio::time::timeout(PRINT_MODE_TIMEOUT, yo_rx.recv()).await;
 
@@ -583,7 +584,15 @@ pub async fn run_print_mode(
 
                     // 有界 goal：本轮没有 recovery/stop-gate/overflow 续跑时，运行验证并
                     // 决定下一轮。续跑提示是可见的 user 消息，append-only。
-                    if !continuation_requested && let Some(ref mut supervisor) = goal {
+                    // 溢出恢复会重发本轮；此时不能先把 goal 判死，否则重试后
+                    // 永远停在 Failed 且最终 ok:true（OCR PASS15 P1-31）。
+                    let overflow_retry_pending = overflow_detected
+                        && overflow_recovery
+                        && overflow_retries < overflow_retry_limit;
+                    if !continuation_requested
+                        && !overflow_retry_pending
+                        && let Some(ref mut supervisor) = goal
+                    {
                         let edited_files = coding_state.edited_count();
                         coding_state.reset();
                         let outcome = TurnOutcome {
@@ -592,7 +601,8 @@ pub async fn run_print_mode(
                                 && !stationarity_stopped,
                             context_overflow: overflow_detected,
                             stationarity_stopped,
-                            user_interrupted: system_stop_detected,
+                            user_interrupted: false,
+                            system_stopped: system_stop_detected,
                             edited_files,
                         };
                         let cost = agent_session.session().total_cost();

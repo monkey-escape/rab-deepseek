@@ -30,9 +30,13 @@ pub async fn run_verification(command: &str, cwd: &Path, timeout: Duration) -> V
         }
     };
     let pid = child.id();
+    // 任务被 abort（/goal stop、暂停、会话切换）时 future 会被 drop；
+    // guard 在 drop 时杀进程组，避免验证命令继续运行并改动工作区。
+    let mut group_guard = ProcessGroupGuard::new(pid);
 
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => {
+            group_guard.disarm();
             let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
             let stderr = String::from_utf8_lossy(&output.stderr);
             if !stderr.is_empty() {
@@ -49,15 +53,19 @@ pub async fn run_verification(command: &str, cwd: &Path, timeout: Duration) -> V
                 timed_out: false,
             }
         }
-        Ok(Err(err)) => VerifyResult {
-            success: false,
-            exit_code: None,
-            output_tail: format!("验证命令执行失败：{err}"),
-            duration: started.elapsed(),
-            timed_out: false,
-        },
+        Ok(Err(err)) => {
+            group_guard.disarm();
+            VerifyResult {
+                success: false,
+                exit_code: None,
+                output_tail: format!("验证命令执行失败：{err}"),
+                duration: started.elapsed(),
+                timed_out: false,
+            }
+        }
         Err(_) => {
             kill_process_group(pid);
+            group_guard.disarm();
             VerifyResult {
                 success: false,
                 exit_code: None,
@@ -91,11 +99,16 @@ fn spawn(
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        // 独立进程组：超时后可以连同子进程一起杀掉。
+        // 独立进程组：超时/取消时可以连同子进程一起杀掉。
         unsafe {
+            // SAFETY: pre_exec 只调用 async-signal-safe 的 setpgid；失败时让
+            // spawn 返回错误，避免后续 killpg 打到一个不存在的进程组。
             std_cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
+                if libc::setpgid(0, 0) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
             });
         }
         let mut cmd = tokio::process::Command::from(std_cmd);
@@ -125,6 +138,35 @@ fn kill_process_group(pid: Option<u32>) {
     }
     #[cfg(not(unix))]
     let _ = pid;
+}
+
+/// 在验证 future 被取消/drop 时清理整个进程组。
+///
+/// 正常完成会先 `disarm()`，避免对已结束的 pgid 再发信号（pgid 可能被复用）。
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self {
+            pid,
+            armed: pid.is_some(),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            kill_process_group(self.pid);
+        }
+    }
 }
 
 #[cfg(test)]

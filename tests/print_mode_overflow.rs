@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rab::agent::AgentSession;
+use rab::agent::goal::GoalSpec;
 use rab::provider::compat::RabOpenAiCompat;
 use yoagent::provider::model::{ApiProtocol, ModelConfig};
 use yoagent::types::{AgentMessage, Message};
@@ -309,6 +310,85 @@ async fn overflow_recovery_rebuilds_agent_and_keeps_one_user_copy() {
     assert!(info.contains("Cost"), "info={info}");
     assert!(info.contains("Input: 20"), "info={info}");
     assert!(info.contains("Output: 10"), "info={info}");
+}
+
+/// P1-31（OCR PASS15）：goal 回合遇到溢出时不能先把 supervisor 判死，
+/// 否则压缩重试后永远停在 Failed，最终还会以 ok:true 退出。
+#[tokio::test]
+async fn goal_survives_overflow_recovery_and_then_verifies() {
+    let server = spawn_scripted_server(vec![
+        Reply::HttpError(413, r#"{"error":{"message":"context_length_exceeded"}}"#),
+        Reply::SseUsage("SUMMARY-TEXT", 10, 5),
+        Reply::SseUsage("SUMMARY-TEXT", 10, 5),
+        Reply::Sse("ok"),
+    ]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = AgentSession::in_memory(dir.path());
+    let mc = mock_model_config(server.port);
+    session.set_compaction_config(
+        "test-key".to_string(),
+        "mock-model",
+        128_000,
+        Some(mc.clone()),
+        Some(RabOpenAiCompat::default()),
+        None,
+    );
+    session.apply_compaction_config(&rab::settings::CompactionConfig {
+        keep_recent_tokens: Some(1),
+        ..Default::default()
+    });
+    session.session_mut().append_message(user_msg("old-marker"));
+    session
+        .session_mut()
+        .append_message(assistant_msg("old answer"));
+    let messages = session.session().build_context().messages;
+
+    let goal = GoalSpec {
+        objective: "修复测试".to_string(),
+        verify_command: "true".to_string(),
+        max_iterations: 1,
+        checkpoint_every: 0,
+        max_cost_usd: None,
+        max_duration_seconds: 0,
+        verify_timeout_seconds: 5,
+    }
+    .normalized();
+
+    rab::cli::print_mode::run_print_mode(
+        "修复测试".to_string(),
+        "test-key".to_string(),
+        mc,
+        RabOpenAiCompat::default(),
+        None,
+        "system".to_string(),
+        Vec::new(),
+        messages,
+        &mut session,
+        None,
+        false,
+        None,
+        Vec::new(),
+        Some(goal),
+    )
+    .await
+    .expect("溢出重试后 goal 应继续并完成");
+
+    let requests = server.join();
+    assert_eq!(requests.len(), 4, "应有 413、两条摘要、重试请求");
+    assert!(
+        requests[3].contains("[goal 1/1]"),
+        "重试请求应继续使用 goal prompt"
+    );
+    let context = session.session().build_context().messages;
+    let goal_prompt_count = context
+        .iter()
+        .filter(|m| {
+            matches!(m, AgentMessage::Llm(Message::User { .. }))
+                && rab::agent::types::message_text(m).contains("[goal 1/1]")
+        })
+        .count();
+    assert_eq!(goal_prompt_count, 1, "失败回合的 goal prompt 应被裁剪");
 }
 
 /// P3-42：分段摘要第二段失败时，第一段已计费的 usage/cost 仍要入账。

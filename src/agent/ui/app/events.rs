@@ -437,6 +437,7 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
                     user_interrupted: app
                         .stop_requested
                         .load(std::sync::atomic::Ordering::Relaxed),
+                    system_stopped: false,
                     edited_files: app.coding_state.edited_count(),
                 },
             );

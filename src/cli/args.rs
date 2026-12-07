@@ -274,6 +274,33 @@ where
     }
 }
 
+/// Goal 子参数必须配合 `--goal`；返回需要报告的中文错误。
+pub fn goal_parent_error(args: &CliArgs) -> Option<String> {
+    if args.goal {
+        return None;
+    }
+    let mut used = Vec::new();
+    if args.goal_verify.is_some() {
+        used.push("--goal-verify");
+    }
+    if args.goal_max_iterations.is_some() {
+        used.push("--goal-max-iterations");
+    }
+    if args.goal_checkpoint_every.is_some() {
+        used.push("--goal-checkpoint-every");
+    }
+    if args.goal_max_cost_usd.is_some() {
+        used.push("--goal-max-cost");
+    }
+    if args.goal_max_duration_seconds.is_some() {
+        used.push("--goal-max-duration");
+    }
+    if args.goal_verify_timeout_seconds.is_some() {
+        used.push("--goal-verify-timeout");
+    }
+    (!used.is_empty()).then(|| format!("{} 需要配合 --goal 使用。", used.join("、")))
+}
+
 pub fn print_help() {
     let help = r#"rab — 轻量、可扩展的 Rust 编码代理。
 
@@ -573,6 +600,29 @@ mod tests {
             "{:?}",
             args.cli_errors
         );
+    }
+
+    #[test]
+    fn goal_subflags_require_goal_parent() {
+        let args = parse_args(&[
+            "--goal-max-cost".into(),
+            "2".into(),
+            "--goal-verify-timeout".into(),
+            "30".into(),
+            "hi".into(),
+        ]);
+        let message = goal_parent_error(&args).expect("sub-flags without --goal must error");
+        assert!(message.contains("--goal-max-cost"));
+        assert!(message.contains("--goal-verify-timeout"));
+        assert!(message.contains("--goal"));
+
+        let args = parse_args(&[
+            "--goal".into(),
+            "--goal-verify".into(),
+            "true".into(),
+            "hi".into(),
+        ]);
+        assert!(goal_parent_error(&args).is_none());
     }
 
     #[test]

@@ -123,6 +123,13 @@ async fn main() -> anyhow::Result<()> {
         .model_override
         .clone()
         .unwrap_or_else(|| settings.model().to_string());
+    // goal 子参数在 TUI/print 两种模式下都必须配合 --goal。
+    if let Some(msg) = rab::cli::args::goal_parent_error(&args) {
+        if args.json_output {
+            rab::cli::print_mode::emit_local_json_error(&model, settings.provider(), &msg)?;
+        }
+        anyhow::bail!(msg);
+    }
     let auth = rab::provider::auth::AuthStorage::create()?;
 
     // Load provider registry
@@ -456,13 +463,6 @@ async fn main() -> anyhow::Result<()> {
                 limits,
             ))
         } else {
-            if args.goal_verify.is_some() {
-                let msg = "--goal-verify 需要配合 --goal 使用。".to_string();
-                if args.json_output {
-                    rab::cli::print_mode::emit_local_json_error(&model, &provider, &msg)?;
-                }
-                anyhow::bail!(msg);
-            }
             None
         };
         let result = run::run_print(

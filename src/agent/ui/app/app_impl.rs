@@ -237,6 +237,8 @@ pub struct App {
     pub goal: Option<crate::agent::goal::GoalSupervisor>,
     /// Goal 验证任务的结果接收端（后台执行，避免冻结 TUI）。
     pub goal_verify_rx: Option<tokio::sync::oneshot::Receiver<crate::agent::goal::VerifyResult>>,
+    /// 验证任务的句柄：暂停/停止/切换会话时 abort，连带杀掉进程组。
+    pub goal_verify_handle: Option<tokio::task::JoinHandle<()>>,
     /// 下一次 `pending_submit` 是否来自 goal 续跑。
     pub goal_submission: bool,
     /// `AgentEnd` 记录的本轮回合结果；主循环确认无其它续跑后交给 goal。
@@ -626,6 +628,7 @@ impl App {
             auto_compact: true,
             goal: None,
             goal_verify_rx: None,
+            goal_verify_handle: None,
             goal_submission: false,
             pending_goal_outcome: None,
             status_text: None,

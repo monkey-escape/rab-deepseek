@@ -225,6 +225,12 @@ fn parse_goal_start(tokens: &[String]) -> Result<CommandResult, String> {
                 let value = tokens
                     .get(index + 1)
                     .ok_or_else(|| "参数 --verify 缺少取值".to_string())?;
+                if value.starts_with("--") {
+                    return Err(
+                        "参数 --verify 缺少取值（下一个参数以 -- 开头）；请检查是否漏写验证命令或调整参数顺序"
+                            .to_string(),
+                    );
+                }
                 verify = Some(value.clone());
                 index += 2;
             }
@@ -269,6 +275,11 @@ fn parse_goal_start(tokens: &[String]) -> Result<CommandResult, String> {
                 verify_timeout_seconds = Some(parse_goal_u64(value, "--verify-timeout")?);
                 index += 2;
             }
+            "--" => {
+                // 终止符：其后的 token 全部归入目标，允许目标包含 --flag 字面量。
+                objective.extend(tokens[index + 1..].iter().cloned());
+                break;
+            }
             flag if flag.starts_with("--") => {
                 return Err(format!("未知参数：{flag}"));
             }
@@ -311,7 +322,8 @@ fn parse_goal_u64(value: &str, flag: &str) -> Result<u64, String> {
         .map_err(|_| format!("参数 {flag} 需要非负整数，收到：{value}"))
 }
 
-/// 按空白切分，支持双引号包裹带空格的参数与 `\"` 转义。
+/// 按空白切分，支持双引号包裹带空格的参数；仅 `\"` 与 `\\` 是转义，
+/// 其余反斜杠原样保留（验证命令常含 `\.`、`\n` 等正则/printf 序列）。
 fn tokenize_goal_args(input: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -320,11 +332,15 @@ fn tokenize_goal_args(input: &str) -> Result<Vec<String>, String> {
     while let Some(c) = chars.next() {
         match c {
             '"' => in_quotes = !in_quotes,
-            '\\' if in_quotes => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
+            '\\' if in_quotes => match chars.next() {
+                Some('"') => current.push('"'),
+                Some('\\') => current.push('\\'),
+                Some(other) => {
+                    current.push('\\');
+                    current.push(other);
                 }
-            }
+                None => current.push('\\'),
+            },
             c if c.is_whitespace() && !in_quotes => {
                 if !current.is_empty() {
                     tokens.push(std::mem::take(&mut current));
@@ -725,5 +741,47 @@ mod goal_command_tests {
         assert!(matches!(parse("continue"), CommandResult::GoalContinue));
         assert!(matches!(parse("stop"), CommandResult::GoalStop));
         assert!(matches!(parse("status extra"), CommandResult::Info(_)));
+    }
+
+    #[test]
+    fn verify_value_starting_with_flag_is_rejected() {
+        let CommandResult::Info(text) =
+            parse("start --max-iterations 3 --verify --max-duration 60 修好")
+        else {
+            panic!("expected usage info");
+        };
+        assert!(text.contains("--verify"));
+        assert!(text.contains("下一个参数以 -- 开头"));
+    }
+
+    #[test]
+    fn double_dash_terminator_allows_flag_like_objective() {
+        let CommandResult::GoalStart {
+            objective,
+            verify_command,
+            ..
+        } = parse(r#"start --verify "true" -- 修复 --help 输出"#)
+        else {
+            panic!("expected GoalStart");
+        };
+        assert_eq!(verify_command, "true");
+        assert_eq!(objective, "修复 --help 输出");
+    }
+
+    #[test]
+    fn backslashes_in_verify_are_preserved() {
+        let CommandResult::GoalStart { verify_command, .. } =
+            parse(r#"start --verify "printf 'a\nb' && grep -o 'foo\.bar' x" 目标"#)
+        else {
+            panic!("expected GoalStart");
+        };
+        assert!(
+            verify_command.contains(r"a\nb"),
+            "printf 的 \\n 不能被吞掉：{verify_command}"
+        );
+        assert!(
+            verify_command.contains(r"foo\.bar"),
+            "正则的 \\. 不能被吞掉：{verify_command}"
+        );
     }
 }

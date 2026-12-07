@@ -141,6 +141,8 @@ pub struct TurnOutcome {
     pub context_overflow: bool,
     pub stationarity_stopped: bool,
     pub user_interrupted: bool,
+    /// 系统停止（执行预算/最大 token 等），与用户中断区分。
+    pub system_stopped: bool,
     /// 本轮修改过的文件数（`CodingTurnState::edited_count`）。
     pub edited_files: usize,
 }
@@ -295,6 +297,9 @@ impl GoalSupervisor {
         if outcome.user_interrupted {
             return Some(self.stop("用户中断，目标已停止。"));
         }
+        if outcome.system_stopped {
+            return Some(self.stop("系统停止（执行预算/终止），目标已停止。"));
+        }
         self.iterations_done = self.iterations_done.saturating_add(1);
         self.last_edited_files = outcome.edited_files;
         self.phase = GoalPhase::Verifying;
@@ -367,8 +372,10 @@ impl GoalSupervisor {
         if let Some(reason) = self.budget_stop_reason(cost_now_usd) {
             return self.stop(reason);
         }
-        if let Some(result) = self.last_verify.clone()
-            && result.success
+        if self
+            .last_verify
+            .as_ref()
+            .is_some_and(|result| result.success)
         {
             self.phase = GoalPhase::Completed;
             return GoalAction::Complete {
@@ -379,8 +386,8 @@ impl GoalSupervisor {
             };
         }
         self.phase = GoalPhase::Running;
-        let prompt = match self.last_verify.clone() {
-            Some(result) => self.continue_prompt(&result),
+        let prompt = match self.last_verify.as_ref() {
+            Some(result) => self.continue_prompt(result),
             None => format!(
                 "[goal {}/{}] 继续推进目标：{}\n验证命令：{}\n请直接修改/验证；不要只解释，也不要自行宣布完成。",
                 self.iterations_done.saturating_add(1),
@@ -759,6 +766,13 @@ mod tests {
                     ..Default::default()
                 },
                 "用户中断",
+            ),
+            (
+                TurnOutcome {
+                    system_stopped: true,
+                    ..Default::default()
+                },
+                "系统停止",
             ),
         ] {
             let mut goal = GoalSupervisor::new(spec(5, 0), 0.0);

@@ -18,7 +18,7 @@
 - `cargo fmt --all`：通过（2026-12-07，PASS7 残余修复）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 731（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 5、print_mode_session 1、print_mode_goal 3、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-08，Goal Supervisor 后）
+- `cargo test --workspace`：lib 735（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-08，OCR PASS15 修复后）
 - PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
 - PASS13（2026-12-07）：L-4 loop context 注入、L-5 turn 观察钩子与 L-6 Rhai 暴露完成；L-7 可见 steering 评估后暂缓。
 
@@ -576,6 +576,53 @@
   - print：`--goal`、`--goal-verify`、`--goal-max-iterations`、`--goal-checkpoint-every`、`--goal-max-cost`、`--goal-max-duration`、`--goal-verify-timeout`；首轮使用 goal prompt，每轮失败后续跑；忽略交互 checkpoint；`--json` 仅在启用 goal 时附加 `goal: {iterations, completed, stopReason, lastExitCode}`；goal 每轮重置 recovery/gate/stationarity/coding 预算。
   - 续跑提示全部是可见、持久化的 user 消息（`[goal N/M] ...`），不写 `[loop-context]`、不改系统提示，缓存保持 append-only；goal 状态仅内存，不跨会话/进程。
   验证：`agent::goal` 10 项状态机测试、`goal_command_tests` 4 项解析测试、`goal_runner` 4 项执行/超时测试、`print_mode_goal` 3 项脚本化 SSE 集成测试、args goal 解析 2 项；`fmt/check/clippy/test --workspace` 全过（lib 731，print_mode_goal 3）。
+
+---
+
+## 第十五轮（2026-12-08，OCR PASS15）
+
+> 使用 `ocr` v1.14.9（`deepseek` + `deepseek-flash`）审查 `0be319c^..HEAD` 的 Goal Supervisor 代码：19 个代码文件（用户排除 `*.md`，tests 默认排除）。运行 2m08s、802,889 tokens，`status=partial`：500k 聚合预算被超出，4 个分组均报 `review_limit_reached`，19 项中 11 项未完成。下列 10 条来自已完成部分，逐条复核全部成立并修复；覆盖率缺口见本节末尾。
+>
+> 修复完成后对工作区修复 diff 又跑了一轮 OCR（10 个代码文件，356,802 tokens，`status=partial`，8/10 项因预算未完成），新增 2 条低风险意见（P3-72/P3-73），同样已修复。
+
+### P1（功能 / 退出契约）
+
+- [x] **P1-31** print 模式 goal 与溢出恢复冲突：goal 回合遇到上下文溢出时 `on_turn_finished` 先把 supervisor 置为 `Failed` 并设置 `report.error`；外层溢出恢复随后压缩、清空 error、重发原 goal prompt 并 `continue 'turns`，但 supervisor 已终止，之后永远返回 `None`，验证不再运行、`goal` 报告缺失，最终以 `ok:true` 退出，停止原因也被吞掉。
+  已解决（2026-12-08）：当 `overflow_detected && overflow_recovery && overflow_retries < overflow_retry_limit` 时跳过 goal 判定，保持 `Running` 交给外层重试；恢复失败/关闭时才由 goal 判定为失败。回归测试 `goal_survives_overflow_recovery_and_then_verifies`（413 → 两条摘要 → 重试 → 验证通过）。
+
+### P2（行为 / 参数契约）
+
+- [x] **P2-46** print 模式把 `[Agent stopped: ...]`（执行预算/最大 token）当作 `user_interrupted`，错误显示“用户中断”；且该标志跨 goal 轮粘滞，一旦某轮出现就永久停止后续目标。
+  已解决（2026-12-08）：`TurnOutcome` 增加 `system_stopped`，goal 映射为“系统停止（执行预算/终止）”；`system_stop_detected` 移入 `'turns` 每轮作用域，不再跨轮粘滞。状态机测试覆盖 system_stopped。
+- [x] **P2-47** `/goal` 参数 tokenizer 在双引号内无条件吞掉反斜杠，`--verify "printf 'a\nb'"` 变成 `anb`、`grep '\.'` 变成 `.`，静默改写唯一的完成判定命令。
+  已解决（2026-12-08）：仅 `\"` 与 `\\` 转义，其余反斜杠原样保留；回归测试 `backslashes_in_verify_are_preserved`。
+- [x] **P2-48** `--goal-*` 子参数在缺少 `--goal` 时除 `--goal-verify` 外都被静默忽略。
+  已解决（2026-12-08）：`args::goal_parent_error` 汇总所有 goal 子参数并在缺 `--goal` 时报错；回归测试 `goal_subflags_require_goal_parent`。
+- [x] **P2-49** skill/模板展开路径在暂停 goal 之前提前返回，用户消息被 supervisor 当成 goal 轮次自动验证并续跑。
+  已解决（2026-12-08）：展开分支在提交前同样调用 `pause_goal("检测到用户输入")`。
+
+### P3（健壮性 / 低风险）
+
+- [x] **P3-67** `--verify` 无条件下一个 token 作为命令，`--verify --max-duration 60` 会把 flag 当命令。
+  已解决（2026-12-08）：取值以 `--` 开头时报用法错误；回归测试 `verify_value_starting_with_flag_is_rejected`。
+- [x] **P3-68** 目标文本中以 `--` 开头的词无法表达（引号在 token 化后失效）。
+  已解决（2026-12-08）：支持 `--` 终止符，其后全部归入目标；回归测试 `double_dash_terminator_allows_flag_like_objective`。
+- [x] **P3-69** `pre_exec` 忽略 `setpgid` 返回值，失败时超时/取消无法杀掉子进程组。
+  已解决（2026-12-08）：`setpgid` 失败即让 spawn 报错，并补充 `SAFETY` 注释。
+- [x] **P3-70** `continue_after_checkpoint` 无谓克隆 `last_verify.output_tail`。
+  已解决（2026-12-08）：改为借用。
+- [x] **P3-71** TUI 验证任务的 `JoinHandle` 被丢弃；`/goal stop`、暂停、会话切换只丢弃 oneshot 接收端，验证命令仍可能继续运行并修改工作区。
+  已解决（2026-12-08）：`App` 保存 `goal_verify_handle`，暂停/停止/清空时 abort；`goal_runner` 增加 `ProcessGroupGuard`，future 被取消时 drop 即杀整个进程组（正常完成先 disarm）。
+- [x] **P3-72** `--verify` 缺值错误提示“把验证命令放在引号里”无效：tokenizer 会去掉引号，`--verify "--max-duration"` 仍被同一条检查拒绝。
+  已解决（2026-12-08）：提示改为“检查是否漏写验证命令或调整参数顺序”。
+- [x] **P3-73** `goal_parent_error` 只在 print 分支执行，交互式 `rab --goal-max-iterations 5` 仍静默忽略。
+  已解决（2026-12-08）：校验移到 settings/model 加载之后、两种模式分发之前；`--json` 仍按契约输出错误对象。
+
+### OCR 覆盖率备注
+
+- 第一轮 `status=partial`：`builtin` 组 grace round 完成；`goal core`、`UI`、`cli/main` 三组 grace round 未完成，第二轮被预算跳过。上述 10 条来自已完成部分，不代表全部文件已被审查。
+- 第二轮（修复 diff）`status=partial`：`cli/main` 组中断，8/10 项未完成；2 条意见来自已完成部分。
+- 若需要完整覆盖，建议以更大 `--max-tokens-budget`（例如 1.5M）或按分组/文件范围复跑；第一轮 session id 为 `3ecaffbc-207e-4a0a-bba3-460beabc577d`。
 
 ---
 
