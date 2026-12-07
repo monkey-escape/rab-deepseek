@@ -29,6 +29,29 @@ struct JsonReport {
     rejected: Vec<String>,
 }
 
+/// 自动压缩收尾结果（仅用于决定 print 模式提示文案）。
+enum AutoCompactOutcome {
+    Done,
+    Skipped,
+    Failed(String),
+}
+
+/// 合并自动压缩结果：无论成功还是失败，都先把已落账的摘要 usage 并入
+/// `--json`。分段摘要第二段失败时第一段已经计费，不能只留在会话记录里
+/// （P3-42）。
+fn apply_auto_compact_result(
+    report: &mut JsonReport,
+    outcome: Result<bool, String>,
+    pending_summary_usage: Option<Usage>,
+) -> AutoCompactOutcome {
+    report.absorb_summary_usage(pending_summary_usage);
+    match outcome {
+        Ok(true) => AutoCompactOutcome::Done,
+        Ok(false) => AutoCompactOutcome::Skipped,
+        Err(error) => AutoCompactOutcome::Failed(error),
+    }
+}
+
 /// One tool invocation, as reported in the JSON result.
 struct ToolRecord {
     id: String,
@@ -45,6 +68,14 @@ impl JsonReport {
         self.usage.cache_read += usage.cache_read;
         self.usage.cache_write += usage.cache_write;
         self.usage.total_tokens += usage.total_tokens;
+    }
+
+    /// 摘要请求没有 assistant 消息，其 usage 由会话单独记账；无论压缩
+    /// 成功还是失败，只要该段已向 provider 计费就必须并入 `--json`。
+    fn absorb_summary_usage(&mut self, usage: Option<Usage>) {
+        if let Some(usage) = usage {
+            self.add_usage(&usage);
+        }
     }
 
     fn to_json(&self, duration_ms: u64) -> serde_json::Value {
@@ -529,9 +560,7 @@ pub async fn run_print_mode(
                     tool_starts.clear();
                     report.usage = Usage::default();
                     // 摘要请求没有 assistant 消息，单独并入 JSON usage。
-                    if let Some(summary_usage) = agent_session.take_last_summary_usage() {
-                        report.add_usage(&summary_usage);
-                    }
+                    report.absorb_summary_usage(agent_session.take_last_summary_usage());
                     eprintln!("{} 上下文已压缩，正在重试…", colored::Colorize::yellow("!"));
                     // 把压缩后的历史同步给运行中的 Agent，再重发完整 user 消息
                     //（含图片）。两条命令在同一通道内按序执行。
@@ -561,9 +590,7 @@ pub async fn run_print_mode(
                     report.error = Some(msg);
                     // 分段摘要可能已有一段落账；失败退出也应把已计费的
                     // usage 并入 JSON，而不是只留在会话记录里（P3-42）。
-                    if let Some(summary_usage) = agent_session.take_last_summary_usage() {
-                        report.add_usage(&summary_usage);
-                    }
+                    report.absorb_summary_usage(agent_session.take_last_summary_usage());
                 }
             }
         } else if overflow_detected {
@@ -584,18 +611,22 @@ pub async fn run_print_mode(
     let _ = agent_handle.await;
 
     // Run auto-compaction if needed
-    match agent_session.check_auto_compact().await {
-        Ok(true) => {
-            if let Some(summary_usage) = agent_session.take_last_summary_usage() {
-                report.add_usage(&summary_usage);
-            }
+    let outcome = agent_session.check_auto_compact().await;
+    match apply_auto_compact_result(
+        &mut report,
+        outcome,
+        agent_session.take_last_summary_usage(),
+    ) {
+        AutoCompactOutcome::Done => {
             eprintln!("{}", colored::Colorize::dimmed("✓ 压缩已完成"));
         }
-        Ok(false) => {}
-        Err(e) => eprintln!(
-            "{}",
-            colored::Colorize::yellow(format!("自动压缩已跳过：{}", e).as_str())
-        ),
+        AutoCompactOutcome::Skipped => {}
+        AutoCompactOutcome::Failed(message) => {
+            eprintln!(
+                "{}",
+                colored::Colorize::yellow(format!("自动压缩已跳过：{message}").as_str())
+            );
+        }
     }
 
     // print 模式结束时清理可能存在的后台任务。
@@ -659,6 +690,30 @@ mod tests {
         let value = report.to_json(0);
         assert_eq!(value["ok"], false);
         assert_eq!(value["error"], "网络错误");
+    }
+
+    /// P3-42：主流程后自动压缩失败时，第一段已计费的摘要 usage 仍要进入 JSON。
+    #[test]
+    fn failed_auto_compaction_still_reports_pending_summary_usage() {
+        let mut report = JsonReport::default();
+        let usage = Usage {
+            input: 10,
+            output: 5,
+            total_tokens: 15,
+            ..Usage::default()
+        };
+        let outcome =
+            apply_auto_compact_result(&mut report, Err("第二段摘要失败".to_string()), Some(usage));
+        assert!(matches!(outcome, AutoCompactOutcome::Failed(_)));
+        assert_eq!(report.usage.input, 10);
+        assert_eq!(report.usage.output, 5);
+        assert_eq!(report.usage.total_tokens, 15);
+
+        // 没有待合并 usage 时保持原值。
+        let mut report = JsonReport::default();
+        let outcome = apply_auto_compact_result(&mut report, Ok(false), None);
+        assert!(matches!(outcome, AutoCompactOutcome::Skipped));
+        assert_eq!(report.usage.total_tokens, 0);
     }
 
     #[test]
