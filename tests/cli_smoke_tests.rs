@@ -312,8 +312,14 @@ fn session_prune_images_dry_run_then_rewrite() {
     let mut body =
         String::from("{\"id\":\"s1\",\"cwd\":\"/x\",\"createdAt\":\"2026-12-01T00:00:00Z\"}\n");
     for index in 1..=3 {
+        // 同一分支：每个条目的 parent 指向前一条。
+        let parent = if index == 1 {
+            "null".to_string()
+        } else {
+            format!("\"e{}\"", index - 1)
+        };
         body.push_str(&format!(
-            "{{\"id\":\"e{index}\",\"parent_id\":null,\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"msg-{index}\"}},{{\"type\":\"image\",\"data\":\"QUJD\",\"mimeType\":\"image/png\"}}],\"timestamp\":{index}}},\"timestamp\":{index}}}\n"
+            "{{\"id\":\"e{index}\",\"parent_id\":{parent},\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"msg-{index}\"}},{{\"type\":\"image\",\"data\":\"QUJD\",\"mimeType\":\"image/png\"}}],\"timestamp\":{index}}},\"timestamp\":{index}}}\n"
         ));
     }
     std::fs::write(&path, &body).unwrap();
@@ -379,8 +385,14 @@ fn relative_session_dir_keeps_the_original_file() {
     let mut body =
         String::from("{\"id\":\"rel-1\",\"cwd\":\"/x\",\"createdAt\":\"2026-12-01T00:00:00Z\"}\n");
     for index in 1..=2 {
+        // 同一分支：每个条目的 parent 指向前一条。
+        let parent = if index == 1 {
+            "null".to_string()
+        } else {
+            format!("\"e{}\"", index - 1)
+        };
         body.push_str(&format!(
-            "{{\"id\":\"e{index}\",\"parent_id\":null,\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"m{index}\"}},{{\"type\":\"image\",\"data\":\"QUJD\",\"mimeType\":\"image/png\"}}],\"timestamp\":{index}}},\"timestamp\":{index}}}\n"
+            "{{\"id\":\"e{index}\",\"parent_id\":{parent},\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"m{index}\"}},{{\"type\":\"image\",\"data\":\"QUJD\",\"mimeType\":\"image/png\"}}],\"timestamp\":{index}}},\"timestamp\":{index}}}\n"
         ));
     }
     std::fs::write(&path, &body).unwrap();

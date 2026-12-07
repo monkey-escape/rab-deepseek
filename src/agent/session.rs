@@ -95,9 +95,11 @@ pub struct ImagePruneReport {
 }
 
 impl Session {
-    /// 清理会话中较早的图片块：保留最新 `keep` 张，其余替换为文本占位。
+    /// 清理当前分支上较早的图片块：保留最新 `keep` 张，其余替换为文本占位。
     ///
-    /// 只改内存与当前会话文件；`dry_run` 只统计不写入。分支头保持不变。
+    /// 只处理根→当前 head 这条分支；其他分支的图片原样保留。占位符优先并入
+    /// 相邻文本块，避免额外增加内容块。只改内存与当前会话文件；`dry_run`
+    /// 只统计不写入。分支头保持不变。
     pub fn prune_images(&mut self, keep: usize, dry_run: bool) -> anyhow::Result<ImagePruneReport> {
         // dry-run 允许在尚未落盘时只做统计（不写文件）；真正清理必须已有文件。
         let path = self.file_path.clone();
@@ -120,9 +122,20 @@ impl Session {
             docs.push(value);
         }
 
-        // 按文件顺序记录图片块位置，后面保留最新的 `keep` 张。
+        // 只统计当前分支（根→head）的图片；其他分支原样保留。
+        let branch_ids: std::collections::HashSet<String> = self
+            .get_branch(None)
+            .into_iter()
+            .map(|entry| entry.id.clone())
+            .collect();
         let mut locations: Vec<(usize, usize)> = Vec::new();
         for (line_index, doc) in docs.iter().enumerate() {
+            let Some(entry_id) = doc.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !branch_ids.contains(entry_id) {
+                continue;
+            }
             if let Some(content) = doc.pointer("/message/content").and_then(|v| v.as_array()) {
                 for (block_index, block) in content.iter().enumerate() {
                     if block.get("type").and_then(|v| v.as_str()) == Some("image") {
@@ -146,15 +159,15 @@ impl Session {
             });
         }
 
-        for &(line_index, block_index) in &locations[..removed] {
+        // 同一行内从后往前处理，删除块后前面的索引仍然有效。
+        let mut removals = locations[..removed].to_vec();
+        removals.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        for (line_index, block_index) in removals {
             if let Some(content) = docs[line_index]
                 .pointer_mut("/message/content")
                 .and_then(|v| v.as_array_mut())
             {
-                content[block_index] = serde_json::json!({
-                    "type": "text",
-                    "text": "[图片已清理]",
-                });
+                merge_image_placeholder(content, block_index);
             }
         }
 
@@ -170,18 +183,21 @@ impl Session {
                 anyhow::bail!("当前会话未持久化，无法清理图片");
             };
             let head = self.inner.head().map(str::to_string);
-            let new_inner = YoagentSession::from_jsonl(&new_jsonl)
+            let mut new_inner = YoagentSession::from_jsonl(&new_jsonl)
                 .map_err(|e| anyhow::anyhow!("清理后的会话无法重建，已中止：{e}"))?;
             let new_entries = new_inner.entries().len();
+            // 写盘前先恢复 head：失败时直接中止，避免落盘后无法回到原分支。
+            if let Some(head) = head.as_deref()
+                && let Err(e) = new_inner.seek(head)
+            {
+                anyhow::bail!("清理后无法恢复当前分支 head（{head}），已中止：{e}");
+            }
 
             // 先落盘，成功后再替换内存与持久化状态：写失败时内存保持原样，
             // 后续 flush 会因 entry 数变化走全量重写，盘/内存不会永久分叉。
             write_session_atomic(&path, &format!("{meta_line}\n{new_jsonl}\n"))?;
 
             self.inner = new_inner;
-            if let Some(head) = head {
-                let _ = self.inner.seek(&head);
-            }
             self.persisted_entries = new_entries;
             self.persisted_meta = Some(meta_line.clone());
             bytes_after = fs::metadata(&path).map(|m| m.len()).unwrap_or(bytes_after);
@@ -196,6 +212,32 @@ impl Session {
             dry_run,
         })
     }
+}
+
+/// 把图片块替换为占位符：优先并入相邻文本块，避免多出一个内容块。
+fn merge_image_placeholder(content: &mut Vec<serde_json::Value>, index: usize) {
+    const PLACEHOLDER: &str = "[图片已清理]";
+    let is_text =
+        |block: &serde_json::Value| block.get("type").and_then(|v| v.as_str()) == Some("text");
+
+    if index > 0 && is_text(&content[index - 1]) {
+        if let Some(serde_json::Value::String(text)) = content[index - 1].get_mut("text") {
+            text.push_str(PLACEHOLDER);
+        }
+        content.remove(index);
+        return;
+    }
+    if content.get(index + 1).is_some_and(is_text) {
+        if let Some(serde_json::Value::String(text)) = content[index + 1].get_mut("text") {
+            text.insert_str(0, PLACEHOLDER);
+        }
+        content.remove(index);
+        return;
+    }
+    content[index] = serde_json::json!({
+        "type": "text",
+        "text": PLACEHOLDER,
+    });
 }
 
 /// 解析失败后的空会话：保留原路径，`persisted_meta = None` 让下一次 flush
@@ -1888,6 +1930,8 @@ mod tests {
 
         let report = s.prune_images(1, false).unwrap();
         assert_eq!((report.found, report.kept, report.removed), (3, 1, 2));
+        // dry-run 报告的就是将要写出的完整 JSONL 字节数。
+        assert_eq!(dry.bytes_after, report.bytes_after);
         let after = fs::read_to_string(&path).unwrap();
         assert_eq!(after.matches("\"type\":\"image\"").count(), 1);
         assert_eq!(after.matches("[图片已清理]").count(), 2);
@@ -2622,8 +2666,14 @@ mod tests {
         let mut body = String::from(meta);
         body.push('\n');
         for index in 1..=2 {
+            // 同一分支：e2 的 parent 指向 e1（否则当前分支只含 e2）。
+            let parent = if index == 1 {
+                "null".to_string()
+            } else {
+                format!("\"e{}\"", index - 1)
+            };
             body.push_str(&format!(
-                "{{\"id\":\"e{index}\",\"parent_id\":null,\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"m{index}\"}},{{\"type\":\"image\",\"data\":\"QUJD\",\"mimeType\":\"image/png\"}}],\"timestamp\":{index}}},\"timestamp\":{index}}}\n"
+                "{{\"id\":\"e{index}\",\"parent_id\":{parent},\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"m{index}\"}},{{\"type\":\"image\",\"data\":\"QUJD\",\"mimeType\":\"image/png\"}}],\"timestamp\":{index}}},\"timestamp\":{index}}}\n"
             ));
         }
         std::fs::write(&path, &body).unwrap();
@@ -2777,5 +2827,76 @@ mod tests {
         assert!(s.build_context().messages.is_empty());
         // 没有孤儿时是 no-op。
         assert!(!s.prune_orphan_user_message());
+    }
+
+    fn image_user(text: &str, timestamp: u64) -> AgentMessage {
+        AgentMessage::Llm(Message::User {
+            content: vec![
+                Content::Text {
+                    text: text.to_string(),
+                },
+                Content::Image {
+                    data: "QUJD".to_string(),
+                    mime_type: "image/png".to_string(),
+                },
+            ],
+            timestamp,
+        })
+    }
+
+    /// P1-8/D-4：prune-images 只处理当前分支，其他分支的图片原样保留；
+    /// 占位符并入相邻文本块，不额外增加内容块。
+    #[test]
+    fn prune_images_only_touches_the_current_branch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut s = Session::create(&cwd, &sessions_dir).unwrap();
+
+        let main_1 = s.append_message(image_user("main-1", 1));
+        let main_2 = s.append_message(image_user("main-2", 2));
+        s.set_leaf_id(&main_1).unwrap();
+        let branch_1 = s.append_message(image_user("branch-1", 3));
+        let branch_2 = s.append_message(image_user("branch-2", 4));
+        s.set_leaf_id(&main_2).unwrap();
+        s.flush(Some(&sessions_dir)).unwrap();
+
+        let report = s.prune_images(1, false).unwrap();
+        assert_eq!((report.found, report.kept, report.removed), (2, 1, 1));
+        assert_eq!(s.get_leaf_id().as_deref(), Some(main_2.as_str()));
+
+        let context = s.build_context().messages;
+        let current_images: usize = context
+            .iter()
+            .map(|msg| match msg {
+                AgentMessage::Llm(Message::User { content, .. }) => {
+                    crate::util::image::count_images(content)
+                }
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(current_images, 1, "当前分支应只保留最新 1 张图片");
+        match context.first() {
+            Some(AgentMessage::Llm(Message::User { content, .. })) => {
+                assert_eq!(content.len(), 1, "占位符应并入相邻文本块");
+                assert!(
+                    crate::agent::types::content_text(content).contains("main-1[图片已清理]"),
+                    "content={content:?}"
+                );
+            }
+            other => panic!("unexpected first message: {other:?}"),
+        }
+
+        for id in [branch_1, branch_2] {
+            let entry = s.get_entry(&id).expect("branch entry kept");
+            match &entry.message {
+                AgentMessage::Llm(Message::User { content, .. }) => {
+                    assert_eq!(crate::util::image::count_images(content), 1);
+                    assert!(!crate::agent::types::content_text(content).contains("已清理"));
+                }
+                other => panic!("unexpected branch message: {other:?}"),
+            }
+        }
     }
 }

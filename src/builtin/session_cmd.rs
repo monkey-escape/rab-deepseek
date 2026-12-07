@@ -60,7 +60,7 @@ pub(crate) fn format_prune_report(report: &ImagePruneReport) -> String {
         "会话图片清理完成"
     };
     let mut text = format!(
-        "{prefix}：发现 {} 张，保留最新 {} 张，清理 {} 张；{} → {}",
+        "{prefix}：当前分支发现 {} 张，保留最新 {} 张，清理 {} 张；{} → {}",
         report.found,
         report.kept,
         report.removed,
