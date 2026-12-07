@@ -25,7 +25,7 @@ fn should_append_text_message(resend_complete_message: bool, had_preloaded: bool
 pub(super) fn reject_user_prompt(app: &mut App, prompt: &str, editor_text: &str) -> bool {
     let rejection = crate::extension::run_user_prompt_hooks(prompt);
     let rejected = rejection.is_some();
-    let warnings = crate::extension::take_hook_warnings();
+    let warnings = pending_hook_warnings();
     let mut status = Vec::new();
     if let Some((name, reason)) = rejection {
         let reason = reason.trim();
@@ -36,7 +36,9 @@ pub(super) fn reject_user_prompt(app: &mut App, prompt: &str, editor_text: &str)
         };
         status.push(format!("提示词被扩展「{name}」拒绝：{detail}"));
     }
-    status.extend(warnings);
+    if let Some(warnings) = warnings {
+        status.push(warnings);
+    }
     if !status.is_empty() {
         show_status(app, status.join("；"));
     }
@@ -44,6 +46,23 @@ pub(super) fn reject_user_prompt(app: &mut App, prompt: &str, editor_text: &str)
         app.editor.borrow_mut().editor.set_text(editor_text);
     }
     rejected
+}
+
+/// 取走排队的钩子告警并拼成一条状态文本（P3-54）。
+pub(super) fn pending_hook_warnings() -> Option<String> {
+    let warnings = crate::extension::take_hook_warnings();
+    (!warnings.is_empty()).then(|| warnings.join("；"))
+}
+
+/// 合并回合结束时的 provider 错误与钩子告警，避免后写的状态覆盖前者。
+pub(super) fn combine_turn_status(
+    provider_error: Option<String>,
+    hook_warnings: Option<String>,
+) -> Option<String> {
+    match (provider_error, hook_warnings) {
+        (Some(error), Some(warnings)) => Some(format!("{error}；{warnings}")),
+        (error, warnings) => error.or(warnings),
+    }
 }
 
 /// 回合来源分类。
@@ -697,7 +716,9 @@ pub async fn handle_auto_compact(app: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{TurnStartKind, classify_turn_start, should_append_text_message};
+    use super::{
+        TurnStartKind, classify_turn_start, combine_turn_status, should_append_text_message,
+    };
 
     /// P3-33：Alt+P 收回溢出重试消息后重新提交，必须按普通回合处理，
     /// 从而重置 `overflow_recoveries`，而不是继续消耗恢复额度。
@@ -716,6 +737,28 @@ mod tests {
             classify_turn_start(true, true, false),
             TurnStartKind::StopGate
         );
+    }
+
+    /// P3-54：回合结束状态合并 provider 错误与钩子告警，后写者不覆盖前者。
+    #[test]
+    fn turn_status_merges_provider_error_and_hook_warnings() {
+        assert_eq!(
+            combine_turn_status(Some("供应商错误：boom".to_string()), None).as_deref(),
+            Some("供应商错误：boom")
+        );
+        assert_eq!(
+            combine_turn_status(None, Some("扩展钩子 panic".to_string())).as_deref(),
+            Some("扩展钩子 panic")
+        );
+        assert_eq!(
+            combine_turn_status(
+                Some("供应商错误：boom".to_string()),
+                Some("扩展钩子 panic".to_string())
+            )
+            .as_deref(),
+            Some("供应商错误：boom；扩展钩子 panic")
+        );
+        assert_eq!(combine_turn_status(None, None), None);
     }
 
     #[test]

@@ -209,15 +209,19 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
             if let Some(ref s) = app.session {
                 app.footer.borrow_mut().refresh_from_session(s.session());
             }
-            // Surface provider errors carried by the turn's final message.
-            if let Some(err) = crate::agent::types::message_error(&message) {
-                super::show_status(
-                    app,
-                    format!(
-                        "供应商错误：{}",
-                        crate::agent::types::humanize_provider_error(err)
-                    ),
-                );
+            // Surface provider errors carried by the turn's final message, together
+            // with any hook warnings recorded during the turn (P3-54).
+            let provider_error = crate::agent::types::message_error(&message).map(|err| {
+                format!(
+                    "供应商错误：{}",
+                    crate::agent::types::humanize_provider_error(err)
+                )
+            });
+            if let Some(status) = super::agent::combine_turn_status(
+                provider_error,
+                super::agent::pending_hook_warnings(),
+            ) {
+                super::show_status(app, status);
             }
             // Pi-compatible shouldStopAfterTurn: if stop was requested, save
             // the steer/follow-up queues so they're preserved for the next run
