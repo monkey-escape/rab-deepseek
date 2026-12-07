@@ -9,10 +9,11 @@ use std::sync::{Mutex, RwLock};
 
 use crate::extension::types::{
     AfterHook, AfterToolCallResult, BeforeHook, BeforeToolCallResult, HookRegistration,
-    SessionEndContext, SessionEndHookRegistration, StopContext, StopHookRegistration,
-    UserPromptContext, UserPromptHookRegistration,
+    LoopContext, LoopContextHookRegistration, SessionEndContext, SessionEndHookRegistration,
+    StopContext, StopHookRegistration, TurnContext, TurnHookRegistration, UserPromptContext,
+    UserPromptHookRegistration,
 };
-use yoagent::types::ToolResult;
+use yoagent::types::{Message, ToolResult};
 
 struct ToolHookSet {
     before: Vec<BeforeHook>,
@@ -30,6 +31,12 @@ static USER_PROMPT_HOOKS: RwLock<Option<Vec<UserPromptHookRegistration>>> = RwLo
 
 /// `SessionEnd` hooks: notified when a session/process ends.
 static SESSION_END_HOOKS: RwLock<Option<Vec<SessionEndHookRegistration>>> = RwLock::new(None);
+
+/// Per-request loop context hooks: append hidden text to the request tail.
+static LOOP_CONTEXT_HOOKS: RwLock<Option<Vec<LoopContextHookRegistration>>> = RwLock::new(None);
+
+/// Turn-level observation hooks (start/end).
+static TURN_HOOKS: RwLock<Option<Vec<TurnHookRegistration>>> = RwLock::new(None);
 
 /// 钩子执行失败的进程内告警队列：Rhai 脚本错误只写 stderr 时，TUI 的
 /// 重绘会把整行覆盖掉；TUI 在运行 user-prompt 钩子后取走并显示到状态栏（P3-40）。
@@ -122,6 +129,14 @@ pub fn install_extension_hooks<'a>(
         .flat_map(|ext| ext.session_end_hooks())
         .collect();
     register_session_end_hooks(&session_end_hooks);
+    let loop_context_hooks: Vec<LoopContextHookRegistration> = extensions
+        .iter()
+        .flat_map(|ext| ext.loop_context_hooks())
+        .collect();
+    register_loop_context_hooks(&loop_context_hooks);
+    let turn_hooks: Vec<TurnHookRegistration> =
+        extensions.iter().flat_map(|ext| ext.turn_hooks()).collect();
+    register_turn_hooks(&turn_hooks);
 }
 
 /// Clear all registered extension hooks.
@@ -167,6 +182,8 @@ pub fn run_stop_hooks(ctx: &StopContext) -> Option<(String, String)> {
 pub fn clear_lifecycle_hooks() {
     *USER_PROMPT_HOOKS.write().unwrap() = None;
     *SESSION_END_HOOKS.write().unwrap() = None;
+    *LOOP_CONTEXT_HOOKS.write().unwrap() = None;
+    *TURN_HOOKS.write().unwrap() = None;
 }
 
 pub fn register_user_prompt_hooks(registrations: &[UserPromptHookRegistration]) {
@@ -179,6 +196,94 @@ pub fn register_session_end_hooks(registrations: &[SessionEndHookRegistration]) 
     let mut hooks = SESSION_END_HOOKS.write().unwrap();
     let list = hooks.get_or_insert_with(Vec::new);
     list.extend(registrations.iter().cloned());
+}
+
+pub fn clear_loop_context_hooks() {
+    *LOOP_CONTEXT_HOOKS.write().unwrap() = None;
+}
+
+pub fn register_loop_context_hooks(registrations: &[LoopContextHookRegistration]) {
+    let mut hooks = LOOP_CONTEXT_HOOKS.write().unwrap();
+    let list = hooks.get_or_insert_with(Vec::new);
+    list.extend(registrations.iter().cloned());
+}
+
+/// Run loop context hooks in registration order.
+///
+/// The result is bounded (8 fragments / 4000 chars per request), deduplicated,
+/// and panic-isolated per registration. The caller appends it to the request
+/// tail only; it is never written to session history.
+pub fn run_loop_context_hooks(messages: &[Message]) -> Vec<String> {
+    const MAX_FRAGMENTS: usize = 8;
+    const MAX_CHARS: usize = 4000;
+
+    let hooks: Vec<LoopContextHookRegistration> = {
+        let Ok(guard) = LOOP_CONTEXT_HOOKS.read() else {
+            return Vec::new();
+        };
+        let Some(hooks) = guard.as_ref() else {
+            return Vec::new();
+        };
+        hooks.clone()
+    };
+    let ctx = LoopContext { messages };
+    let mut out: Vec<String> = Vec::new();
+    let mut chars = 0usize;
+    for reg in &hooks {
+        let Ok(fragments) = catch_hook_panic(reg.name.as_ref(), || (reg.hook)(&ctx)) else {
+            continue;
+        };
+        for fragment in fragments {
+            let fragment = fragment.trim();
+            if fragment.is_empty() || out.iter().any(|existing| existing.as_str() == fragment) {
+                continue;
+            }
+            if out.len() >= MAX_FRAGMENTS || chars >= MAX_CHARS {
+                break;
+            }
+            let (mut text, truncated) =
+                crate::util::truncate::truncate_chars(fragment, MAX_CHARS - chars);
+            if text.trim().is_empty() {
+                break;
+            }
+            if truncated {
+                text.pop();
+                text.push('…');
+            }
+            chars += text.chars().count();
+            out.push(text);
+        }
+        if out.len() >= MAX_FRAGMENTS || chars >= MAX_CHARS {
+            break;
+        }
+    }
+    out
+}
+
+pub fn clear_turn_hooks() {
+    *TURN_HOOKS.write().unwrap() = None;
+}
+
+pub fn register_turn_hooks(registrations: &[TurnHookRegistration]) {
+    let mut hooks = TURN_HOOKS.write().unwrap();
+    let list = hooks.get_or_insert_with(Vec::new);
+    list.extend(registrations.iter().cloned());
+}
+
+/// Run read-only turn observation hooks; panics skip only that registration.
+pub fn run_turn_hooks(ctx: &TurnContext) {
+    let hooks: Vec<TurnHookRegistration> = {
+        let Ok(guard) = TURN_HOOKS.read() else {
+            return;
+        };
+        let Some(hooks) = guard.as_ref() else {
+            return;
+        };
+        hooks.clone()
+    };
+    for reg in &hooks {
+        let _ = catch_hook_panic(reg.name.as_ref(), || (reg.hook)(ctx));
+    }
 }
 
 /// Run `UserPromptSubmit` hooks. The first rejection wins.
@@ -681,5 +786,83 @@ mod tests {
         );
         run_session_end_hooks(&SessionEndContext::default());
         assert_eq!(seen.lock().unwrap().len(), 1, "session-end 钩子应被清空");
+    }
+
+    #[test]
+    fn loop_context_hooks_are_bounded_deduplicated_and_panic_isolated() {
+        let _guard = test_lock();
+        clear_lifecycle_hooks();
+        let calls = Arc::new(Mutex::new(0usize));
+        let first_calls = calls.clone();
+        register_loop_context_hooks(&[
+            LoopContextHookRegistration {
+                name: std::borrow::Cow::Borrowed("panic"),
+                hook: Arc::new(|_: &LoopContext<'_>| -> Vec<String> {
+                    panic!("boom");
+                }),
+            },
+            LoopContextHookRegistration {
+                name: std::borrow::Cow::Borrowed("facts"),
+                hook: Arc::new(move |_: &LoopContext<'_>| {
+                    *first_calls.lock().unwrap() += 1;
+                    let mut facts = vec!["same".to_string(), "  ".to_string()];
+                    facts.push("same".to_string());
+                    for index in 0..20 {
+                        facts.push(format!("fact-{index}:{}", "x".repeat(600)));
+                    }
+                    facts
+                }),
+            },
+        ]);
+
+        let out = run_loop_context_hooks(&[]);
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(out.len() <= 8, "fragment budget: {}", out.len());
+        assert_eq!(out[0], "same");
+        assert!(!out.iter().any(|fragment| fragment.trim().is_empty()));
+        assert!(out.iter().map(|f| f.chars().count()).sum::<usize>() <= 4000);
+        assert!(out.iter().any(|fragment| fragment.ends_with('…')));
+
+        clear_lifecycle_hooks();
+        assert!(run_loop_context_hooks(&[]).is_empty());
+    }
+
+    #[test]
+    fn turn_hooks_observe_start_and_end() {
+        let _guard = test_lock();
+        clear_lifecycle_hooks();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        register_turn_hooks(&[TurnHookRegistration {
+            name: std::borrow::Cow::Borrowed("observe"),
+            hook: Arc::new(move |ctx: &TurnContext| {
+                sink.lock().unwrap().push((
+                    ctx.phase.clone(),
+                    ctx.last_assistant_text.clone(),
+                    ctx.stop_reason.clone(),
+                ));
+            }),
+        }]);
+
+        run_turn_hooks(&TurnContext {
+            phase: "start".to_string(),
+            ..Default::default()
+        });
+        run_turn_hooks(&TurnContext {
+            phase: "end".to_string(),
+            last_assistant_text: "done".to_string(),
+            stop_reason: "Stop".to_string(),
+        });
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                ("start".to_string(), String::new(), String::new()),
+                ("end".to_string(), "done".to_string(), "Stop".to_string())
+            ]
+        );
+
+        clear_lifecycle_hooks();
+        run_turn_hooks(&TurnContext::default());
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 }

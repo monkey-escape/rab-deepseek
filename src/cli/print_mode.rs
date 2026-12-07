@@ -180,7 +180,10 @@ pub async fn run_print_mode(
             crate::provider::openai_compat::RabOpenAiCompatProvider::new(rab_compat)
                 .with_thinking_map(thinking_map)
                 .with_effort_override(std::sync::Arc::new(std::sync::Mutex::new(effort_override)))
-                .with_memory_recall(memory_recall),
+                .with_memory_recall(memory_recall)
+                .with_loop_context(Some(std::sync::Arc::new(
+                    crate::extension::run_loop_context_hooks,
+                ))),
             mc.clone(),
         ),
         ApiProtocol::OpenAiResponses => yoagent::agent::Agent::from_config(mc.clone()),
@@ -285,6 +288,26 @@ pub async fn run_print_mode(
             agent_session.on_agent_event(&event);
 
             match &event {
+                yoagent::types::AgentEvent::TurnStart => {
+                    crate::extension::run_turn_hooks(&crate::extension::TurnContext {
+                        phase: "start".to_string(),
+                        ..Default::default()
+                    });
+                }
+                yoagent::types::AgentEvent::TurnEnd { message, .. } => {
+                    let (last_text, stop_reason) = match message.as_llm() {
+                        Some(yoagent::types::Message::Assistant { stop_reason, .. }) => (
+                            crate::agent::types::message_text(message),
+                            format!("{stop_reason:?}"),
+                        ),
+                        _ => (String::new(), String::new()),
+                    };
+                    crate::extension::run_turn_hooks(&crate::extension::TurnContext {
+                        phase: "end".to_string(),
+                        last_assistant_text: last_text,
+                        stop_reason,
+                    });
+                }
                 yoagent::types::AgentEvent::MessageUpdate { delta, .. } => {
                     use yoagent::types::StreamDelta;
                     match delta {

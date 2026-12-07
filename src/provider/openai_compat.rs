@@ -14,7 +14,7 @@ use reqwest_eventsource::EventSource;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use yoagent::provider::model::ModelConfig;
@@ -130,6 +130,11 @@ impl PrefixGuard {
         let mut hasher = Sha256::new();
         hasher.update(tools_hash);
         for message in messages {
+            // Loop context is a transient request tail, not history. Ignoring
+            // it keeps cache diagnostics focused on the replayed prefix.
+            if is_loop_context_message(message) {
+                continue;
+            }
             let mut writer = HashingWriter::new();
             let _ = serde_json::to_writer(&mut writer, message);
             let (hash, bytes) = writer.finish();
@@ -187,6 +192,21 @@ impl PrefixGuard {
     }
 }
 
+fn is_loop_context_message(message: &serde_json::Value) -> bool {
+    if message.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+        return false;
+    }
+    match message.get("content") {
+        Some(serde_json::Value::String(text)) => text.starts_with(LOOP_CONTEXT_PREFIX),
+        Some(serde_json::Value::Array(parts)) => parts
+            .first()
+            .and_then(|part| part.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| text.starts_with(LOOP_CONTEXT_PREFIX)),
+        _ => false,
+    }
+}
+
 /// First changed element between the previous and current request prefix.
 fn describe_prefix_change(
     previous: &[PrefixMessage],
@@ -234,6 +254,13 @@ fn cache_hit_ratio(cache_read: u64, cache_miss: u64) -> f64 {
 /// Rich compat is passed directly via the `compat` field (no longer read
 /// from `ModelConfig::headers`). Falls back to yoagent's `OpenAiCompat`
 /// if absent.
+/// Marker for hidden per-request loop context appended at the request tail.
+pub const LOOP_CONTEXT_PREFIX: &str = "[loop-context]";
+
+/// Per-request loop context provider (set by rab; returns already-sanitized
+/// fragments).
+pub type LoopContextFn = Arc<dyn Fn(&[Message]) -> Vec<String> + Send + Sync>;
+
 pub struct RabOpenAiCompatProvider {
     pub compat: RabOpenAiCompat,
     /// Model `thinkingLevelMap` (level name → effort string, or null when
@@ -248,6 +275,8 @@ pub struct RabOpenAiCompatProvider {
     pub effort_override: Option<std::sync::Arc<Mutex<Option<String>>>>,
     /// 每轮尾部自动召回；仅修改请求体，不影响会话历史。
     pub memory_recall: Option<MemoryRecall>,
+    /// 每轮请求尾部的隐藏循环上下文；仅修改请求体，不写入历史。
+    pub loop_context: Option<LoopContextFn>,
     /// Tracks the canonical request prefix across calls on this provider
     /// instance so non-append rewrites (which bust prefix caches) can be
     /// diagnosed. See [`PrefixGuard`].
@@ -295,6 +324,7 @@ impl RabOpenAiCompatProvider {
             thinking_map: None,
             effort_override: None,
             memory_recall: None,
+            loop_context: None,
             prefix_guard: Mutex::new(PrefixGuard::default()),
         }
     }
@@ -302,6 +332,12 @@ impl RabOpenAiCompatProvider {
     /// 附加每轮记忆召回配置（None 表示关闭）。
     pub fn with_memory_recall(mut self, memory_recall: Option<MemoryRecall>) -> Self {
         self.memory_recall = memory_recall;
+        self
+    }
+
+    /// 附加每轮请求尾部的隐藏上下文提供器（None 表示关闭）。
+    pub fn with_loop_context(mut self, loop_context: Option<LoopContextFn>) -> Self {
+        self.loop_context = loop_context;
         self
     }
 
@@ -338,6 +374,14 @@ impl StreamProvider for RabOpenAiCompatProvider {
             && let Some(count) = inject_memory_recall(&mut config.messages, recall)
         {
             debug!("memory recall: injected {count} entries");
+        }
+
+        // 每轮请求尾部的隐藏上下文：只在本次请求生效，不写入历史。
+        if let Some(ref provider) = self.loop_context {
+            let fragments = provider(&config.messages);
+            if inject_loop_context(&mut config.messages, &fragments) {
+                debug!("loop context: injected {} fragment(s)", fragments.len());
+            }
         }
 
         // 发送前守卫：read / MCP 等工具结果里的图片也计入上下文预算，
@@ -727,6 +771,30 @@ fn reasoning_effort_for(
         }
         .to_string(),
     )
+}
+
+/// Append hidden loop context to the request tail.
+///
+/// The message is request-only: it is never written to session history. The
+/// `[loop-context]` marker lets prefix diagnostics ignore this transient tail
+/// when comparing the underlying history.
+fn inject_loop_context(messages: &mut Vec<Message>, fragments: &[String]) -> bool {
+    let text = fragments
+        .iter()
+        .map(|fragment| fragment.trim())
+        .filter(|fragment| !fragment.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.is_empty() {
+        return false;
+    }
+    messages.push(Message::User {
+        content: vec![Content::Text {
+            text: format!("{LOOP_CONTEXT_PREFIX}\n{text}"),
+        }],
+        timestamp: now_ms(),
+    });
+    true
 }
 
 /// 把召回块确定性地重放到请求体中的每条用户消息。
@@ -1320,6 +1388,55 @@ mod tests {
         // normally again.
         assert_eq!(
             guard.observe(&msgs(&["z", "b"]), &other_tools),
+            PrefixOutcome::Append
+        );
+    }
+
+    #[test]
+    fn loop_context_is_appended_as_marked_user_message() {
+        let mut messages = vec![Message::User {
+            content: vec![Content::Text {
+                text: "hello".to_string(),
+            }],
+            timestamp: 0,
+        }];
+        let fragments = vec!["alpha".to_string(), " beta ".to_string(), "  ".to_string()];
+        assert!(inject_loop_context(&mut messages, &fragments));
+        assert_eq!(messages.len(), 2);
+        let text = crate::agent::types::content_text(match &messages[1] {
+            Message::User { content, .. } => content,
+            _ => panic!("loop context must be a user message"),
+        });
+        assert!(text.starts_with(LOOP_CONTEXT_PREFIX));
+        assert!(text.contains("alpha"));
+        assert!(text.contains("beta"));
+        assert!(!text.contains("  \n"));
+        assert!(!inject_loop_context(&mut messages, &["  ".to_string()]));
+    }
+
+    #[test]
+    fn prefix_guard_ignores_transient_loop_context() {
+        let tools = serde_json::json!([]);
+        let base = vec![serde_json::json!({"role": "user", "content": "hello"})];
+        let with_context = vec![
+            serde_json::json!({"role": "user", "content": "hello"}),
+            serde_json::json!({"role": "user", "content": "[loop-context]\nfact"}),
+        ];
+        let mut guard = PrefixGuard::default();
+        assert_eq!(guard.observe(&base, &tools), PrefixOutcome::First);
+        assert_eq!(
+            guard.observe(&with_context, &tools),
+            PrefixOutcome::Same,
+            "transient loop context must not be treated as history"
+        );
+        assert_eq!(
+            guard.observe(
+                &[
+                    serde_json::json!({"role": "user", "content": "hello"}),
+                    serde_json::json!({"role": "assistant", "content": "ok"}),
+                ],
+                &tools,
+            ),
             PrefixOutcome::Append
         );
     }

@@ -54,7 +54,12 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
             app.working.start();
             app.refresh_git_branch();
         }
-        E::TurnStart => {}
+        E::TurnStart => {
+            crate::extension::run_turn_hooks(&crate::extension::TurnContext {
+                phase: "start".to_string(),
+                ..Default::default()
+            });
+        }
         E::MessageStart { message } => {
             // Add user messages to chat when the agent loop processes them.
             // Covers both the initial prompt (non-streaming) and
@@ -214,6 +219,18 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
             }
         }
         E::TurnEnd { message, .. } => {
+            let (last_text, stop_reason) = match message.as_llm() {
+                Some(yoagent::types::Message::Assistant { stop_reason, .. }) => (
+                    crate::agent::types::message_text(&message),
+                    format!("{stop_reason:?}"),
+                ),
+                _ => (String::new(), String::new()),
+            };
+            crate::extension::run_turn_hooks(&crate::extension::TurnContext {
+                phase: "end".to_string(),
+                last_assistant_text: last_text,
+                stop_reason,
+            });
             // 兜底结算生成速度（正常路径在 MessageEnd 用真实 usage 结算）。
             app.footer.borrow_mut().finish_generation(None);
             app.streaming_component = None;

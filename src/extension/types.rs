@@ -8,7 +8,7 @@ use std::sync::{
 use crate::extension::coerce::{coerce_with_json_schema, validate_tool_arguments};
 use crate::extension::hooks::{run_after_hooks, run_before_hooks};
 use crate::extension::traits::ToolRenderer;
-use yoagent::types::{AgentTool, Content, ToolContext, ToolError, ToolResult};
+use yoagent::types::{AgentTool, Content, Message, ToolContext, ToolError, ToolResult};
 
 // ── Tool hook types ────────────────────────────────────────────
 
@@ -95,6 +95,44 @@ pub struct UserPromptHookRegistration {
 pub struct SessionEndHookRegistration {
     pub name: std::borrow::Cow<'static, str>,
     pub hook: SessionEndHook,
+}
+
+/// 每个 LLM 请求前提供给扩展的只读上下文。
+#[derive(Debug, Clone, Copy)]
+pub struct LoopContext<'a> {
+    pub messages: &'a [Message],
+}
+
+/// 循环上下文钩子：返回要追加到本轮请求尾部的隐藏上下文片段。
+///
+/// 片段只在当前请求生效，不写入会话历史；rab 会加 `[loop-context]` 标记
+/// 并在前缀缓存诊断中忽略它。
+pub type LoopContextHook = Arc<dyn for<'a> Fn(&LoopContext<'a>) -> Vec<String> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct LoopContextHookRegistration {
+    pub name: std::borrow::Cow<'static, str>,
+    pub hook: LoopContextHook,
+}
+
+/// 只读的 turn 级生命周期事件（观察用途，不能注入）。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct TurnContext {
+    /// "start" 或 "end"。
+    pub phase: String,
+    /// 最后一条 assistant 的可见文本（start 时为空）。
+    pub last_assistant_text: String,
+    /// 结束原因（end 时；start 时为空）。
+    pub stop_reason: String,
+}
+
+/// Turn 级观察钩子；返回值忽略。
+pub type TurnHook = Arc<dyn Fn(&TurnContext) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct TurnHookRegistration {
+    pub name: std::borrow::Cow<'static, str>,
+    pub hook: TurnHook,
 }
 
 // ── Tool definition ─────────────────────────────────────────────

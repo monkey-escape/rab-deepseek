@@ -7,17 +7,20 @@ pub use coerce::{
     ValidationError, coerce_primitive_by_type, coerce_with_json_schema, validate_tool_arguments,
 };
 pub use hooks::{
-    clear_lifecycle_hooks, clear_stop_hooks, clear_tool_hooks, install_extension_hooks,
-    record_hook_warning, register_session_end_hooks, register_stop_hooks, register_tool_hooks,
-    register_user_prompt_hooks, run_after_hooks, run_before_hooks, run_session_end_hooks,
-    run_stop_hooks, run_user_prompt_hooks, take_hook_warnings,
+    clear_lifecycle_hooks, clear_loop_context_hooks, clear_stop_hooks, clear_tool_hooks,
+    clear_turn_hooks, install_extension_hooks, record_hook_warning, register_loop_context_hooks,
+    register_session_end_hooks, register_stop_hooks, register_tool_hooks, register_turn_hooks,
+    register_user_prompt_hooks, run_after_hooks, run_before_hooks, run_loop_context_hooks,
+    run_session_end_hooks, run_stop_hooks, run_turn_hooks, run_user_prompt_hooks,
+    take_hook_warnings,
 };
 pub use traits::{Extension, ExtensionDefault, ToolRenderer};
 pub use types::{
     AfterHook, AfterToolCallResult, AutocompleteItem, BeforeHook, BeforeToolCallResult, Cancel,
-    CommandHandler, CommandResult, HookRegistration, SessionEndContext, SessionEndHook,
-    SessionEndHookRegistration, SlashCommand, StopContext, StopHook, StopHookRegistration,
-    ToolDefinition, ToolRenderContext, UserPromptContext, UserPromptHook,
+    CommandHandler, CommandResult, HookRegistration, LoopContext, LoopContextHook,
+    LoopContextHookRegistration, SessionEndContext, SessionEndHook, SessionEndHookRegistration,
+    SlashCommand, StopContext, StopHook, StopHookRegistration, ToolDefinition, ToolRenderContext,
+    TurnContext, TurnHook, TurnHookRegistration, UserPromptContext, UserPromptHook,
     UserPromptHookRegistration,
 };
 

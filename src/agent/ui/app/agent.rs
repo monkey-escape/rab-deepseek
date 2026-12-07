@@ -255,7 +255,10 @@ pub fn build_fresh_agent(
             crate::provider::openai_compat::RabOpenAiCompatProvider::new(rab_compat)
                 .with_thinking_map(thinking_map)
                 .with_effort_override(app.thinking_effort.clone())
-                .with_memory_recall(memory_recall),
+                .with_memory_recall(memory_recall)
+                .with_loop_context(Some(std::sync::Arc::new(
+                    crate::extension::run_loop_context_hooks,
+                ))),
             mc.clone(),
         ),
         ApiProtocol::OpenAiResponses => yoagent::agent::Agent::from_config(mc.clone()),

@@ -4,8 +4,9 @@ use crate::tui::{Component, Theme};
 use std::borrow::Cow;
 
 use crate::extension::types::{
-    HookRegistration, SessionEndHookRegistration, SlashCommand, StopHookRegistration,
-    ToolDefinition, ToolRenderContext, UserPromptHookRegistration,
+    HookRegistration, LoopContextHookRegistration, SessionEndHookRegistration, SlashCommand,
+    StopHookRegistration, ToolDefinition, ToolRenderContext, TurnHookRegistration,
+    UserPromptHookRegistration,
 };
 
 // ── Extension default state ────────────────────────────────────
@@ -71,6 +72,17 @@ pub trait Extension: Send + Sync + std::any::Any {
 
     /// `SessionEnd` 钩子：会话/进程结束时运行（可用于启动外部进程等收尾）。
     fn session_end_hooks(&self) -> Vec<SessionEndHookRegistration> {
+        vec![]
+    }
+
+    /// 每个 LLM 请求前运行的循环上下文钩子。返回的片段追加到本轮请求尾部，
+    /// 不写入会话历史、不显示在 TUI；适合注入工作区状态或临时提示词。
+    fn loop_context_hooks(&self) -> Vec<LoopContextHookRegistration> {
+        vec![]
+    }
+
+    /// 每个 LLM turn 开始/结束时运行的只读观察钩子。
+    fn turn_hooks(&self) -> Vec<TurnHookRegistration> {
         vec![]
     }
 
