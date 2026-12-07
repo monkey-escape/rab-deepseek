@@ -113,7 +113,7 @@ pub struct CompactionDetails {
 /// Extract file operations from messages and previous compaction entries.
 fn collect_file_operations(
     messages: &[AgentMessage],
-    entries: &[SessionEntry],
+    entries: &[&SessionEntry],
     prev_compaction_index: isize,
 ) -> FileOperations {
     let mut file_ops = create_file_ops();
@@ -323,7 +323,7 @@ fn is_turn_start_entry(entry: &SessionEntry) -> bool {
 
 /// Find valid cut points: indices of entries whose context messages are cut-point-eligible.
 fn find_valid_cut_points(
-    entries: &[SessionEntry],
+    entries: &[&SessionEntry],
     start_index: usize,
     end_index: usize,
 ) -> Vec<usize> {
@@ -340,12 +340,12 @@ fn find_valid_cut_points(
 
 /// Find the turn-start entry index before a given entry.
 fn find_turn_start_index(
-    entries: &[SessionEntry],
+    entries: &[&SessionEntry],
     entry_index: usize,
     start_index: usize,
 ) -> isize {
     for i in (start_index..=entry_index).rev() {
-        if is_turn_start_entry(&entries[i]) {
+        if is_turn_start_entry(entries[i]) {
             return i as isize;
         }
     }
@@ -369,7 +369,7 @@ pub struct CutPointResult {
 /// Never cuts at tool results. When cutting mid-turn, returns the split-turn info.
 /// `per_user_tokens` 是每条 user 消息的召回块上界，计入“要保留的最近上下文”。
 pub fn find_cut_point(
-    entries: &[SessionEntry],
+    entries: &[&SessionEntry],
     start_index: usize,
     end_index: usize,
     keep_recent_tokens: u64,
@@ -390,8 +390,8 @@ pub fn find_cut_point(
     let mut cut_index = cut_points[0]; // Default: keep from first valid cut
 
     for i in (start_index..end_index).rev() {
-        let tokens = estimate_entry_tokens(&entries[i])
-            .saturating_add(entry_recall_overhead(&entries[i], per_user_tokens));
+        let tokens = estimate_entry_tokens(entries[i])
+            .saturating_add(entry_recall_overhead(entries[i], per_user_tokens));
         if tokens == 0 {
             continue;
         }
@@ -421,7 +421,7 @@ pub fn find_cut_point(
     cut_index = adjusted_cut;
 
     // Determine if this is a split turn
-    let starts_turn = cut_index < entries.len() && is_turn_start_entry(&entries[cut_index]);
+    let starts_turn = cut_index < entries.len() && is_turn_start_entry(entries[cut_index]);
     let turn_start_index = if starts_turn {
         -1
     } else {
@@ -455,7 +455,7 @@ pub struct CompactionPreparation {
 /// Finds the cut point, extracts messages to summarize, handles split turns,
 /// and collects file operations.
 pub fn prepare_compaction(
-    path_entries: &[SessionEntry],
+    path_entries: &[&SessionEntry],
     settings: &CompactionSettings,
     per_user_tokens: u64,
 ) -> Option<CompactionPreparation> {
@@ -504,7 +504,7 @@ pub fn prepare_compaction(
     // Token estimate for the entire context via yoagent
     let tokens_before: u64 = path_entries
         .iter()
-        .filter_map(entry_context_message)
+        .filter_map(|entry| entry_context_message(entry))
         .map(|m| message_tokens(&m) as u64)
         .sum();
 
@@ -530,7 +530,7 @@ pub fn prepare_compaction(
     // Messages to summarize (will be discarded after summary)
     let messages_to_summarize: Vec<AgentMessage> = path_entries[boundary_start..history_end]
         .iter()
-        .filter_map(get_message_from_entry_for_compaction)
+        .filter_map(|entry| get_message_from_entry_for_compaction(entry))
         .collect();
 
     // Messages for turn prefix summary (when splitting a turn)
@@ -539,7 +539,7 @@ pub fn prepare_compaction(
         let turn_start = cut.turn_start_index as usize;
         turn_prefix_messages = path_entries[turn_start..cut.first_kept_entry_index]
             .iter()
-            .filter_map(get_message_from_entry_for_compaction)
+            .filter_map(|entry| get_message_from_entry_for_compaction(entry))
             .collect();
     }
 
@@ -1158,7 +1158,7 @@ mod tests {
             is_error: false,
             timestamp: 0,
         };
-        let entries = vec![
+        let entries = [
             entry("e0", AgentMessage::Llm(Message::user("start"))),
             entry("e1", AgentMessage::Llm(tool_call)),
             entry("e2", AgentMessage::Llm(tool_result)),
@@ -1186,7 +1186,8 @@ mod tests {
             ..CompactionSettings::default()
         };
 
-        let prep = prepare_compaction(&entries, &settings, 0).expect("split turn should prepare");
+        let refs: Vec<&SessionEntry> = entries.iter().collect();
+        let prep = prepare_compaction(&refs, &settings, 0).expect("split turn should prepare");
         assert!(prep.is_split_turn);
         assert_eq!(prep.first_kept_entry_id, "e3");
         assert!(
@@ -1279,20 +1280,21 @@ mod tests {
     #[test]
     fn keep_recent_cut_counts_recall_overhead() {
         let body = "x".repeat(400); // 约 100 tokens
-        let entries = vec![
+        let entries = [
             entry("e0", AgentMessage::Llm(Message::user(&body))),
             entry("e1", AgentMessage::Llm(Message::user(&body))),
             entry("e2", AgentMessage::Llm(Message::user(&body))),
             entry("e3", AgentMessage::Llm(Message::user(&body))),
         ];
+        let refs: Vec<&SessionEntry> = entries.iter().collect();
         // 无召回开销：从 e3 起累计 100/200/300，keep=250 时切到 e1。
         assert_eq!(
-            find_cut_point(&entries, 0, entries.len(), 250, 0).first_kept_entry_index,
+            find_cut_point(&refs, 0, entries.len(), 250, 0).first_kept_entry_index,
             1
         );
         // 每条 user 额外 100：累计 200/400，keep=250 时切到 e2。
         assert_eq!(
-            find_cut_point(&entries, 0, entries.len(), 250, 100).first_kept_entry_index,
+            find_cut_point(&refs, 0, entries.len(), 250, 100).first_kept_entry_index,
             2
         );
     }

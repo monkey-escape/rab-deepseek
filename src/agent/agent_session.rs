@@ -717,6 +717,11 @@ impl AgentSession {
         self.ensure_flushed();
     }
 
+    /// 压缩/摘要的输入：当前 root→head 分支，不包含其它分支。
+    fn compaction_entries(&self) -> Vec<&yoagent::session::SessionEntry> {
+        self.inner.get_branch(None)
+    }
+
     /// Internal: run compaction with the given reason, emitting lifecycle events.
     /// Returns the CompactionResult if compaction was performed, or None if skipped.
     async fn _run_compaction(
@@ -729,6 +734,12 @@ impl AgentSession {
             return Ok(None);
         }
 
+        // 失败/取消的尾部回合不能进入摘要：自动/手动压缩前先裁剪孤儿 user。
+        // 溢出恢复的调用方已经裁剪过，这里是空操作（P2-40）。
+        if self.inner.prune_orphan_user_message() {
+            self.ensure_flushed();
+        }
+
         // 归档模式不需要 LLM；仅在有会话文件可检索时启用。
         let archive_mode = self.compaction_settings.mode == compaction_mod::CompactionMode::Archive
             && self.session_dir.is_some();
@@ -736,7 +747,9 @@ impl AgentSession {
             return Ok(None);
         }
 
-        let entries = self.inner.get_entries();
+        // 压缩只看当前 root→head 分支：其它分支的条目不属于本轮上下文，
+        // 更不能进入摘要或成为 firstKeptEntryId（P1-28）。
+        let entries = self.compaction_entries();
 
         // 召回块与系统提示不写入持久化消息，但占用请求预算；阈值、
         // 二次折叠收益比和事后估算都必须使用同一口径。
@@ -764,7 +777,7 @@ impl AgentSession {
         }
 
         let Some(prep) = compaction_mod::prepare_compaction(
-            entries,
+            &entries,
             &self.compaction_settings,
             self.recall_overhead_per_user_tokens,
         ) else {
@@ -1076,6 +1089,14 @@ impl AgentSession {
             .set_leaf_id(branch_from_id)
             .map_err(|e| format!("Failed to set branch: {}", e))?;
 
+        // 摘要必须落到新分支上，才能被 build_context 作为上下文重放；
+        // 只在 seek 成功后追加，避免切换失败时把摘要挂到错误分支（P2-39）。
+        if let Some(ref summary) = summary {
+            let from_id = old_leaf.as_deref().unwrap_or(branch_from_id);
+            self.inner.append_branch_summary(from_id, summary, None);
+            self.ensure_flushed();
+        }
+
         Ok(summary)
     }
 
@@ -1126,6 +1147,69 @@ mod tests {
         assert!(!AgentSession::is_context_overflow_error(&assistant_error(
             "HTTP 401: unauthorized"
         )));
+    }
+
+    /// P1-28：压缩输入只包含当前 root→head 分支，不包含已放弃分支。
+    #[test]
+    fn compaction_entries_stay_on_the_current_branch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut session = AgentSession::in_memory(tmp.path());
+        {
+            let s = session.session_mut();
+            let m1 = s.append_message(AgentMessage::Llm(Message::user("m1")));
+            let a1 = s.append_message(AgentMessage::Llm(Message::assistant(
+                vec![Content::Text {
+                    text: "a1".to_string(),
+                }],
+                yoagent::types::StopReason::Stop,
+                "deepseek-flash",
+                "deepseek",
+                Usage::default(),
+            )));
+            s.set_leaf_id(&m1).unwrap();
+            s.append_message(AgentMessage::Llm(Message::user("OFF-BRANCH")));
+            s.append_message(AgentMessage::Llm(Message::assistant(
+                vec![Content::Text {
+                    text: "off".to_string(),
+                }],
+                yoagent::types::StopReason::Stop,
+                "deepseek-flash",
+                "deepseek",
+                Usage::default(),
+            )));
+            s.set_leaf_id(&a1).unwrap();
+            s.append_message(AgentMessage::Llm(Message::user("m3")));
+        }
+
+        let texts: Vec<String> = session
+            .compaction_entries()
+            .iter()
+            .map(|entry| message_text(&entry.message))
+            .collect();
+        assert!(
+            !texts.iter().any(|text| text.contains("OFF-BRANCH")),
+            "compaction must not see abandoned branches: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "m3"));
+    }
+
+    /// P2-40：任何实际尝试的压缩都先裁剪失败回合，避免摘要/compaction 掩盖它。
+    #[tokio::test]
+    async fn compaction_prunes_the_failed_turn_first() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut session = AgentSession::in_memory(tmp.path());
+        session
+            .session_mut()
+            .append_message(AgentMessage::Llm(Message::user("failed")));
+        session
+            .session_mut()
+            .append_message(assistant_error("boom"));
+
+        let result = session
+            ._run_compaction(CompactionReason::Manual, None, false)
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(session.session().get_entries().is_empty());
     }
 
     /// 溢出恢复的开关与次数来自设置（默认开启、最多 1 次）。

@@ -859,9 +859,10 @@ impl Session {
                 return false;
             }
 
-            // 跳过尾部会话元数据，定位最后一条对话消息。
+            // 跳过所有尾部 `session/*` 条目（成本、设置、压缩、分支摘要、锚点等），
+            // 其中 compaction 也必须在定位失败轮次时跳过（P2-40）。
             let mut idx = branch.len();
-            while idx > 0 && is_session_metadata(&branch[idx - 1].message) {
+            while idx > 0 && is_non_turn_trailing_entry(&branch[idx - 1].message) {
                 idx -= 1;
             }
             if idx == 0 {
@@ -1210,54 +1211,43 @@ impl Session {
         }
 
         // Build messages list, handling compaction.
-        let mut messages = if let (Some(summary), Some(first_kept)) =
-            (&compaction_summary, &first_kept_id)
-        {
-            let mut msgs = Vec::new();
+        let mut messages =
+            if let (Some(summary), Some(first_kept)) = (&compaction_summary, &first_kept_id) {
+                let mut msgs = Vec::new();
 
-            // 1. Compaction summary as a user message.
-            let comp_text = format!(
-                "此前的对话历史已压缩为以下摘要：\n\n<summary>\n{}\n</summary>",
-                summary
-            );
-            msgs.push(AgentMessage::Llm(Message::User {
-                content: vec![Content::Text { text: comp_text }],
-                timestamp: Utc::now().timestamp_millis() as u64,
-            }));
+                // 1. Compaction summary as a user message.
+                let comp_text = format!(
+                    "此前的对话历史已压缩为以下摘要：\n\n<summary>\n{}\n</summary>",
+                    summary
+                );
+                msgs.push(AgentMessage::Llm(Message::User {
+                    content: vec![Content::Text { text: comp_text }],
+                    timestamp: Utc::now().timestamp_millis() as u64,
+                }));
 
-            // 2. Entries at/after firstKeptEntryId, then after compaction entry.
-            //    (path is root→head)
-            let mut found_first_kept = false;
-            let mut past_compaction = false;
-
-            for entry in &path {
-                let is_compaction = matches!(&entry.message, AgentMessage::Extension(ext) if ext.kind == KIND_COMPACTION);
-
-                if is_compaction {
-                    past_compaction = true;
-                    continue;
-                }
-
-                if !past_compaction {
-                    if entry.id == *first_kept {
-                        found_first_kept = true;
+                // 2. 只重放“最后一次压缩”保留的入口及之后的消息；更早压缩折叠过的
+                //    内容不能再次出现（P1-29）。first_kept 缺失（例如其条目已被裁剪）
+                //    时退化为只保留最后一次压缩之后的消息。
+                let first_kept_index = path.iter().position(|entry| entry.id == *first_kept);
+                let last_compaction = path.iter().rposition(|entry| is_compaction_entry(entry));
+                let start = first_kept_index
+                    .or_else(|| last_compaction.map(|index| index + 1))
+                    .unwrap_or(path.len());
+                for entry in &path[start..] {
+                    if is_compaction_entry(entry) {
+                        continue;
                     }
-                    if found_first_kept {
-                        append_to_messages(entry, &mut msgs);
-                    }
-                } else {
                     append_to_messages(entry, &mut msgs);
                 }
-            }
 
-            msgs
-        } else {
-            let mut msgs = Vec::new();
-            for entry in &path {
-                append_to_messages(entry, &mut msgs);
-            }
-            msgs
-        };
+                msgs
+            } else {
+                let mut msgs = Vec::new();
+                for entry in &path {
+                    append_to_messages(entry, &mut msgs);
+                }
+                msgs
+            };
 
         cleanup_dangling_tool_calls(&mut messages);
 
@@ -1356,18 +1346,20 @@ fn filter_pruned_jsonl(
 }
 
 /// Append a session entry's message to the messages list.
-/// 会话元数据扩展（成本、模型/思考/工具变更、标签）：不进入 LLM 上下文，
-/// 也不代表对话轮次。压缩/树干摘要扩展不在此列。
-fn is_session_metadata(msg: &AgentMessage) -> bool {
-    // 除压缩/树枝摘要外，`session/*` 都是不进入 LLM 上下文的元数据；
-    // 用前缀判断避免新增 kind（如 custom_message）再次漏掉。
+/// 尾部非对话条目：所有 `session/*` 扩展（成本、模型/思考/工具变更、标签、
+/// 压缩、分支摘要、head 锚点、custom_message）。
+///
+/// 定位失败轮次时必须跳过它们，否则失败后追加的 compaction 会遮住
+/// error assistant，使孤儿 user 无法被裁剪（P2-40）。
+fn is_non_turn_trailing_entry(msg: &AgentMessage) -> bool {
     matches!(
         msg,
-        AgentMessage::Extension(ext)
-            if ext.kind.starts_with("session/")
-                && ext.kind.as_str() != KIND_COMPACTION
-                && ext.kind.as_str() != KIND_BRANCH_SUMMARY
+        AgentMessage::Extension(ext) if ext.kind.starts_with("session/")
     )
+}
+
+fn is_compaction_entry(entry: &yoagent::session::SessionEntry) -> bool {
+    matches!(&entry.message, AgentMessage::Extension(ext) if ext.kind == KIND_COMPACTION)
 }
 
 fn append_to_messages(entry: &yoagent::session::SessionEntry, msgs: &mut Vec<AgentMessage>) {
@@ -2247,6 +2239,36 @@ mod tests {
         let text = crate::agent::types::message_text(&ctx.messages[0]);
         assert!(text.contains("earlier work summarized"));
         assert_eq!(ctx.messages.len(), 2);
+    }
+
+    /// P1-29：第二次压缩后只使用最新摘要 + 它保留的条目，不重放已折叠消息。
+    #[test]
+    fn multiple_compactions_do_not_replay_summarized_messages() {
+        let mut s = Session::in_memory(Path::new("/tmp/test"));
+        s.append_message(user_msg("m1"));
+        let a1 = s.append_message(asst_msg("a1"));
+        s.append_compaction("summary1", &a1, 10, None);
+        s.append_message(user_msg("m2"));
+        let a2 = s.append_message(asst_msg("a2"));
+        s.append_compaction("summary2", &a2, 10, None);
+        s.append_message(user_msg("m3"));
+
+        let texts: Vec<String> = s
+            .build_context()
+            .messages
+            .iter()
+            .map(crate::agent::types::message_text)
+            .collect();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert!(texts[0].contains("summary2"), "{texts:?}");
+        assert_eq!(texts[1], "a2");
+        assert_eq!(texts[2], "m3");
+        assert!(
+            !texts.iter().any(|text| text.contains("m1")
+                || text.contains("m2")
+                || text.contains("summary1")),
+            "messages folded by the last summary must not be replayed: {texts:?}"
+        );
     }
 
     #[test]
@@ -3361,6 +3383,33 @@ mod tests {
             .map(crate::agent::types::message_text)
             .collect();
         assert_eq!(texts, vec!["after".to_string()]);
+    }
+
+    /// P2-40：失败轮次之后追加的 compaction 不能遮住 error assistant。
+    #[test]
+    fn prune_sees_through_a_trailing_compaction() {
+        let mut s = Session::in_memory(Path::new("/tmp/test"));
+        s.append_message(user_msg("prior"));
+        let kept = s.append_message(user_msg("prior kept"));
+        s.append_message(user_msg("failed"));
+        s.append_message(error_msg("boom"));
+        s.append_compaction("summary of prior", &kept, 10, None);
+
+        assert!(
+            s.prune_orphan_user_message(),
+            "trailing compaction must not hide the failed turn"
+        );
+        assert!(!s.get_entries().iter().any(|entry| matches!(
+            &entry.message,
+            AgentMessage::Extension(ext) if ext.kind == KIND_COMPACTION
+        )));
+        let texts: Vec<String> = s
+            .build_context()
+            .messages
+            .iter()
+            .map(crate::agent::types::message_text)
+            .collect();
+        assert_eq!(texts, vec!["prior".to_string(), "prior kept".to_string()]);
     }
 
     /// 裁剪后条目变少，必须强制下一次 flush 全量重写而不是按旧偏移追加。
