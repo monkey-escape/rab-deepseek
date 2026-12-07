@@ -357,8 +357,10 @@ The project is a **Cargo workspace** with two crates:
   and `install_extension_hooks()` rebuilds all registries together on startup,
   `/new`, session switches, `/reload` and the `/extensions` toggle. Native
   hook panics (tool before/after, stop gate and lifecycle hooks) are isolated
-  per registration; Rhai user-prompt script errors are fail-open with a stderr
-  warning and a TUI-visible status notice.
+  per registration; while the TUI owns the terminal the panic hook's terminal
+  restore is suppressed for that call, and the payload goes to the hook-warning
+  queue. Rhai user-prompt script errors are fail-open with a stderr warning and
+  a TUI-visible status notice.
 
 - **Pluggable operations** — every built-in tool (read, write, edit, bash,
   grep, find, ls) delegates filesystem/shell operations through a trait

@@ -53,6 +53,42 @@ pub fn take_hook_warnings() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// 隔离一次原生钩子调用：panic 只跳过该钩子并记录告警/日志。
+///
+/// TUI 占用终端时临时抑制全局 panic hook：否则 hook 会执行
+/// `restore_terminal_best_effort()` 关闭 raw mode，而主循环继续运行却
+/// 无法正常输入（HANDOVER P2-38）。
+pub(crate) fn catch_hook_panic<T>(label: &str, f: impl FnOnce() -> T) -> Result<T, ()> {
+    let _guard = crate::tui::terminal::suppress_panic_hook_if_terminal_active();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => Ok(value),
+        Err(payload) => {
+            let detail = panic_payload_text(payload.as_ref());
+            tracing::warn!(hook = label, "hook panicked; skipped");
+            record_hook_warning(format!("扩展钩子「{label}」panic，已跳过：{detail}"));
+            Err(())
+        }
+    }
+}
+
+/// 把 panic payload 转成单行短文本，避免污染状态栏。
+fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
+    let text = payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "非字符串 panic".to_string());
+    let sanitized: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let mut truncated: String = sanitized.chars().take(200).collect();
+    if sanitized.chars().count() > 200 {
+        truncated.push('…');
+    }
+    truncated
+}
+
 /// Rebuild every hook registry from the currently enabled extensions.
 ///
 /// 工具 before/after、stop gate 与生命周期钩子必须在同一入口重建：启动、
@@ -118,12 +154,8 @@ pub fn run_stop_hooks(ctx: &StopContext) -> Option<(String, String)> {
         guard.as_ref()?.clone()
     };
     for reg in &hooks {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (reg.hook)(ctx))) {
-            Ok(Some(reason)) => return Some((reg.name.to_string(), reason)),
-            Ok(None) => {}
-            Err(_) => {
-                tracing::warn!(hook = %reg.name, "stop 钩子 panic，已跳过该钩子");
-            }
+        if let Ok(Some(reason)) = catch_hook_panic(reg.name.as_ref(), || (reg.hook)(ctx)) {
+            return Some((reg.name.to_string(), reason));
         }
     }
     None
@@ -160,16 +192,8 @@ pub fn run_user_prompt_hooks(prompt: &str) -> Option<(String, String)> {
         prompt: prompt.to_string(),
     };
     for reg in &hooks {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (reg.hook)(&ctx)));
-        match outcome {
-            Ok(Some(reason)) => return Some((reg.name.to_string(), reason)),
-            Ok(None) => {}
-            Err(_) => {
-                tracing::warn!(
-                    hook = %reg.name,
-                    "user-prompt 钩子 panic，已跳过该钩子"
-                );
-            }
+        if let Ok(Some(reason)) = catch_hook_panic(reg.name.as_ref(), || (reg.hook)(&ctx)) {
+            return Some((reg.name.to_string(), reason));
         }
     }
     None
@@ -191,15 +215,7 @@ pub fn run_session_end_hooks(ctx: &SessionEndContext) {
         hooks.clone()
     };
     for reg in &hooks {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (reg.hook)(ctx);
-        }));
-        if outcome.is_err() {
-            tracing::warn!(
-                hook = %reg.name,
-                "session-end 钩子 panic，已跳过该钩子"
-            );
-        }
+        let _ = catch_hook_panic(reg.name.as_ref(), || (reg.hook)(ctx));
     }
 }
 
@@ -236,16 +252,10 @@ pub fn run_before_hooks(tool_name: &str, args: &serde_json::Value) -> Option<Bef
             .unwrap_or_default()
     };
     for (index, hook) in hooks.iter().enumerate() {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(args))) {
+        let label = format!("{tool_name}.before[{index}]");
+        match catch_hook_panic(&label, || hook(args)) {
             Ok(Some(result)) if result.block => return Some(result),
-            Ok(_) => {}
-            Err(_) => {
-                tracing::warn!(
-                    tool = tool_name,
-                    hook_index = index,
-                    "before 钩子 panic，已跳过该钩子"
-                );
-            }
+            Ok(_) | Err(()) => {}
         }
     }
     None
@@ -270,32 +280,21 @@ pub fn run_after_hooks(
     };
     let mut merged: Option<AfterToolCallResult> = None;
     for (index, hook) in hooks.iter().enumerate() {
-        let outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(result, is_error)));
-        match outcome {
-            Ok(Some(override_result)) => {
-                let m = merged.get_or_insert(AfterToolCallResult {
-                    content: None,
-                    details: None,
-                    is_error: None,
-                });
-                if let Some(content) = override_result.content {
-                    m.content = Some(content);
-                }
-                if let Some(details) = override_result.details {
-                    m.details = Some(details);
-                }
-                if let Some(err) = override_result.is_error {
-                    m.is_error = Some(err);
-                }
+        let label = format!("{tool_name}.after[{index}]");
+        if let Ok(Some(override_result)) = catch_hook_panic(&label, || hook(result, is_error)) {
+            let m = merged.get_or_insert(AfterToolCallResult {
+                content: None,
+                details: None,
+                is_error: None,
+            });
+            if let Some(content) = override_result.content {
+                m.content = Some(content);
             }
-            Ok(None) => {}
-            Err(_) => {
-                tracing::warn!(
-                    tool = tool_name,
-                    hook_index = index,
-                    "after 钩子 panic，已跳过该钩子"
-                );
+            if let Some(details) = override_result.details {
+                m.details = Some(details);
+            }
+            if let Some(err) = override_result.is_error {
+                m.is_error = Some(err);
             }
         }
     }

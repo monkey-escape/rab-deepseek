@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::io::{self, Write};
 use std::sync::LazyLock;
 use std::sync::Mutex;
@@ -74,6 +75,44 @@ static STDIN_RUNNING: AtomicBool = AtomicBool::new(false);
 /// 避免在 print 模式等非 TUI 场景往 stdout 注入转义码。
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// 本线程被捕获的 panic 是否仍应触发全局 panic hook（复位终端 + 打印）。
+    /// 扩展钩子用 `catch_unwind` 隔离原生 panic 时，在 TUI 占用终端期间临时
+    /// 关闭，否则 hook 会关闭 raw mode 而主循环继续运行（HANDOVER P2-38）。
+    static PANIC_HOOK_OUTPUT: Cell<bool> = const { Cell::new(true) };
+}
+
+/// 临时抑制当前线程 panic hook 的守卫；`Drop` 恢复进入前的状态。
+pub struct PanicHookSuppression {
+    previous: Option<bool>,
+}
+
+impl Drop for PanicHookSuppression {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous {
+            PANIC_HOOK_OUTPUT.with(|cell| cell.set(previous));
+        }
+    }
+}
+
+/// 无条件抑制当前线程的 panic hook 输出（测试与内部使用）。
+fn suppress_panic_hook_output() -> PanicHookSuppression {
+    let previous = PANIC_HOOK_OUTPUT.with(|cell| cell.replace(false));
+    PanicHookSuppression {
+        previous: Some(previous),
+    }
+}
+
+/// 终端由 TUI 接管时抑制本线程的 panic hook 输出（含终端复位）。
+///
+/// print 模式或未进入 TUI 时返回空守卫，保留默认 panic 报告。
+pub fn suppress_panic_hook_if_terminal_active() -> PanicHookSuppression {
+    if !TERMINAL_ACTIVE.load(Ordering::SeqCst) {
+        return PanicHookSuppression { previous: None };
+    }
+    suppress_panic_hook_output()
+}
+
 /// 尽力把终端恢复到可以正常输入的状态。
 ///
 /// 可在 panic hook、`Drop` 或任意线程调用；幂等，失败时静默忽略。
@@ -107,6 +146,9 @@ pub fn restore_terminal_best_effort() {
 pub fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if !PANIC_HOOK_OUTPUT.with(Cell::get) {
+            return;
+        }
         restore_terminal_best_effort();
         default_hook(info);
     }));
@@ -400,5 +442,31 @@ mod terminal_restore_tests {
         // 未进入 TUI（例如 print 模式）时不得写入任何转义序列，也不得 panic。
         restore_terminal_best_effort();
         restore_terminal_best_effort();
+    }
+
+    /// P2-38：钩子 panic 的抑制守卫是线程局部且可嵌套恢复的。
+    #[test]
+    fn panic_suppression_guard_restores_nested_state() {
+        let enabled = || PANIC_HOOK_OUTPUT.with(Cell::get);
+        assert!(enabled());
+        {
+            let _outer = suppress_panic_hook_output();
+            assert!(!enabled());
+            {
+                let _inner = suppress_panic_hook_output();
+                assert!(!enabled());
+            }
+            assert!(!enabled(), "内层守卫只能恢复到外层状态");
+        }
+        assert!(enabled(), "外层守卫 Drop 后恢复");
+    }
+
+    /// 终端未激活时（print 模式）不抑制默认 panic 报告。
+    #[test]
+    fn terminal_inactive_does_not_suppress_panic_output() {
+        let enabled = || PANIC_HOOK_OUTPUT.with(Cell::get);
+        assert!(!TERMINAL_ACTIVE.load(Ordering::SeqCst));
+        let _guard = suppress_panic_hook_if_terminal_active();
+        assert!(enabled());
     }
 }
