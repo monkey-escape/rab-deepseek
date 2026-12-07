@@ -862,13 +862,16 @@ fn build_request_body(
                 let content_val = if content.iter().any(|c| matches!(c, Content::Image { .. })) {
                     content_to_openai(content, rab_compat)
                 } else {
+                    // 保留工具结果的全部文本块（MCP 等可能返回多个），
+                    // 不能只发送第一段（P2-41）。
                     let text = content
                         .iter()
-                        .find_map(|c| match c {
-                            Content::Text { text } => Some(text.clone()),
+                        .filter_map(|c| match c {
+                            Content::Text { text } => Some(text.as_str()),
                             _ => None,
                         })
-                        .unwrap_or_default();
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     serde_json::json!(text)
                 };
 
@@ -1351,6 +1354,29 @@ mod tests {
         assert_eq!(cache_hit_ratio(0, 0), 0.0);
         assert_eq!(cache_hit_ratio(0, 100), 0.0);
         assert!((cache_hit_ratio(75, 25) - 75.0).abs() < f64::EPSILON);
+    }
+
+    /// P2-41：无图片的工具结果必须保留全部文本块，而不是只取第一段。
+    #[test]
+    fn tool_result_keeps_all_text_blocks() {
+        let (mut config, mc) = test_config();
+        config.system_prompt.clear();
+        config.messages = vec![Message::ToolResult {
+            tool_call_id: "call-1".to_string(),
+            tool_name: "mcp".to_string(),
+            content: vec![
+                Content::Text {
+                    text: "first block".to_string(),
+                },
+                Content::Text {
+                    text: "second block".to_string(),
+                },
+            ],
+            is_error: false,
+            timestamp: 0,
+        }];
+        let body = build_request_body(&config, &mc, &deepseek_compat(), None, None);
+        assert_eq!(body["messages"][0]["content"], "first block\nsecond block");
     }
 
     #[test]
