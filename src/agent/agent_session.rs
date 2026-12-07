@@ -763,18 +763,22 @@ impl AgentSession {
             }
         }
 
-        let Some(prep) = compaction_mod::prepare_compaction(entries, &self.compaction_settings)
-        else {
+        let Some(prep) = compaction_mod::prepare_compaction(
+            entries,
+            &self.compaction_settings,
+            self.recall_overhead_per_user_tokens,
+        ) else {
             return Ok(None);
         };
 
         // 二次压缩只在收益足够时执行，避免反复摘要/重写前缀。
-        // 分母必须包含系统提示与召回块，否则固定开销会让收益比被高估。
+        // 分母与回收量都必须包含召回块，否则固定开销会让收益比被高估/低估。
         if reason == CompactionReason::Threshold
             && !compaction_mod::second_fold_reclaims_enough(
                 &prep,
                 self.compaction_settings.min_reduction_ratio,
                 fixed_overhead,
+                self.recall_overhead_per_user_tokens,
             )
         {
             tracing::debug!("compaction skipped: reclaimed context below minimum ratio");

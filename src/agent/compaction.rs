@@ -289,6 +289,18 @@ fn estimate_entry_tokens(entry: &SessionEntry) -> u64 {
         .unwrap_or(0)
 }
 
+/// user 消息在请求里还会带一个召回块；切点估算必须把这份固定开销算进
+/// “保留的最近上下文”，否则 `keep_recent_tokens` 会被召回块挤占（P3-36）。
+fn entry_recall_overhead(entry: &SessionEntry, per_user_tokens: u64) -> u64 {
+    if per_user_tokens == 0 {
+        return 0;
+    }
+    match entry_context_message(entry) {
+        Some(AgentMessage::Llm(Message::User { .. })) => per_user_tokens,
+        _ => 0,
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════
 // Cut point detection (pi-compatible)
 // ═══════════════════════════════════════════════════════════════════════
@@ -355,11 +367,13 @@ pub struct CutPointResult {
 /// >= keep_recent_tokens. Cut at the nearest valid cut point.
 ///
 /// Never cuts at tool results. When cutting mid-turn, returns the split-turn info.
+/// `per_user_tokens` 是每条 user 消息的召回块上界，计入“要保留的最近上下文”。
 pub fn find_cut_point(
     entries: &[SessionEntry],
     start_index: usize,
     end_index: usize,
     keep_recent_tokens: u64,
+    per_user_tokens: u64,
 ) -> CutPointResult {
     let cut_points = find_valid_cut_points(entries, start_index, end_index);
 
@@ -376,7 +390,8 @@ pub fn find_cut_point(
     let mut cut_index = cut_points[0]; // Default: keep from first valid cut
 
     for i in (start_index..end_index).rev() {
-        let tokens = estimate_entry_tokens(&entries[i]);
+        let tokens = estimate_entry_tokens(&entries[i])
+            .saturating_add(entry_recall_overhead(&entries[i], per_user_tokens));
         if tokens == 0 {
             continue;
         }
@@ -442,6 +457,7 @@ pub struct CompactionPreparation {
 pub fn prepare_compaction(
     path_entries: &[SessionEntry],
     settings: &CompactionSettings,
+    per_user_tokens: u64,
 ) -> Option<CompactionPreparation> {
     if !settings.enabled || path_entries.is_empty() {
         return None;
@@ -498,6 +514,7 @@ pub fn prepare_compaction(
         boundary_start,
         boundary_end,
         settings.keep_recent_tokens,
+        per_user_tokens,
     );
 
     let first_kept_entry = &path_entries[cut.first_kept_entry_index];
@@ -593,21 +610,30 @@ pub fn archive_pointer(
 /// 二次压缩收益检查：被压缩的消息至少占请求上下文 `min_ratio` 才值得再摘要。
 /// `extra_tokens` 是系统提示与召回块这类不进入历史、但计入请求预算的固定开销；
 /// 分母必须包含它们，否则固定开销会把收益比抬高。首次压缩（没有 previous_summary）始终放行。
+/// `per_user_tokens` 是每条被摘要 user 消息随附的召回块：摘要后它们同样被回收，
+/// 因此必须计入回收量分子（P3-36）。
 pub fn second_fold_reclaims_enough(
     prep: &CompactionPreparation,
     min_ratio: f64,
     extra_tokens: u64,
+    per_user_tokens: u64,
 ) -> bool {
     if prep.previous_summary.is_none() || min_ratio <= 0.0 || prep.tokens_before == 0 {
         return true;
     }
-    let reclaimed = prep
+    let mut reclaimed = 0u64;
+    let mut summarized_users = 0u64;
+    for message in prep
         .messages_to_summarize
         .iter()
         .chain(prep.turn_prefix_messages.iter())
-        .fold(0u64, |total, message| {
-            total.saturating_add(message_tokens(message) as u64)
-        });
+    {
+        reclaimed = reclaimed.saturating_add(message_tokens(message) as u64);
+        if matches!(message, AgentMessage::Llm(Message::User { .. })) {
+            summarized_users = summarized_users.saturating_add(1);
+        }
+    }
+    let reclaimed = reclaimed.saturating_add(summarized_users.saturating_mul(per_user_tokens));
     let context_tokens = prep.tokens_before.saturating_add(extra_tokens);
     (reclaimed as f64 / context_tokens as f64) >= min_ratio
 }
@@ -1160,7 +1186,7 @@ mod tests {
             ..CompactionSettings::default()
         };
 
-        let prep = prepare_compaction(&entries, &settings).expect("split turn should prepare");
+        let prep = prepare_compaction(&entries, &settings, 0).expect("split turn should prepare");
         assert!(prep.is_split_turn);
         assert_eq!(prep.first_kept_entry_id, "e3");
         assert!(
@@ -1209,19 +1235,19 @@ mod tests {
     fn second_fold_requires_minimum_reduction() {
         let message = "x".repeat(4000); // ~1000 tokens
         assert!(
-            second_fold_reclaims_enough(&prep_for_ratio(&message, 2000, true), 0.10, 0),
+            second_fold_reclaims_enough(&prep_for_ratio(&message, 2000, true), 0.10, 0, 0),
             "50% reclaimed should pass"
         );
         assert!(
-            !second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, true), 0.10, 0),
+            !second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, true), 0.10, 0, 0),
             "5% reclaimed should be skipped"
         );
         assert!(
-            second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, false), 0.10, 0),
+            second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, false), 0.10, 0, 0),
             "first compaction always runs"
         );
         assert!(
-            second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, true), 0.0, 0),
+            second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, true), 0.0, 0, 0),
             "ratio 0 disables the check"
         );
     }
@@ -1231,10 +1257,43 @@ mod tests {
         let message = "x".repeat(4000); // ~1000 tokens
         let prep = prep_for_ratio(&message, 10_000, true);
         // 历史 10k + 固定开销 2k：1000/12000 ≈ 8.3%，低于 10%。
-        assert!(!second_fold_reclaims_enough(&prep, 0.10, 2000));
+        assert!(!second_fold_reclaims_enough(&prep, 0.10, 2000, 0));
         assert!(
-            second_fold_reclaims_enough(&prep, 0.08, 2000),
+            second_fold_reclaims_enough(&prep, 0.08, 2000, 0),
             "固定开销计入分母后才应给出 8.3% 的收益比"
+        );
+    }
+
+    /// P3-36：被摘要 user 的召回块也随摘要被回收，必须计入回收量分子。
+    #[test]
+    fn second_fold_counts_recall_overhead_in_numerator() {
+        let message = "x".repeat(4000); // ~1000 tokens
+        let prep = prep_for_ratio(&message, 10_000, true);
+        // 1000/10000 = 10%，低于 15%。
+        assert!(!second_fold_reclaims_enough(&prep, 0.15, 0, 0));
+        // 召回块 1000 随该 user 一起回收：(1000+1000)/10000 = 20%。
+        assert!(second_fold_reclaims_enough(&prep, 0.15, 0, 1000));
+    }
+
+    /// P3-36：`keep_recent_tokens` 按“历史 + 每条 user 召回块”累计切点。
+    #[test]
+    fn keep_recent_cut_counts_recall_overhead() {
+        let body = "x".repeat(400); // 约 100 tokens
+        let entries = vec![
+            entry("e0", AgentMessage::Llm(Message::user(&body))),
+            entry("e1", AgentMessage::Llm(Message::user(&body))),
+            entry("e2", AgentMessage::Llm(Message::user(&body))),
+            entry("e3", AgentMessage::Llm(Message::user(&body))),
+        ];
+        // 无召回开销：从 e3 起累计 100/200/300，keep=250 时切到 e1。
+        assert_eq!(
+            find_cut_point(&entries, 0, entries.len(), 250, 0).first_kept_entry_index,
+            1
+        );
+        // 每条 user 额外 100：累计 200/400，keep=250 时切到 e2。
+        assert_eq!(
+            find_cut_point(&entries, 0, entries.len(), 250, 100).first_kept_entry_index,
+            2
         );
     }
 
