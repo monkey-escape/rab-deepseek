@@ -18,7 +18,7 @@
 - `cargo fmt --all`：通过（2026-12-07，PASS7 残余修复）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 672（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、print_mode_overflow 2、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS8 后续处理）
+- `cargo test --workspace`：lib 678（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 2、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS10 修复后）
 
 ---
 
@@ -348,6 +348,47 @@
   方案 B：仅在 A 的基础上把告警并入 `status_text` 持久字段，避免占用聊天区。
   说明：print 模式终端未激活时 panic 仍由默认 hook 打到 stderr，本项只针对 TUI。
   已解决（2026-12-07，采用方案 A）：`pending_hook_warnings()` 统一取走并拼成一条状态文本，`reject_user_prompt` 复用它；`TurnEnd` 用 `combine_turn_status(provider_error, hook_warnings)` 合并 provider 错误与钩子告警后一次 `show_status`，不再互相覆盖。工具/stop 钩子的 panic 在回合结束时即时显示；session-end 发生在退出路径，告警仅记录到 tracing（终端随后关闭，无法可靠呈现）。回归测试 `turn_status_merges_provider_error_and_hook_warnings`；`fmt/check/clippy/test --workspace` 全过（lib 672）。
+
+---
+
+## 第九轮（2026-12-07，PASS10 根因审查）
+
+> 从 provider 请求体、压缩、会话树、工具结果与 UI 统计逐层审查，重点看 DeepSeek 前缀缓存与分支会话的正确性。用临时集成测试复现了 2 条 P1、1 条 P2；另发现 2 条 P2 与 1 条 P3。修复顺序：**P1-28/29 → P2-40 → P2-39 → P2-41 → P3-55**；先同步 AGENTS/arch 契约，再改代码。复现用临时测试已删除。
+
+### P1（上下文 / 数据正确性）
+
+- [x] **P1-28** 压缩输入混入其它分支：`_run_compaction` 用 `self.inner.get_entries()`（全部条目）调用 `prepare_compaction`，而该函数约定输入是 root→head 路径。后果：`messages_to_summarize` 会包含被放弃分支的消息；`boundary_start`/`previous_summary` 可能来自另一分支；`firstKeptEntryId` 可能指向不在当前路径的条目，压缩后 `build_context` 找不到它，当前分支的保留消息可能整体丢失，摘要内容泄漏其它分支。
+  证据（临时集成测试）：构造 `m1,a1` 主分支 + 从 `m1` 分叉的 `OFF-BRANCH` 分支 + 回主分支追加 `m3,a3`；`prepare_compaction(s.get_entries(), ...)` 的 `messages_to_summarize` 为 `["m1","a1","OFF-BRANCH-USER","off-branch-asst"]`，而 `prepare_compaction(&branch, ...)` 为 `["m1","a1"]`。触发路径：`/compact`、自动压缩、溢出恢复、归档压缩。
+  方案：`_run_compaction` 改用 `self.inner.get_branch(None)` 作为输入；为避免图片上下文整条克隆，可把 `prepare_compaction` 改为接收 `&[&SessionEntry]`（测试相应调整）。补一条“分叉会话压缩只包含当前分支”的回归测试。
+  已解决（2026-12-07）：新增 `AgentSession::compaction_entries()`（`get_branch(None)`），`_run_compaction` 只从当前分支取输入；`find_cut_point` / `prepare_compaction` 改为接收 `&[&SessionEntry]`（测试同步），避免复制图片上下文。回归测试 `compaction_entries_stay_on_the_current_branch`；AGENTS/arch 已先补“压缩仅限当前分支”契约。
+
+- [x] **P1-29** 两次以上压缩后 `build_context` 重放已摘要消息：`session.rs:1230-1251` 的 `past_compaction` 在路径上**第一个** compaction 条目就置位，而不是最后一个；此后所有非 compaction 条目都会追加，包含最后一次摘要已经折叠的消息。
+  证据（临时集成测试）：`m1,a1,C1(summary1, keep a1), m2,a2,C2(summary2, keep a2)` 的上下文为 `summary2 + m2 + a2`；`m2` 已被 C2 摘要，却被再次重放。长会话第二次自动压缩后会让上下文膨胀、聊天区重复显示，并可能反复触发压缩。
+  方案：先求路径上最后一个 compaction 的下标；扫描时只在“最后一个 compaction 之后”或“`firstKeptEntryId` 之后且不晚于最后一个 compaction”时追加。补“两次压缩不重放已摘要消息”的回归测试（含压缩后新增消息）。
+  已解决（2026-12-07）：`build_context` 改为从最新摘要的 `firstKeptEntryId` 位置开始重放（缺失时从最后一次 compaction 之后开始），跳过所有 compaction 条目；较早压缩折叠的内容不再出现。回归测试 `multiple_compactions_do_not_replay_summarized_messages`（两次压缩 + 压缩后新消息）；AGENTS/arch 同步“最新摘要 + firstKept 之后”契约。
+
+### P2（功能 / 恢复路径）
+
+- [x] **P2-39** 分支导航摘要生成后被丢弃：`summarize_branch_navigation` 生成 `full_summary` 并记录摘要成本，`set_branch` 把它作为返回值交给调用方；`app_impl.rs` 的树切换用 `Ok(_)` 忽略返回值，且 `append_branch_summary` 只有测试调用。结果：文档承诺的“被放弃分支摘要进入新分支上下文”不生效，用户为摘要付费但看不到内容。
+  证据：`append_branch_summary` 全仓仅 `session.rs:2256` 测试使用；`set_branch` 返回的 `Option<String>` 在生产调用点被丢弃。
+  方案：`set_branch` 在 `set_leaf_id` 成功后 `append_branch_summary(old_leaf, &summary, None)` 并 `ensure_flushed`，使摘要成为新分支上的 `session/branch_summary`（不进入失败轮裁剪）；补 mock provider 的回归测试断言切换后上下文包含摘要。
+  已解决（2026-12-07）：`set_branch` 在 seek 成功后把摘要追加为新分支上的 `session/branch_summary`（`fromId` = 原 leaf）并 flush；seek 失败时不会追加。新增 `tests/branch_summary.rs`：脚本化 mock 服务端返回摘要后，断言条目 parent 为目标 entry、head 为该摘要、`build_context` 重放摘要内容。
+
+- [x] **P2-40** 尾部 compaction 让失败回合无法被裁剪：`prune_orphan_user_message` 的尾部跳过只认 `is_session_metadata`（排除 compaction/branch summary），若最后一轮失败后自动/手动压缩追加了 `session/compaction`，裁剪会把 compaction 当成最后对话条目而返回 false，失败 user 留到下一回合（可能连续 user / 重复提示）。
+  证据（临时集成测试）：`user("failed") → user("prior") → error → append_compaction(...)` 后 `prune_orphan_user_message()` 返回 false。TUI 在 `AgentEnd` 无条件设置 `pending_auto_compact`（`events.rs:255`），手动 `/compact` 也不先裁剪。
+  方案：裁剪的“尾部非对话条目”同时包含 `KIND_COMPACTION` 与 `KIND_BRANCH_SUMMARY`（或改名 `is_non_turn_trailing_entry`）；并在自动/手动压缩前先裁剪孤儿回合（或在出错回合后不触发自动压缩），避免为失败回合生成摘要。补两条回归测试（尾部 compaction 可裁剪、压缩前裁剪）。
+  已解决（2026-12-07）：尾部判定改为 `is_non_turn_trailing_entry`（所有 `session/*`，含 compaction/branch summary）；`_run_compaction` 在阈值检查后先裁剪孤儿 user 并 flush，自动/手动/溢出压缩都不会为失败回合生成摘要。回归测试 `prune_sees_through_a_trailing_compaction`、`compaction_prunes_the_failed_turn_first`；AGENTS/arch 同步。
+
+- [x] **P2-41** 工具结果中的多段文本被静默丢弃：`build_request_body` 对无图片的 `ToolResult` 取 `content.iter().find_map(Text)` 只发送第一段文本；MCP 适配器会把服务端的多个 content block 1:1 映射为 `Vec<Content::Text>`，因此第二个及之后的文本不会进入请求。
+  证据：`openai_compat.rs:865-872`；`mcp/mod.rs` 的 `execute` 将 `McpContent::Text` 逐个转成 `Content::Text`。
+  方案：无图片时把全部 `Content::Text` 按顺序用 `\n` 连接（或改为 parts 数组），保留现有单文本为字符串的兼容路径；补 unit test 覆盖多 Text tool result。
+  已解决（2026-12-07）：`build_request_body` 的无图片 tool result 改为按顺序收集全部 `Content::Text` 并用 `\n` 连接；单文本仍序列化为字符串。回归测试 `tool_result_keeps_all_text_blocks`。
+
+### P3（UI 一致性）
+
+- [x] **P3-55** 分支切换后部分 UI 仍按“全部条目”统计：footer 的 context% 取 `get_entries()` 中最后一条 assistant（可能是刚放弃的分支），model/thinking 也取最后一个变更条目；`/copy` 的 `CopyLastMessage` 同样从全部条目倒序找 assistant。切到旧分支但尚未追加新消息时，footer 与复制结果会指向错误分支。
+  方案：这些“当前状态”读取改用 `get_branch(None)`；成本/token 累计若希望保留文件级总账，明确区分并注明。
+  已解决（2026-12-07）：footer 的 context%/最新缓存命中率/thinking 与 `FooterDataProvider` 的模型变更改读 `get_branch(None)`；`/copy` 的最后 assistant 同样取当前分支；成本/token 累计保持文件级总账不变。回归测试 `model_refresh_uses_the_current_branch`。
 
 ---
 

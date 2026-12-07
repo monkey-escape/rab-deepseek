@@ -737,16 +737,24 @@ are summarized to free space. Pi-style compaction using yoagent token estimation
 
 1. **Check threshold** (`should_compact()`) — If total tokens exceed
    `context_window - reserve_tokens`, compaction triggers.
-2. **Summarize** (`compact()`) — Send older messages to the provider with a
-   structured summarization prompt. Supports incremental updates (previous
-   summary in `<previous-summary>` tags).
+2. **Summarize** (`compact()`) — Send older messages **from the current
+   root→head branch only** to the provider with a structured summarization
+   prompt. Supports incremental updates (previous summary in
+   `<previous-summary>` tags).
 3. **Replace** — Append a `CompactionEntry` to the session with summary,
    `first_kept_entry_id`, token count, and file operation details.
 
-### Compaction cancellation
+Context reconstruction (`Session::build_context`) uses the **newest** compaction
+summary plus entries at/after its `firstKeptEntryId`; older compactions are
+skipped, so messages folded by an earlier summary are not replayed.
 
-Uses `Cancel` token for abort (pi-compatible). When compaction is cancelled
-mid-way, the session state remains consistent.
+Any compaction attempt first prunes an orphan failed turn; failed-turn pruning
+skips all trailing `session/*` entries, including a `session/compaction` added
+after the failure, before locating the error assistant.
+
+Compaction calls are not cancellable mid-request (the former abort API was
+removed); a failure leaves the previous session state intact and is surfaced to
+the caller.
 
 ### Settings
 
@@ -768,7 +776,8 @@ Branch summarization (previously in a separate `branch_summary.rs` file) has bee
 merged into `compaction.rs`. When the user navigates to a different branch in the
 session tree, the abandoned branch is summarized so context is preserved. The
 algorithm is the same: collect entries → prepare messages → call provider →
-append entry. Uses `collect_entries_for_branch_summary()` and
+seek to the target → append a `session/branch_summary` entry on the new branch.
+Uses `collect_entries_for_branch_summary()` and
 `build_branch_summary_text()` functions.
 
 ---
