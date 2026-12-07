@@ -208,15 +208,40 @@ pub fn register_loop_context_hooks(registrations: &[LoopContextHookRegistration]
     list.extend(registrations.iter().cloned());
 }
 
+/// Per-request loop-context caps shared by the native registry and the
+/// compaction budget.
+pub const MAX_LOOP_CONTEXT_FRAGMENTS: usize = 8;
+pub const MAX_LOOP_CONTEXT_CHARS: usize = 4000;
+
+/// Upper bound of hidden loop-context tokens added to one request.
+///
+/// `message_tokens` is `bytes / 4 + 4`; a UTF-8 char is at most 4 bytes, so
+/// 4000 chars plus the marker and newlines cannot exceed ~4026 tokens.
+/// Rounded up to keep the compaction estimate a strict upper bound.
+pub const LOOP_CONTEXT_MAX_TOKENS: u64 = 4100;
+
+/// Reserve the loop-context bound only when at least one hook is installed.
+///
+/// The hidden tail is per-request and non-reclaimable, so compaction must
+/// count it like the recall block; without registered hooks it costs nothing.
+pub fn loop_context_overhead_tokens() -> u64 {
+    let registered = LOOP_CONTEXT_HOOKS
+        .read()
+        .map(|guard| guard.as_ref().is_some_and(|hooks| !hooks.is_empty()))
+        .unwrap_or(false);
+    if registered {
+        LOOP_CONTEXT_MAX_TOKENS
+    } else {
+        0
+    }
+}
+
 /// Run loop context hooks in registration order.
 ///
 /// The result is bounded (8 fragments / 4000 chars per request), deduplicated,
 /// and panic-isolated per registration. The caller appends it to the request
 /// tail only; it is never written to session history.
 pub fn run_loop_context_hooks(messages: &[Message]) -> Vec<String> {
-    const MAX_FRAGMENTS: usize = 8;
-    const MAX_CHARS: usize = 4000;
-
     let hooks: Vec<LoopContextHookRegistration> = {
         let Ok(guard) = LOOP_CONTEXT_HOOKS.read() else {
             return Vec::new();
@@ -238,11 +263,11 @@ pub fn run_loop_context_hooks(messages: &[Message]) -> Vec<String> {
             if fragment.is_empty() || out.iter().any(|existing| existing.as_str() == fragment) {
                 continue;
             }
-            if out.len() >= MAX_FRAGMENTS || chars >= MAX_CHARS {
+            if out.len() >= MAX_LOOP_CONTEXT_FRAGMENTS || chars >= MAX_LOOP_CONTEXT_CHARS {
                 break;
             }
             let (mut text, truncated) =
-                crate::util::truncate::truncate_chars(fragment, MAX_CHARS - chars);
+                crate::util::truncate::truncate_chars(fragment, MAX_LOOP_CONTEXT_CHARS - chars);
             if text.trim().is_empty() {
                 break;
             }
@@ -253,7 +278,7 @@ pub fn run_loop_context_hooks(messages: &[Message]) -> Vec<String> {
             chars += text.chars().count();
             out.push(text);
         }
-        if out.len() >= MAX_FRAGMENTS || chars >= MAX_CHARS {
+        if out.len() >= MAX_LOOP_CONTEXT_FRAGMENTS || chars >= MAX_LOOP_CONTEXT_CHARS {
             break;
         }
     }
@@ -864,5 +889,21 @@ mod tests {
         clear_lifecycle_hooks();
         run_turn_hooks(&TurnContext::default());
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn loop_context_overhead_is_reserved_only_when_registered() {
+        let _guard = test_lock();
+        clear_lifecycle_hooks();
+        assert_eq!(loop_context_overhead_tokens(), 0);
+
+        register_loop_context_hooks(&[LoopContextHookRegistration {
+            name: std::borrow::Cow::Borrowed("budget"),
+            hook: Arc::new(|_: &LoopContext<'_>| Vec::new()),
+        }]);
+        assert_eq!(loop_context_overhead_tokens(), LOOP_CONTEXT_MAX_TOKENS);
+
+        clear_lifecycle_hooks();
+        assert_eq!(loop_context_overhead_tokens(), 0);
     }
 }

@@ -18,7 +18,7 @@
 - `cargo fmt --all`：通过（2026-12-07，PASS7 残余修复）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 701（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 5、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，L-6 Rhai 暴露后）
+- `cargo test --workspace`：lib 702（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 5、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS14 预算修复后）
 - PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
 - PASS13（2026-12-07）：L-4 loop context 注入、L-5 turn 观察钩子与 L-6 Rhai 暴露完成；L-7 可见 steering 评估后暂缓。
 
@@ -543,6 +543,17 @@
 - Reasonix 的 host notice 队列直接验证了“尾部 append + 去重 + 条数上限”的做法；rab 采用同样的边界，但保持 ephemeral（不写历史）。
 - grok-build 把隐藏 `system_reminder` 与可见 interjection 分开，并在工具安全点 drain；rab 先实现隐藏上下文，可见 steering 留作 L-7。
 - 不引入它们的 actor/ACP、interjection 持久化或 UI 广播；rab 的 TUI/print 事件层足够承载观察 hook。
+
+---
+
+## 第十三轮（2026-12-07，PASS14 L-6 复核）
+
+> 复核 L-6 Rhai 暴露与 loop context 的预算/缓存交互。确认压缩摘要 provider 不安装 loop context（不会注入摘要请求）、`PrefixGuard` 过滤路径与序列化形态一致；发现并修复 1 条预算缺口。
+
+### P3（预算一致性）
+
+- [x] **P3-66** loop context 未计入 compaction 预算：隐藏尾部每次请求最多 4000 字符（UTF-8 最坏约 4026 token），但 `should_compact` 的固定开销只含系统提示与召回块，`estimated_tokens_after` 同样漏算；接近阈值时可能把请求推过窗口，只能靠溢出恢复。
+  已解决（2026-12-07）：`extension::hooks` 导出 `MAX_LOOP_CONTEXT_FRAGMENTS/MAX_LOOP_CONTEXT_CHARS` 与 `LOOP_CONTEXT_MAX_TOKENS = 4100`（按 `bytes/4` 估算器的严格上界）；`loop_context_overhead_tokens()` 仅在有注册钩子时返回该上界。`AgentSession` 增加显式 `loop_context_overhead_tokens` 字段（默认 0），由 TUI 启动、模型切换、召回刷新、`refresh_agent_config`（`/extensions`、`/new`、切换、`/reload`）与 print 启动写入；压缩阈值固定开销、二次折叠分母与 `estimated_tokens_after` 均使用该字段。显式字段避免并行测试查询全局注册表导致阈值抖动。回归测试 `loop_context_overhead_is_reserved_only_when_registered`；`fmt/check/clippy/test --workspace` 全过（lib 702）。
 
 ---
 

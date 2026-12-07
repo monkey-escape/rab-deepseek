@@ -385,6 +385,10 @@ pub fn refresh_agent_config(app: &mut App) {
     // 与启动路径共用同一入口：`/extensions` 开关后 stop 与生命周期钩子
     // 也会立即按启用状态重建（HANDOVER_REVIEW P2-33）。
     crate::extension::install_extension_hooks(enabled_exts.iter().copied());
+    // 扩展开关会改变 loop context 钩子集合，同步压缩预算的固定开销。
+    if let Some(ref mut session) = app.session {
+        session.set_loop_context_overhead_tokens(crate::extension::loop_context_overhead_tokens());
+    }
 
     // ── Collect skills: disk-loaded + enabled extensions ─────────
     let mut all_skills = yoagent::skills::SkillSet::load(&app.skill_dirs).unwrap_or_default();

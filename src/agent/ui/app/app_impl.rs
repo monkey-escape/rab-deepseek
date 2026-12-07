@@ -355,6 +355,8 @@ impl App {
             context_window_tokens: context_window as usize,
         };
         agent_session.set_recall_overhead_per_user_tokens(recall_config.overhead_tokens_per_user());
+        agent_session
+            .set_loop_context_overhead_tokens(crate::extension::loop_context_overhead_tokens());
         let memory_recall = if recall_config.limit == 0 {
             None
         } else {
@@ -675,6 +677,8 @@ impl App {
         };
         if let Some(ref mut session) = self.session {
             session.set_recall_overhead_per_user_tokens(recall_config.overhead_tokens_per_user());
+            session
+                .set_loop_context_overhead_tokens(crate::extension::loop_context_overhead_tokens());
         }
         // 新会话快照时间：pinned/索引与召回共用；召回关闭时也保留，供
         // 扩展开关重渲系统提示时使用（P3-38）。
@@ -713,6 +717,8 @@ impl App {
             .unwrap_or(0);
         if let Some(ref mut session) = self.session {
             session.set_recall_overhead_per_user_tokens(overhead);
+            session
+                .set_loop_context_overhead_tokens(crate::extension::loop_context_overhead_tokens());
         }
     }
 

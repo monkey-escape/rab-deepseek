@@ -102,6 +102,9 @@ pub struct AgentSession {
     /// 每条 user 消息可能注入的记忆召回块 token 上界；计入压缩阈值，
     /// 避免召回把请求推过上下文窗口。
     recall_overhead_per_user_tokens: u64,
+    /// 每请求隐藏 loop context 的 token 上界；仅在有钩子注册时非 0。
+    /// 显式字段而非查询全局注册表，保证并行测试下的阈值确定性。
+    loop_context_overhead_tokens: u64,
     /// Lifecycle event listeners.
     event_listeners: Vec<CompactionEventCallback>,
     /// Whether overflow recovery has already been attempted (prevents loops).
@@ -144,6 +147,7 @@ impl AgentSession {
             thinking_map: None,
             prompt_overhead_tokens: 0,
             recall_overhead_per_user_tokens: 0,
+            loop_context_overhead_tokens: 0,
             event_listeners: Vec::new(),
             overflow_recovery_attempted: false,
             last_summary_usage: None,
@@ -288,6 +292,11 @@ impl AgentSession {
     /// 关闭召回时传 0。
     pub fn set_recall_overhead_per_user_tokens(&mut self, tokens: u64) {
         self.recall_overhead_per_user_tokens = tokens;
+    }
+
+    /// 设置每请求隐藏 loop context 的 token 上界（无钩子时传 0）。
+    pub fn set_loop_context_overhead_tokens(&mut self, tokens: u64) {
+        self.loop_context_overhead_tokens = tokens;
     }
 
     pub fn set_prompt_overhead_tokens(&mut self, tokens: u64) {
@@ -778,7 +787,12 @@ impl AgentSession {
             .filter(|message| matches!(message, AgentMessage::Llm(Message::User { .. })))
             .count() as u64;
         let recall_tokens = user_messages.saturating_mul(self.recall_overhead_per_user_tokens);
-        let fixed_overhead = self.prompt_overhead_tokens.saturating_add(recall_tokens);
+        // 隐藏 loop context 是每请求固定的尾部开销，压缩后仍存在，按上限预留。
+        let loop_context_tokens = self.loop_context_overhead_tokens;
+        let fixed_overhead = self
+            .prompt_overhead_tokens
+            .saturating_add(recall_tokens)
+            .saturating_add(loop_context_tokens);
 
         // Check threshold
         if reason == CompactionReason::Threshold {
@@ -1007,7 +1021,8 @@ impl AgentSession {
             kept_user_messages.saturating_mul(self.recall_overhead_per_user_tokens);
         let estimated_tokens_after = history_tokens_after
             .saturating_add(self.prompt_overhead_tokens)
-            .saturating_add(recall_tokens_after);
+            .saturating_add(recall_tokens_after)
+            .saturating_add(loop_context_tokens);
 
         let final_result = CompactionResult {
             estimated_tokens_after: Some(estimated_tokens_after),

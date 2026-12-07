@@ -491,6 +491,9 @@ pub async fn run_print(
     };
     // 召回块不写历史，按每条 user 的上界计入压缩阈值。
     agent_session.set_recall_overhead_per_user_tokens(recall_config.overhead_tokens_per_user());
+    // 隐藏 loop context 是每请求固定尾部，按上限计入压缩预算。
+    agent_session
+        .set_loop_context_overhead_tokens(crate::extension::loop_context_overhead_tokens());
     let memory_recall = if recall_config.limit == 0 {
         None
     } else {

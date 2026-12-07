@@ -372,7 +372,8 @@ The project is a **Cargo workspace** with two crates:
   without injecting. Rhai exposes both through `add_loop_context_hook` /
   `add_turn_hook`; loop context handlers return a string, a string array or
   `()` and see only `message_count`, while turn handlers receive the turn
-  context and their return value is ignored.
+  context and their return value is ignored. Compaction reserves a fixed
+  4100-token bound whenever any loop context hook is installed.
 
 - **Pluggable operations** — every built-in tool (read, write, edit, bash,
   grep, find, ls) delegates filesystem/shell operations through a trait
