@@ -31,12 +31,12 @@
   决策记录：2026-12-06 用户选择“暂不做，继续记录”。
   决策（2026-12-07，采用修正方案）：保留“历史 user 消息逐条重放召回”的既有契约（字面方案 A 只注入最后一条，会让上一轮已注入召回的历史 user 在本轮变回原文，从该消息起前缀缓存失效）。改为：① `MemoryRecall.snapshot_at` 固定会话快照时间，过期/新鲜度按该时间计算；② TUI 快照提升到会话级，agent 重建不刷新，`/new`、导入、会话切换重建；③ 召回块按每条 user 的 token 上界计入 compaction 阈值；④ 索引移除墙钟派生的新鲜度标记。验证：`recall_uses_the_frozen_snapshot_time`（memory/provider）、`recall_overhead_per_user_tracks_config`、`memory_index_has_no_freshness_markers`；`fmt/check/clippy/test --workspace` 全过。
 
-- [ ] **D-4** `prune_images` 的保留策略与实现（对应 `P1-8` 第 1–3、5 点）。
+- [x] **D-4** `prune_images` 的保留策略与实现（对应 `P1-8` 第 1–3、5 点）。
   现状：按文件插入顺序保留最新 N 张，不区分当前分支；整体 `serde_json::Value` 化后 join；图片占位符是独立 text 块；`seek(head)` 失败被忽略。
   方案 A：以 `path_ids()`（当前分支）为基准决定保留集合，其他分支不动；逐行流式改写；把占位符合并进相邻 `Text`；seek 失败在写盘前中止。
   方案 B：维持全局顺序，只修性能与文本块合并，并在 AGENTS 明确“按文件顺序”。
   推荐：A，语义正确但需要分支测试（主分支 2 图 + 后建分支 3 图 + 回到主分支）。
-  阻塞：产品语义选择 + 测试成本。
+  决策（2026-12-07，采用 A）：只处理根→当前 head 分支的图片，其他分支不动；同分支内按插入顺序保留最新 N 张。同时修占位符合并、dry-run 精确字节、head 恢复失败中止（未做逐行流式改写，留待有性能证据再评估）。验证：`prune_images_only_touches_the_current_branch`、`prune_images_keeps_newest_and_rewrites_file`；`fmt/check/clippy/test --workspace` 全过。
 
 - [x] **D-5** 记忆路径与 `--session` 跨项目语义（对应 `P2-13` / `P3-30`）。
   现状：print 模式用 `agent_session.cwd()`，TUI 的 `MemoryCommand` / `remember` / `memory` 工具与召回 store 仍用进程 cwd；`McpExtension::on_session_start("reload")` 也用进程 cwd 重新加载 MCP 配置。
@@ -45,15 +45,17 @@
   推荐：A（与 `--session` 能力一致），但需要同步 `BuiltinExtension` 的构造与切换路径。
   决策（2026-12-07，采用 A 的窄范围）：项目作用域 = 会话 cwd，适用于记忆（pinned/index/recall、memory 工具与 `/memory`）与 MCP 配置；文件工具、上下文文件与技能仍以启动工作区为准（与 print 模式现状一致，避免跨项目恢复时改变 shell 工具行为）。实现：`Extension::set_cwd`；`BuiltinExtension` 拆分 `cwd`/`memory_cwd`；`McpExtension` 保存 cwd 并在 reload 时读取；main 启动、TUI `switch_to_session` 与 `/reload` 传播。验证：`set_cwd_updates_memory_scope_only`、`reload_uses_the_session_cwd`、`project_cwd_prefers_the_session_cwd`，`fmt/check/clippy/test --workspace` 全过（lib 629）。
 
-- [ ] **D-6** `verify` / `upsert` 的记忆语义（对应 `P3-18`）。
+- [x] **D-6** `verify` / `upsert` 的记忆语义（对应 `P3-18`）。
   现状：`verify` 只刷 `last_verified_at`，已过期条目仍显示 `已过期`；`upsert` 无条件清空 `last_verified_at`（`updated_at=now` 仍算新鲜）。
   建议：`verify` 遇到 `is_expired()` 时提示先更新 `expires_at`；`upsert` 保留既有 `last_verified_at`，或把 AGENTS 措辞改为“更新会重置 verify 时间”。
   阻塞：与 `D-3` 一起定，避免召回权重语义反复。
+  决策（2026-12-07）：`verify` 对已过期条目直接报错（不写 `last_verified_at`），要求先更新内容或 `expires_at`；`upsert` 保留既有 `last_verified_at`（`updated_at` 仍刷新），与 AGENTS“更新保留新鲜度、仅 verify 刷新确认时间”一致。验证：`verify_rejects_expired_entries`、`upsert_preserves_last_verified_at`，`fmt/check/clippy/test --workspace` 全过。
 
-- [ ] **D-7** PrefixGuard 开销（对应 `P2-10`）。
+- [x] **D-7** PrefixGuard 开销（对应 `P2-10`）。
   现状：每轮请求无条件 `to_string(messages)` + `messages.to_vec()` 常驻，图片会话下复制量可达数百 MB。
   建议：改为保存每条消息的短哈希 + 角色 + 字节数，判定 First/Same/Append/Return/Rewrite；或仅在 `tracing::enabled!(DEBUG)` 时执行详细诊断。
   阻塞：需要先有请求体积/耗时基准，避免凭感觉重构诊断代码。
+  决策（2026-12-07）：先加 ignored 基准 `prefix_guard_large_context_benchmark`（200 条×8KiB，50 次约 63ms/op），再同时采用两条建议：① 指纹化存储（sha256+role+bytes），不再保存完整消息树；② 仅当 DEBUG/WARN 订阅启用时执行诊断（`tracing::enabled!`），默认请求路径跳过；序列化改用 `HashingWriter` 流式写入，避免每条消息的临时 `Vec`。改造后常驻约 13KB（原 1.6MB+），默认路径无诊断开销；未再优化哈希/序列化本身的 ~60ms（仅诊断路径）。验证：`cargo clippy/test --workspace` 全过（lib 636 + 1 ignored benchmark）。
 
 - [x] **D-8** 行尾规范化与提交策略（对应 `P3-19`）。
   决策（2026-12-06）：采用仓库级声明式方案——`.gitattributes` 设 `* text=auto eol=lf`（优先于 Windows `core.autocrlf=true`），`scripts/check-eol.sh` 提供 `--check`/`--fix`，AGENTS 增加 Line endings 约定。已用 `--fix` 路径重写索引与工作区，Windows 与 WSL 的 `git status` 归零。

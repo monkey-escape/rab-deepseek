@@ -68,8 +68,9 @@
   已解决（2026-12-07）：`RecallConfig::overhead_tokens_per_user` 给出单条 user 召回块的最坏 token 上界，`AgentSession::recall_overhead_per_user_tokens` 在压缩阈值中按 user 消息数计入；print 与 TUI 启动/切换会话时设置。回归测试 `recall_overhead_per_user_tracks_config`。
 - [x] **P1-7** 启动路径未把有效 `session_dir` 传给 builtin 扩展；`--session-id` 归档压缩静默退化。
   已解决（2026-12-06；main 用 `AgentSession::session_dir()`；`--session-id` 传已解析目录）。
-- [ ] **P1-8** `prune_images` 按文件顺序而非当前分支保留图片；dry-run 尺寸估算；文本块未合并。 → `D-1`、`D-4`
+- [x] **P1-8** `prune_images` 按文件顺序而非当前分支保留图片；dry-run 尺寸估算；文本块未合并。 → `D-1`、`D-4`
   （第 4 点“bytes_after 直接取 bytes_before”经复核不成立。）
+  已解决（2026-12-07，按 `D-4` 方案 A）：只统计当前分支（`get_branch`）的图片，其他分支原样保留；占位符优先并入相邻文本块；dry-run 报告与实际写出一致的精确序列化字节数；写盘前先恢复 head，失败则中止。报告文案改为“当前分支发现”。回归测试 `prune_images_only_touches_the_current_branch`、`prune_images_keeps_newest_and_rewrites_file`（含 dry-run 字节一致性）。
 - [x] **P1-9** `/history` 的“继续”提示对跨项目命中不可用。
   已解决（2026-12-06；`SessionHit.path` + 跨目录输出绝对路径；回归测试 `cross_project_hits_use_absolute_path`）。
 - [x] **P1-21** meta 行损坏仍静默新建会话（无备份/告警）。
@@ -81,7 +82,8 @@
 
 ### P2（效率 / 一致性 / 健壮性）
 
-- [ ] **P2-10** PrefixGuard 每轮全量克隆并序列化请求（图片场景内存放大）。 → `D-7`
+- [x] **P2-10** PrefixGuard 每轮全量克隆并序列化请求（图片场景内存放大）。 → `D-7`
+  已解决（2026-12-07）：不再保存/克隆完整 `Vec<Value>`，改为每条消息的 `{sha256, role, bytes}` 指纹（200×8KiB 上下文约 13KB，旧实现常驻约 1.6MB+）；请求诊断只在 DEBUG/WARN 订阅启用时执行（`RAB_LOG` 未开时默认跳过），并移除 `stream` 里的 `body["messages"].cloned()`。基准 `prefix_guard_large_context_benchmark`（ignored，手动运行）：200 条×8KiB、50 次约 61–63ms/op（序列化/哈希主导），默认路径不再付这笔开销。
 - [x] **P2-11** `fork_session` 写 `cwd: "."`，与 `Session::fork_from` 不一致。
   已解决（2026-12-06；新增 `target_cwd` 参数，三处 TUI 调用传 `app.cwd`；回归测试 `fork_session_records_target_cwd`）。
 - [x] **P2-12** compaction 的 `abort_compaction` 未接入 LLM 调用，实际不可中止。
@@ -99,7 +101,8 @@
 
 - [x] **P3-17** 记忆索引在前缀中注入时间派生的新鲜度标记，偏离 AGENTS 描述。 → `D-3`
   已解决（2026-12-07）：`render_index` 不再渲染 `[新鲜/有效/陈旧/已过期]`，索引只含 scope/name/subject_key/截短描述；新鲜度仅用于 `/memory` 列表与召回评分。回归测试 `memory_index_has_no_freshness_markers`。
-- [ ] **P3-18** `/memory verify` 对已过期条目不生效；`upsert` 清空 `last_verified_at` 与文档措辞不一致。 → `D-6`
+- [x] **P3-18** `/memory verify` 对已过期条目不生效；`upsert` 清空 `last_verified_at` 与文档措辞不一致。 → `D-6`
+  已解决（2026-12-07）：`verify` 对 `expires_at` 已过的条目返回明确错误（先更新内容/过期时间），不再出现“确认成功但仍已过期”；`upsert_with_meta` 保留既有 `last_verified_at`，与 AGENTS“更新保留新鲜度”一致。回归测试 `verify_rejects_expired_entries`、`upsert_preserves_last_verified_at`。
 - [x] **P3-19** 行尾噪声：CRLF 文件与缺失的 `.gitattributes` 污染 diff。
   已解决（2026-12-06；新增 `.gitattributes` 强制 `eol=lf`，`scripts/check-eol.sh` 做检查/修复，工作区与索引统一为 LF；见 `D-8`）。
 
@@ -202,5 +205,6 @@
   已关闭（2026-12-06，不采纳）：`8cf53e7` 按产品决策移除 `deny_destructive_command`，`bash` 完全按原命令执行；`AGENTS.md` 已同步为“故意移除，不再重新引入”。恢复拦截需显式要求。
 - [x] **G-8** footer 增加 turn 计时（当前只有 cost / context% / bg）。
   已解决（2026-12-06；`set_streaming` 维护 `turn_started_at`，运行时显示 `⏱N.Ns`，结束/中断自动清除）。
-- [ ] **G-9** 生命周期钩子扩展（`UserPromptSubmit` 拒绝、`SessionEnd` 外部进程），对齐 grok 的 hook 覆盖面。
+- [x] **G-9** 生命周期钩子扩展（`UserPromptSubmit` 拒绝、`SessionEnd` 外部进程），对齐 grok 的 hook 覆盖面。
   方案：在现有 stop hook 注册表旁扩展事件枚举；属于可选增强，优先级低于 G-6～G-8。
+  已实现（2026-12-07）：新增 `UserPromptContext` / `SessionEndContext` 与注册表；`Extension::user_prompt_hooks` 在用户回合前运行，`Some(reason)` 拒绝（TUI 恢复编辑器内容，print 走 `--json` 错误契约并非零退出）；`Extension::session_end_hooks` 在 TUI quit/new/switch 与 print 结束时运行。Rhai 增加 `add_user_prompt_hook` / `add_session_end_hook`；外部进程型 SessionEnd 钩子由原生扩展实现（Rhai 在进程内运行）。回归测试 `lifecycle_hook_lifecycle`、`test_rhai_lifecycle_hooks`。
