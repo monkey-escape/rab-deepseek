@@ -409,6 +409,21 @@ The project is a **Cargo workspace** with two crates:
   verification produce soft status notices only (`agent.verifyReminder`),
   never tool blocks.
 
+- **Bounded goal supervisor** — `src/agent/goal.rs` (state machine) and
+  `src/agent/goal_runner.rs` (verification execution) add explicit self-drive
+  without replacing the yoagent loop. A goal requires an objective and a
+  `--verify` command; only exit code 0 completes it. Defaults: 20 rounds
+  (cap 50), 1-hour goal budget, 900-second verification timeout, TUI pauses
+  for `/goal continue` after every failed verification (`--checkpoint-every 0`
+  disables). Hard brakes include iteration/time/cost limits, two consecutive
+  failed rounds without edits, provider errors, context overflow, stationarity
+  stops and user interrupts. TUI uses `/goal start|status|continue|stop`;
+  print mode uses `--goal/--goal-verify` and ignores interactive checkpoints.
+  Continuations are visible, persisted user messages (never hidden loop
+  context); goal state is in-memory only and resets on `/new`, session switches
+  and imports. Verification runs through the shared zsh shell resolver in the
+  workspace cwd with process-group cleanup on timeout.
+
 - **Final-answer recovery** — `src/agent/recovery.rs` classifies the last
   assistant message: no visible text/tool call (e.g. DeepSeek reasoning-only)
   or `StopReason::Length`. It appends an ephemeral synthetic user prompt marked

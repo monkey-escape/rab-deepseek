@@ -18,7 +18,7 @@
 - `cargo fmt --all`：通过（2026-12-07，PASS7 残余修复）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 710（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 5、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，剪贴板图片输入后）
+- `cargo test --workspace`：lib 731（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 5、print_mode_session 1、print_mode_goal 3、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-08，Goal Supervisor 后）
 - PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
 - PASS13（2026-12-07）：L-4 loop context 注入、L-5 turn 观察钩子与 L-6 Rhai 暴露完成；L-7 可见 steering 评估后暂缓。
 
@@ -560,6 +560,22 @@
 - **edit 语法验证**：tree-sitter 扩展的 `edit` before-hook 不再是空实现。仅当每条 `oldText` 在原文件中精确、唯一、互不重叠匹配时，重建编辑后的最终内容并复用 `write` 的 delimiter-balance + tree-sitter 校验；模糊匹配、未匹配或重叠编辑跳过校验，交给 `edit` 工具自身报错，避免误拦截。验证：`edit_hook_blocks_invalid_replacement_content`、`edit_hook_allows_valid_replacement_content`、`edit_hook_skips_unmatched_edits`、`edit_hook_validates_the_reconstructed_content`；`fmt/check/clippy/test --workspace` 全过（lib 706）。
 
 - **剪贴板图片输入**：新增 `/image paste`（TUI）。Linux 下优先 `wl-paste`（Wayland），回退 `xclip`（X11）；按 PNG/JPEG/GIF/WebP 优先级选择剪贴板类型，原始字节上限 32 MB，写入系统临时文件后复用现有 `/image <path>` 附件管线（格式、缩放、4.5MB base64 与 8/16 张预算不变）。缺少工具、非图片剪贴板、执行失败均返回中文可操作错误。验证：`prefers_png_regardless_of_list_order`、`ignores_unsupported_types`、`maps_supported_mimes_to_extensions`、`writes_temp_image_with_matching_extension`；`fmt/check/clippy/test --workspace` 全过（lib 710）。
+
+---
+
+## 第十四轮（2026-12-08，有界 Goal Supervisor）
+
+> 目标：在 yoagent 薄内核之上提供显式、有界、确定性的 loop 自驱；不做无界续跑，不改 yoagent，不使用隐藏注入。架构与实现取舍见 `D-22`。
+
+### 功能增强（L 系列）
+
+- [x] **L-8** 有界 Goal Supervisor（TUI + print）。
+  - `src/agent/goal.rs`：`GoalSpec` / `GoalPhase` / `GoalAction` / `GoalSupervisor` 状态机。只有验证命令退出码 0 才 `Completed`；默认 20 轮（上限 50）、goal 总时长 3600s（`0` 不限）、可选 USD 上限；验证失败且本轮零编辑连续 2 轮 → 无进展停止；provider error / overflow / stationarity / 用户中断立即停止；TUI `checkpoint_every` 默认 1，失败后等待 `/goal continue`。
+  - `src/agent/goal_runner.rs`：复用 `builtin::bash::resolve_shell`，在 workspace cwd 执行 `zsh -c <verify>`；`tokio::process` + 进程组 + 超时（默认 900s）杀进程组；输出清理并截尾 4000 字节。
+  - TUI：新增 `/goal start|status|continue|stop`（双引号参数解析）；`App.goal` / `goal_verify_rx` / `goal_submission` / `pending_goal_outcome`；`TurnStartKind::Goal` 按新用户回合重置 recovery/coding/stop-gate 计数但保留 goal；`AgentEnd` 记录回合结果，主循环在 recovery/stop-gate/overflow/auto-compact 都结束后才验证；普通用户输入、Esc/Ctrl+C、`/stop` 暂停 goal；footer 通过 `set_extension_status("goal", ...)` 常驻显示；`/new`、会话切换/导入清空。
+  - print：`--goal`、`--goal-verify`、`--goal-max-iterations`、`--goal-checkpoint-every`、`--goal-max-cost`、`--goal-max-duration`、`--goal-verify-timeout`；首轮使用 goal prompt，每轮失败后续跑；忽略交互 checkpoint；`--json` 仅在启用 goal 时附加 `goal: {iterations, completed, stopReason, lastExitCode}`；goal 每轮重置 recovery/gate/stationarity/coding 预算。
+  - 续跑提示全部是可见、持久化的 user 消息（`[goal N/M] ...`），不写 `[loop-context]`、不改系统提示，缓存保持 append-only；goal 状态仅内存，不跨会话/进程。
+  验证：`agent::goal` 10 项状态机测试、`goal_command_tests` 4 项解析测试、`goal_runner` 4 项执行/超时测试、`print_mode_goal` 3 项脚本化 SSE 集成测试、args goal 解析 2 项；`fmt/check/clippy/test --workspace` 全过（lib 731，print_mode_goal 3）。
 
 ---
 

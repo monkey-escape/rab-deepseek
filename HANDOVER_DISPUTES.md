@@ -115,3 +115,7 @@
   决策（2026-12-07）：新增 `Extension::loop_context_hooks`，在每个 LLM 请求前把扩展返回的片段作为 `[loop-context]` 隐藏 user 消息追加到请求尾部；只修改本次请求，不写 session、不显示，最多 8 段/4000 字符，去重并 panic 隔离。`PrefixGuard` 忽略该瞬态尾部，避免把正常的尾部上下文误报为 Rewrite。另加只读 `turn_hooks`（TurnStart/TurnEnd）用于观察，不承担注入。
   借鉴：Reasonix `host_notice.go` 的 turn-tail/去重/上限，以及 grok-build `system_reminder` 与可见 interjection 分离；不采用其 actor/ACP、持久化 interjection 或 UI 广播。
   未做：L-7 可见 steering API；需先固定可见性、去重与每回合上限语义（L-6 Rhai 暴露已于 2026-12-07 完成）。
+
+- [x] **D-22** 有界 Goal Supervisor（对应 L-8）。
+  决策（2026-12-08）：仅显式启动（TUI `/goal start` / print `--goal`）；`--verify` 命令必填，只有退出码 0 才完成，模型自报完成无效；默认 20 轮（上限 50，类似 Reasonix 的轮次刹车），goal 总时长默认 3600s，费用上限可选、默认不设；验证失败且连续 2 轮零编辑即无进展停止；TUI 默认每轮失败后暂停，print 无交互 checkpoint 连续跑；续跑提示是可见、持久化的 `[goal N/M]` user 消息，不使用隐藏 loop context，不改系统提示；goal 状态仅内存，`/new`、会话切换/导入与进程退出即清空。
+  未采用：无界自动续跑、模型自报完成、goal 状态写入系统提示或隐藏注入、goal 跨进程恢复（v1 不做）、TUI 键位启动（终端事件不可靠，命令更明确）。
