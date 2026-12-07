@@ -364,6 +364,12 @@ The project is a **Cargo workspace** with two crates:
   Rhai user-prompt script errors are fail-open with a stderr warning and a
   TUI-visible status notice; returning `()` or any map (`#{}`, `#{ block:
   false }`) passes.
+  Loop lifecycle hooks add two read-only/injection points:
+  `Extension::loop_context_hooks` runs before every provider request and its
+  fragments are appended as a hidden `[loop-context]` user message at the
+  request tail (max 8 fragments/4000 chars, request-only, ignored by
+  `PrefixGuard`), while `Extension::turn_hooks` observes `TurnStart`/`TurnEnd`
+  without injecting. Rhai exposure is still pending.
 
 - **Pluggable operations** — every built-in tool (read, write, edit, bash,
   grep, find, ls) delegates filesystem/shell operations through a trait

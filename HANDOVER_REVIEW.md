@@ -18,8 +18,9 @@
 - `cargo fmt --all`：通过（2026-12-07，PASS7 残余修复）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 695（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 5、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS12 Phase 2 完成后）
-- PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20），无实现改动。
+- `cargo test --workspace`：lib 699（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 5、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS13 生命周期注入后）
+- PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
+- PASS13（2026-12-07）：L-4 loop context 注入与 L-5 turn 观察钩子完成；L-6 Rhai/L-7 可见 steering 待做。
 
 ---
 
@@ -517,6 +518,30 @@
 - 全量 `fmt/check/clippy/test`、`check-eol.sh`；更新 HANDOVER 勾选与验证基线。
 - 用 `RAB_LOG=debug` 对比改动前后的 `cache shape`/`cache usage`，确认没有引入 `Rewrite`。
 - 未经明确要求不 commit/push。
+
+---
+
+## 第十二轮（2026-12-07，PASS13 生命周期注入）
+
+> 目标：补齐 loop 循环中的上下文/提示词注入与 turn 级观察点。参考了 Reasonix `host_notice.go`（turn-tail、去重、最多 8 条、绝不改缓存前缀）与 grok-build 的 `system_reminder`/interjection 设计（隐藏提醒与可见 steer 分离、安全点注入）。只借思路，不复制实现。
+
+### 功能增强（L 系列）
+
+- [x] **L-4** Loop context 注入：新增 `Extension::loop_context_hooks` 与 `LoopContext { messages }`。每个 LLM 请求前，provider 调用全局 hook 注册表，把结果以 `[loop-context]` 标记追加到**请求尾部**；单个请求最多 8 段/4000 字符，去重、panic 隔离。注入只修改本次请求，不写入 session、不显示在 TUI；`PrefixGuard` 在缓存诊断中忽略该瞬态尾部，历史前缀仍按 append 判定。TUI/print 的主 provider 都安装同一 callback。
+  验证：`loop_context_hooks_are_bounded_deduplicated_and_panic_isolated`、`loop_context_is_appended_as_marked_user_message`、`prefix_guard_ignores_transient_loop_context`。
+
+- [x] **L-5** Turn 观察钩子：新增 `Extension::turn_hooks` 与 `TurnContext { phase, last_assistant_text, stop_reason }`；TUI/print 在 `TurnStart`/`TurnEnd` 调用，只读、返回值忽略、panic 隔离。用于日志/telemetry/状态观察，不承担注入。
+  验证：`turn_hooks_observe_start_and_end`。
+
+- [ ] **L-6** Rhai 暴露：`add_loop_context_hook` / `add_turn_hook`。需要先把返回值和字符串预算语义固定在 native API 上，再映射到 Rhai；暂不实现。
+
+- [ ] **L-7** 可见 steering 注入：当前 loop context 只有隐藏尾部；扩展若要给用户显示“继续/先别改”的消息，还没有公开的 steer API。现有用户输入队列可复用，但需要定义可见性、去重和每回合上限；暂不实现。
+
+### 开源借鉴结论
+
+- Reasonix 的 host notice 队列直接验证了“尾部 append + 去重 + 条数上限”的做法；rab 采用同样的边界，但保持 ephemeral（不写历史）。
+- grok-build 把隐藏 `system_reminder` 与可见 interjection 分开，并在工具安全点 drain；rab 先实现隐藏上下文，可见 steering 留作 L-7。
+- 不引入它们的 actor/ACP、interjection 持久化或 UI 广播；rab 的 TUI/print 事件层足够承载观察 hook。
 
 ---
 

@@ -110,3 +110,8 @@
   决策（2026-12-07）：不为 todo 增加专用工具/面板。现有 system prompt 的“先方案后代码”、session tree、compaction 与 stop gate 已覆盖个人交互式编码的大部分计划需求；专用 todo 会常驻工具 schema、要求 TUI 展示与分支/压缩语义，且没有证据表明计划丢失是当前主要失败模式。Reasonix/grok 的 todo 服务于更长的自主任务，与 rab 的轻量定位不匹配。
   重开条件：多步任务在 compaction 后反复丢失计划、用户明确提出清单需求，或 stop gate/验证闭环无法覆盖任务状态。
   未来最小设计：`todo_write`/`todo_read` 只维护 session-backed 清单，作为 append-only 用户可见提示注入，不做 plan mode/审批/硬门禁；TUI 仅显示紧凑清单；需先补分支切换与压缩后的清单语义测试。
+
+- [x] **D-21** Loop 生命周期注入架构（对应 L-4/L-5）。
+  决策（2026-12-07）：新增 `Extension::loop_context_hooks`，在每个 LLM 请求前把扩展返回的片段作为 `[loop-context]` 隐藏 user 消息追加到请求尾部；只修改本次请求，不写 session、不显示，最多 8 段/4000 字符，去重并 panic 隔离。`PrefixGuard` 忽略该瞬态尾部，避免把正常的尾部上下文误报为 Rewrite。另加只读 `turn_hooks`（TurnStart/TurnEnd）用于观察，不承担注入。
+  借鉴：Reasonix `host_notice.go` 的 turn-tail/去重/上限，以及 grok-build `system_reminder` 与可见 interjection 分离；不采用其 actor/ACP、持久化 interjection 或 UI 广播。
+  未做：Rhai 暴露（L-6）与可见 steering API（L-7）；两者需先固定返回值和可见性/上限语义。
