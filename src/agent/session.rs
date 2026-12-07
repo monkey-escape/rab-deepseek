@@ -939,10 +939,10 @@ impl Session {
             // 每轮新增一个锚点。仍被其它分支引用的锚点必须保留。
             //
             // 这里依赖 `yoagent::Session::from_jsonl` 的树不变量（parent 必须
-            // 已出现，故无环；锚点由裁剪在非锚点前驱下创建，故不会出现根锚点
-            // 链）：祖先/后代回溯不另设 visited，`effective` 也假定能走到保留
-            // 祖先。正常 UI 与合法 JSONL 都不触发这两个边界（P3-51，已评估
-            // 为防御性缺口，不修复）。
+            // 已出现，故无环）。根级锚点（P1-27，parent=None）永不回收，因此
+            // `effective` 总能走到一个保留条目；有前驱的锚点被回收后也总会
+            // 收敛到最近的保留祖先。祖先/后代回溯仍不设 visited：合法 JSONL
+            // 无环（P3-51，已评估为防御性缺口，不修复）。
             let parents: std::collections::HashMap<&str, Option<&str>> = self
                 .inner
                 .entries()
@@ -956,7 +956,10 @@ impl Session {
                 let Some(parent) = parents.get(id) else {
                     break;
                 };
-                if let Some(entry) = self.inner.entry(id)
+                // 根级锚点（无前驱分支的空分支标记）永不回收：它没有可回退的
+                // 保留祖先，回收后新锚点会挂到待删父节点下成为孤儿。
+                if parent.is_some()
+                    && let Some(entry) = self.inner.entry(id)
                     && matches!(&entry.message, AgentMessage::Extension(ext) if ext.kind == KIND_HEAD_ANCHOR)
                 {
                     candidates.push(id.to_string());
@@ -1011,6 +1014,15 @@ impl Session {
                 serde_json::json!({}),
             )));
             (new_jsonl, _) = filter_pruned_jsonl(&source.to_jsonl(), &remove_ids);
+        } else if predecessor_id.is_none() && !new_jsonl.trim().is_empty() {
+            // P1-27：失败 user 本身是分支根时没有前驱可挂锚点。其它根若保留，
+            // `from_jsonl` 会把 head 设到 JSONL 最后一行（可能是另一条根分支）。
+            // 追加一条根级 head 锚点，使当前分支为空且其它根仍可切换。
+            let Some(anchor) = root_head_anchor_line() else {
+                return false;
+            };
+            new_jsonl.push('\n');
+            new_jsonl.push_str(&anchor);
         }
         // 裁剪后可能为空（整段上下文只有这一轮）：from_jsonl("") 返回空会话。
         match yoagent::Session::from_jsonl(&new_jsonl) {
@@ -1300,6 +1312,26 @@ pub struct SessionContext {
     pub thinking_level: String,
     pub model: Option<(String, String)>,
     pub active_tool_names: Option<Vec<String>>,
+}
+
+/// 生成一条根级 `session/head_anchor` 的 JSONL 行（`parent_id: null`）。
+///
+/// 用临时 `yoagent::Session` 序列化，保证字段格式与 `SessionEntry` 完全一致；
+/// 只把 id 换成唯一值，避免与保留条目冲突。失败时返回 None（调用方放弃裁剪）。
+fn root_head_anchor_line() -> Option<String> {
+    let mut session = yoagent::Session::new();
+    session.append(AgentMessage::Extension(ExtensionMessage::new(
+        KIND_HEAD_ANCHOR,
+        serde_json::json!({}),
+    )));
+    let raw = session.to_jsonl();
+    let mut value: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let object = value.as_object_mut()?;
+    object.insert(
+        "id".to_string(),
+        serde_json::Value::String(format!("head-anchor-{}", uuid::Uuid::new_v4())),
+    );
+    Some(value.to_string())
 }
 
 /// 过滤被裁剪条目，返回（新 JSONL，最后一条保留条目的 id）。
@@ -3190,10 +3222,10 @@ mod tests {
         assert_eq!(texts, vec!["one".to_string(), "ok".to_string()]);
     }
 
-    /// P1-27 多根残余（characterization）：失败 user 本身是分支根时，裁剪后
-    /// head 落到其它根末尾；行为与文档化限制一致，钉住以防回归时静默改变。
+    /// P1-27：失败 user 本身是分支根时，裁剪后当前分支为空（根级 head 锚点），
+    /// 其它根保留且可切换；不会把 head 落到其它根末尾。
     #[test]
-    fn prune_multi_root_residual_moves_head_to_the_other_root() {
+    fn prune_multi_root_failed_root_leaves_an_empty_branch() {
         fn entry_line(id: &str, parent: Option<&str>, message: AgentMessage) -> String {
             serde_json::json!({
                 "id": id,
@@ -3219,31 +3251,116 @@ mod tests {
         assert!(s.get_entry("e1").is_some(), "其它根应保留");
         assert!(s.get_entry("e2").is_none());
         assert!(s.get_entry("e3").is_none());
-        assert_eq!(
-            s.get_leaf_id().as_deref(),
-            Some("e1"),
-            "无前驱时 head 落到其它根末尾（已知残余）"
-        );
+
+        let leaf = s.get_leaf_id().expect("root head anchor");
+        assert_ne!(leaf, "e1", "head 不能落到其它根");
+        let anchor = s.get_entry(&leaf).expect("anchor entry");
+        assert!(anchor.parent_id.is_none(), "锚点必须是根节点");
+        assert!(matches!(
+            &anchor.message,
+            AgentMessage::Extension(ext) if ext.kind == KIND_HEAD_ANCHOR
+        ));
         assert!(
-            !s.get_entries().iter().any(|entry| matches!(
-                &entry.message,
-                AgentMessage::Extension(ext) if ext.kind == KIND_HEAD_ANCHOR
-            )),
-            "无前驱时不写锚点"
+            s.build_context().messages.is_empty(),
+            "当前分支上下文应为空"
         );
+
+        // 落盘重开仍是同一空分支；新消息挂在锚点下，不污染其它根。
+        s.flush(Some(tmp.path())).unwrap();
+        let mut reopened = Session::open(&path, None);
+        assert_eq!(reopened.get_leaf_id().as_deref(), Some(leaf.as_str()));
+        assert!(reopened.get_entry("e1").is_some());
+        let after = reopened.append_message(user_msg("after"));
+        assert_eq!(
+            reopened.get_entry(&after).unwrap().parent_id.as_deref(),
+            Some(leaf.as_str())
+        );
+        let texts: Vec<String> = reopened
+            .build_context()
+            .messages
+            .iter()
+            .map(crate::agent::types::message_text)
+            .collect();
+        assert_eq!(texts, vec!["after".to_string()]);
+    }
+
+    /// P1-27 后续：根锚点下的失败回合可重复裁剪，根锚点保留且不累积锚点。
+    #[test]
+    fn repeated_prune_under_a_root_anchor_keeps_the_empty_branch() {
+        fn entry_line(id: &str, parent: Option<&str>, message: AgentMessage) -> String {
+            serde_json::json!({
+                "id": id,
+                "parent_id": parent,
+                "message": serde_json::to_value(&message).unwrap(),
+                "timestamp": 1,
+            })
+            .to_string()
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("multi-root.jsonl");
+        let meta = "{\"id\":\"multi-1\",\"cwd\":\"/tmp\",\"createdAt\":\"2026-12-01T00:00:00Z\"}";
+        let entries = [
+            entry_line("e1", None, user_msg("other root")),
+            entry_line("e2", None, user_msg("failed root")),
+            entry_line("e3", Some("e2"), error_msg("context_length_exceeded")),
+        ];
+        std::fs::write(&path, format!("{meta}\n{}\n", entries.join("\n"))).unwrap();
+
+        let mut s = Session::open(&path, None);
+        assert!(s.prune_orphan_user_message());
+        let root_anchor = s.get_leaf_id().expect("root head anchor");
+
+        // 让其它分支排在锚点之后，迫使下一轮写子锚点。
+        s.set_leaf_id("e1").unwrap();
+        let other = s.append_message(user_msg("other branch"));
+        s.set_leaf_id(&root_anchor).unwrap();
+        s.append_message(user_msg("failed again"));
+        s.append_message(error_msg("context_length_exceeded"));
+        assert!(s.prune_orphan_user_message());
+        let mut anchors = head_anchor_ids(&s);
+        assert_eq!(anchors.len(), 2, "根锚点 + 一个子锚点：{anchors:?}");
+        assert!(anchors.contains(&root_anchor), "根锚点不能回收");
+        let mut current = s.get_leaf_id().unwrap();
+        assert_ne!(current, root_anchor);
+
+        // 再来一轮：子锚点被取代，根锚点保留，数量不增长。
+        s.set_leaf_id(&other).unwrap();
+        s.append_message(user_msg("other branch 2"));
+        s.set_leaf_id(&current).unwrap();
+        s.append_message(user_msg("failed third"));
+        s.append_message(error_msg("context_length_exceeded"));
+        assert!(s.prune_orphan_user_message());
+        anchors = head_anchor_ids(&s);
+        assert_eq!(anchors.len(), 2, "锚点不应累积：{anchors:?}");
+        assert!(anchors.contains(&root_anchor));
+        assert!(!anchors.contains(&current), "被取代的子锚点应回收");
+        current = s.get_leaf_id().unwrap();
+        assert!(s.build_context().messages.is_empty(), "当前分支仍为空");
+        assert_ne!(current, root_anchor);
+    }
+
+    /// P1-27：唯一根就是失败回合时，裁剪后会话为空；下一次 append 成为新根。
+    #[test]
+    fn prune_only_root_clears_the_session() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = Session::in_memory(tmp.path());
+        s.append_message(user_msg("failed root"));
+        s.append_message(error_msg("context_length_exceeded"));
+
+        assert!(s.prune_orphan_user_message());
+        assert!(s.get_entries().is_empty());
+        assert!(s.get_leaf_id().is_none());
+
+        let after = s.append_message(user_msg("after"));
+        assert_eq!(s.get_entry(&after).unwrap().parent_id, None);
         let texts: Vec<String> = s
             .build_context()
             .messages
             .iter()
             .map(crate::agent::types::message_text)
             .collect();
-        assert_eq!(texts, vec!["other root".to_string()]);
-
-        // 落盘重开仍保持当前行为。
-        s.flush(Some(tmp.path())).unwrap();
-        let reopened = Session::open(&path, None);
-        assert_eq!(reopened.get_leaf_id().as_deref(), Some("e1"));
-        assert!(reopened.get_entry("e2").is_none());
+        assert_eq!(texts, vec!["after".to_string()]);
     }
 
     /// 裁剪后条目变少，必须强制下一次 flush 全量重写而不是按旧偏移追加。
