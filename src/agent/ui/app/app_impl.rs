@@ -138,6 +138,10 @@ pub struct App {
     pub draft_stash: Option<String>,
     /// Pre-loaded messages for the next agent turn (drained from steer/follow-up queues).
     pub pending_preloaded_msgs: Option<Vec<yoagent::types::AgentMessage>>,
+    /// Per-user-turn empty-final/Length recovery budget.
+    pub recovery: crate::agent::recovery::RecoveryState,
+    /// 当前 pending_submit 是否是合成恢复消息（不持久化、不显示）。
+    pub recovery_submission: bool,
     /// Pending manual compaction (carries optional custom instructions).
     pub pending_compact: Option<Option<String>>,
     /// Pending auto-compaction check after AgentEnd (pi-compatible).
@@ -259,6 +263,10 @@ pub struct App {
     pub pending_label_changes: PendingLabelChanges,
     /// Stop-requested flag shared with agent's before_turn callback.
     pub stop_requested: Arc<AtomicBool>,
+    /// Consecutive identical read-only tool-call guard (P3-64).
+    pub stationarity: crate::agent::loop_policy::StationarityGuard,
+    /// Soft coding-turn state: read/edited files and verification (L-1/L-2).
+    pub coding_state: crate::agent::loop_policy::CodingTurnState,
     /// Messages saved from steer/follow-up queues when stop was requested.
     pub saved_queued_msgs: Vec<yoagent::types::AgentMessage>,
     /// Stop 闸门要求继续时暂存的原因，由主循环在压缩检查后提交。
@@ -464,6 +472,9 @@ impl App {
             footer_provider.clone(),
         );
         footer.set_context_window(context_window as u64);
+        // model/thinking 是运行时状态；footer 不再从会话历史推断（P3-62）。
+        footer.set_active_model(config.provider.clone(), config.model.clone());
+        footer.set_thinking_level(config.thinking_level.clone());
 
         // Set available provider count for footer display
         footer_provider
@@ -562,6 +573,8 @@ impl App {
             pending_images: config.initial_images,
             draft_stash: None,
             pending_preloaded_msgs: None,
+            recovery: crate::agent::recovery::RecoveryState::default(),
+            recovery_submission: false,
             pending_compact: None,
             pending_auto_compact: false,
             pending_agent_rebuild: false,
@@ -611,6 +624,8 @@ impl App {
             last_status_len: None,
             pending_label_changes: Rc::new(RefCell::new(Vec::new())),
             stop_requested: Arc::new(AtomicBool::new(false)),
+            stationarity: crate::agent::loop_policy::StationarityGuard::new(),
+            coding_state: crate::agent::loop_policy::CodingTurnState::default(),
             saved_queued_msgs: Vec::new(),
             pending_stop_gate: None,
             stop_gate_retries: 0,
@@ -743,12 +758,16 @@ impl App {
         self.tool_call_start_times.clear();
         self.pending_submit = None;
         self.pending_preloaded_msgs = None;
+        self.recovery = crate::agent::recovery::RecoveryState::default();
+        self.recovery_submission = false;
         self.saved_queued_msgs.clear();
         self.pending_overflow_compact = false;
         self.pending_agent_rebuild = false;
         self.overflow_recoveries = 0;
         self.overflow_retry_submission = false;
         self.stop_requested.store(false, Ordering::Relaxed);
+        self.stationarity.reset();
+        self.coding_state.reset();
     }
 
     /// Rebuild chat and agent messages from the current session context.
@@ -774,16 +793,14 @@ impl App {
         }
     }
 
-    /// Record a model change in the session and refresh footer display.
+    /// Record a model change in the session and update the footer's active model.
     pub fn record_model_change(&mut self, model: &str) {
         if let Some(ref mut agent_session) = self.session {
             agent_session.on_model_change(&self.current_provider, model);
         }
-        if let Some(ref session) = self.session {
-            self.footer
-                .borrow_mut()
-                .refresh_from_session(session.session());
-        }
+        self.footer
+            .borrow_mut()
+            .set_active_model(self.current_provider.clone(), model);
     }
 
     /// Reload the provider registry from disk.
@@ -1592,6 +1609,12 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
     term.set_color_scheme_notifications(&mut stdout, false)?;
     term.show_cursor(&mut stdout)?;
     term.stop(&mut stdout)?;
+
+    // 会话结束钩子/记忆加载的告警在终端恢复后输出，避免被最后一次
+    // 重绘或 raw mode 吞掉（OCR review）。
+    if let Some(warnings) = super::agent::pending_hook_warnings() {
+        eprintln!("{warnings}");
+    }
 
     Ok(())
 }

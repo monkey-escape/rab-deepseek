@@ -18,12 +18,15 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
     {
         let ev = &event;
         if let E::MessageEnd { message } = ev {
+            let recovery = crate::agent::recovery::is_recovery_message(message);
             if crate::agent::types::message_is_user(message)
+                && !recovery
                 && let Some(ref mut s) = app.session
             {
                 s.reset_overflow_recovery();
             }
-            if crate::agent::types::message_error(message).is_none()
+            if !recovery
+                && crate::agent::types::message_error(message).is_none()
                 && !crate::agent::types::message_is_system_stop(message)
                 && let Some(ref mut s) = app.session
             {
@@ -56,7 +59,9 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
             // Add user messages to chat when the agent loop processes them.
             // Covers both the initial prompt (non-streaming) and
             // steered/follow-up messages queued during streaming.
-            if crate::agent::types::message_is_user(&message) {
+            if crate::agent::types::message_is_user(&message)
+                && !crate::agent::recovery::is_recovery_message(&message)
+            {
                 let text = crate::agent::types::message_text(&message);
                 let images = crate::agent::types::message_image_count(&message);
                 if !text.is_empty() || images > 0 {
@@ -129,6 +134,13 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
         } => {
             app.pending_tool_executions += 1;
             app.streaming_component = None;
+            let cwd = app.project_cwd();
+            if let Some(warning) =
+                app.coding_state
+                    .observe_tool_start(&cwd, &tool_name, &args, &tool_call_id)
+            {
+                super::show_status(app, warning);
+            }
             let name = tool_name;
             let renderer = super::find_tool_renderer(&app.extensions, &name);
             let started_at = std::time::Instant::now();
@@ -178,6 +190,7 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
             is_error,
         } => {
             app.pending_tool_executions = app.pending_tool_executions.saturating_sub(1);
+            app.coding_state.observe_tool_end(&tool_call_id, is_error);
             let content = super::extract_text_content(&result.content);
             if let Some(weak) = app.pending_tools.get(&tool_call_id)
                 && let Some(comp) = weak.upgrade()
@@ -253,11 +266,13 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
             }
             // Pi-compatible: schedule auto-compaction check after agent ends.
             app.pending_auto_compact = app.auto_compact;
-            // Detect silent stops / provider errors: surface any assistant message
-            // that ended without visible output (empty content or provider error).
+            let mut recovery_requested = false;
+            let mut terminal_error = false;
+            let stationarity_stopped = app.stationarity.should_stop();
+            // Detect provider errors / context overflow before recovery; recovery
+            // itself is classified from the last assistant message below.
             for msg in messages.iter().rev() {
                 if let Some(yoagent::types::Message::Assistant {
-                    content,
                     stop_reason,
                     error_message,
                     ..
@@ -288,6 +303,7 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
                             app.pending_overflow_compact = true;
                             super::show_status(app, "上下文溢出，正在压缩后重试…".to_string());
                         }
+                        terminal_error = true;
                         break;
                     }
                     if let Some(err) = error_message {
@@ -298,29 +314,46 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
                                 crate::agent::types::humanize_provider_error(err)
                             ),
                         );
-                        break;
-                    }
-                    // Check for any visible content: non-empty text or tool calls.
-                    let has_visible = content.iter().any(|c| match c {
-                        yoagent::types::Content::Text { text } => !text.trim().is_empty(),
-                        yoagent::types::Content::ToolCall { .. } => true,
-                        _ => false,
-                    });
-                    if !has_visible {
-                        super::show_status(
-                            app,
-                            "模型返回了空响应。可能是上下文超出限制，或模型拒绝回答；\
-                                 请尝试发送新消息。"
-                                .to_string(),
-                        );
+                        terminal_error = true;
                         break;
                     }
                 }
             }
 
+            // 空答复/长度截断：先按预算追加合成恢复消息，再进入下一回合。
+            // 恢复期间压制 stop gate，避免验证钩子把不可用答复当成“可继续”。
+            if !terminal_error
+                && let Some(kind) = crate::agent::recovery::detect_final_issue(&messages)
+            {
+                recovery_requested = true;
+                if app.recovery.can_retry(kind) {
+                    app.recovery.record(kind);
+                    app.pending_submit = Some(kind.prompt().to_string());
+                    app.recovery_submission = true;
+                    super::show_status(app, kind.status().to_string());
+                } else {
+                    super::show_status(app, kind.exhausted().to_string());
+                }
+            }
+            if stationarity_stopped {
+                let reason = app
+                    .stationarity
+                    .stop_reason()
+                    .unwrap_or_else(|| "检测到连续重复的工具调用，已停止本轮。".to_string());
+                super::show_status(app, reason);
+            }
+            if !recovery_requested && !terminal_error && !stationarity_stopped {
+                let verify_reminder =
+                    crate::agent::loop_policy::LoopLimits::from_settings(&app.settings)
+                        .verify_reminder;
+                if let Some(notice) = app.coding_state.end_notice(verify_reminder) {
+                    super::show_status(app, notice);
+                }
+            }
+
             // ── Stop 闸门 ──
             // 扩展可以在回合结束时要求继续（例如「先跑通测试」）。
-            // 用户主动停止、供应商错误、空响应时不触发。
+            // 用户主动停止、供应商错误、空答复/截断/重复调用停止时不触发。
             let suppressed = std::mem::take(&mut app.suppress_stop_gate);
             let had_error = messages.iter().rev().any(|m| {
                 m.as_llm().is_some_and(|llm| {
@@ -333,7 +366,11 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
                     )
                 })
             });
-            if !suppressed && !had_error {
+            if crate::agent::recovery::stop_gate_allowed(
+                recovery_requested || stationarity_stopped,
+                suppressed,
+                had_error,
+            ) {
                 let mut last_text = String::new();
                 let mut stop_reason = String::new();
                 for msg in messages.iter().rev() {

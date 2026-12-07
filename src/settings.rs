@@ -40,6 +40,28 @@ pub struct CompactionConfig {
     pub overflow_retry_limit: Option<u32>,
 }
 
+/// Main agent loop budget (rab-specific).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLoopConfig {
+    /// Maximum model rounds per user turn. `0` = unlimited; unset = 256.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<usize>,
+
+    /// Maximum total tokens per user turn. `0`/unset = unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_tokens: Option<usize>,
+
+    /// Maximum wall-clock seconds per user turn. `0`/unset = unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_seconds: Option<u64>,
+
+    /// Soft reminder after edits when no verification command was observed.
+    /// Unset = enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_reminder: Option<bool>,
+}
+
 /// Terminal display settings (pi's `terminal` block).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +190,13 @@ impl_deep_merge!(CompactionConfig, {
     overflow_retry_limit => merge_opt,
 });
 
+impl_deep_merge!(AgentLoopConfig, {
+    max_turns => merge_opt,
+    max_total_tokens => merge_opt,
+    max_duration_seconds => merge_opt,
+    verify_reminder => merge_opt,
+});
+
 impl_deep_merge!(TerminalConfig, {
     clear_on_shrink => merge_opt,
     show_terminal_progress => merge_opt,
@@ -269,6 +298,10 @@ pub struct Settings {
     // ── Compaction (nested, pi-compatible) ──────────────────────────
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionConfig>,
+
+    // ── Agent loop budget (rab-specific) ───────────────────────────
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentLoopConfig>,
 
     // ── Memory ─────────────────────────────────────────────────────
     /// 模型自主记忆策略："ask"（记录但不注入，需手动固定）、"auto"（记录并固定）
@@ -621,6 +654,7 @@ impl Settings {
             hide_thinking: m!(hide_thinking),
             collapse_tool_output: m!(collapse_tool_output),
             compaction: n!(compaction),
+            agent: n!(agent),
             memory_proactive: m!(memory_proactive),
             memory_pinned_budget_chars: m!(memory_pinned_budget_chars),
             memory_index_budget_chars: m!(memory_index_budget_chars),
@@ -1181,6 +1215,17 @@ mod tests {
         let compaction = loaded.compaction.expect("compaction block");
         assert_eq!(compaction.overflow_recovery, Some(false));
         assert_eq!(compaction.overflow_retry_limit, Some(2));
+    }
+
+    #[test]
+    fn test_agent_loop_budget_config() {
+        let json = r#"{"agent":{"maxTurns":12,"maxTotalTokens":1000,"maxDurationSeconds":30,"verifyReminder":false}}"#;
+        let loaded: Settings = serde_json::from_str(json).unwrap();
+        let agent = loaded.agent.expect("agent block");
+        assert_eq!(agent.max_turns, Some(12));
+        assert_eq!(agent.max_total_tokens, Some(1000));
+        assert_eq!(agent.max_duration_seconds, Some(30));
+        assert_eq!(agent.verify_reminder, Some(false));
     }
 
     #[test]

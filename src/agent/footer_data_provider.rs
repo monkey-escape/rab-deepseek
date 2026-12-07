@@ -20,10 +20,6 @@ pub struct FooterDataProvider {
     git_branch: Option<String>,
     extension_statuses: BTreeMap<String, String>,
     available_provider_count: usize,
-    /// Latest model provider pulled from the session.
-    model_provider: Option<String>,
-    /// Latest model ID pulled from the session.
-    model_id: Option<String>,
 }
 
 impl FooterDataProvider {
@@ -33,8 +29,6 @@ impl FooterDataProvider {
             git_branch: None,
             extension_statuses: BTreeMap::new(),
             available_provider_count: 1,
-            model_provider: None,
-            model_id: None,
         };
         provider.refresh_git_branch();
         provider
@@ -73,56 +67,6 @@ impl FooterDataProvider {
 
     pub fn clear_extension_statuses(&mut self) {
         self.extension_statuses.clear();
-    }
-
-    // ── Model / provider (pulled from session via refresh_from_session) ──
-
-    pub fn get_model_provider(&self) -> Option<&str> {
-        self.model_provider.as_deref()
-    }
-
-    pub fn get_model_id(&self) -> Option<&str> {
-        self.model_id.as_deref()
-    }
-
-    /// Scan session entries for the latest `ModelChangeEntry` and cache
-    /// the provider + model_id. Called from Footer::refresh_from_session.
-    pub fn refresh_from_session(&mut self, session: &crate::agent::session::Session) {
-        let mut latest_provider: Option<String> = None;
-        let mut latest_model_id: Option<String> = None;
-
-        // 切换分支后，footer 的模型信息只取当前分支的最后一个变更（P3-55）。
-        for entry in session.get_branch(None) {
-            if let yoagent::types::AgentMessage::Extension(ext) = &entry.message
-                && ext.kind == "session/model_change"
-            {
-                latest_provider = ext
-                    .data
-                    .get("provider")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                latest_model_id = ext
-                    .data
-                    .get("modelId")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-            }
-        }
-
-        self.model_provider = latest_provider;
-        self.model_id = latest_model_id;
-    }
-
-    /// Test-only: set model provider directly.
-    #[cfg(test)]
-    pub fn set_test_model_provider(&mut self, provider: Option<&str>) {
-        self.model_provider = provider.map(|s| s.to_string());
-    }
-
-    /// Test-only: set model ID directly.
-    #[cfg(test)]
-    pub fn set_test_model_id(&mut self, model_id: Option<&str>) {
-        self.model_id = model_id.map(|s| s.to_string());
     }
 
     pub fn get_available_provider_count(&self) -> usize {
@@ -230,85 +174,5 @@ mod tests {
         assert_eq!(provider.get_available_provider_count(), 1);
         provider.set_available_provider_count(3);
         assert_eq!(provider.get_available_provider_count(), 3);
-    }
-
-    // ── Model / provider tests ──
-
-    /// P3-55：模型显示只取当前分支，不取刚放弃分支的最后一次变更。
-    #[test]
-    fn model_refresh_uses_the_current_branch() {
-        use crate::agent::session::Session;
-        use yoagent::types::{AgentMessage, Message};
-
-        let mut session = Session::in_memory(std::path::Path::new("/tmp"));
-        let root = session.append_message(AgentMessage::Llm(Message::user("root")));
-        let main_model = session.append_model_change("deepseek", "main-model");
-        session.set_leaf_id(&root).unwrap();
-        session.append_model_change("deepseek", "abandoned-model");
-        session.set_leaf_id(&main_model).unwrap();
-
-        let mut provider = FooterDataProvider::new(PathBuf::from("/tmp"));
-        provider.refresh_from_session(&session);
-        assert_eq!(provider.get_model_id(), Some("main-model"));
-        assert_eq!(provider.get_model_provider(), Some("deepseek"));
-    }
-
-    #[test]
-    fn test_model_provider_defaults() {
-        let provider = FooterDataProvider::new(PathBuf::from("/tmp"));
-        assert!(provider.get_model_provider().is_none());
-        assert!(provider.get_model_id().is_none());
-    }
-
-    #[test]
-    fn test_set_test_model_provider() {
-        let mut provider = FooterDataProvider::new(PathBuf::from("/tmp"));
-        provider.set_test_model_provider(Some("deepseek"));
-        assert_eq!(provider.get_model_provider(), Some("deepseek"));
-        provider.set_test_model_provider(None);
-        assert!(provider.get_model_provider().is_none());
-    }
-
-    #[test]
-    fn test_set_test_model_id() {
-        let mut provider = FooterDataProvider::new(PathBuf::from("/tmp"));
-        provider.set_test_model_id(Some("deepseek-flash"));
-        assert_eq!(provider.get_model_id(), Some("deepseek-flash"));
-        provider.set_test_model_id(None);
-        assert!(provider.get_model_id().is_none());
-    }
-
-    #[test]
-    fn test_refresh_from_session_extracts_latest_model_change() {
-        use crate::agent::session::Session;
-        use std::path::Path;
-
-        let mut session = Session::in_memory(Path::new("/tmp/test"));
-        session.append_model_change("provider-a", "model-a");
-        session.append_model_change("provider-b", "model-b");
-
-        let mut provider = FooterDataProvider::new(PathBuf::from("/tmp"));
-        provider.refresh_from_session(&session);
-
-        assert_eq!(provider.get_model_provider(), Some("provider-b"));
-        assert_eq!(provider.get_model_id(), Some("model-b"));
-    }
-
-    #[test]
-    fn test_refresh_from_session_no_model_change() {
-        use crate::agent::session::Session;
-        use std::path::Path;
-
-        let session = Session::in_memory(Path::new("/tmp/test"));
-
-        let mut provider = FooterDataProvider::new(PathBuf::from("/tmp"));
-        // Set some values first
-        provider.set_test_model_provider(Some("old"));
-        provider.set_test_model_id(Some("old-model"));
-        // Refreshing from a session with no model changes should clear them
-        provider.refresh_from_session(&session);
-
-        assert!(provider.get_model_provider().is_none());
-        assert!(provider.get_model_id().is_none());
     }
 }

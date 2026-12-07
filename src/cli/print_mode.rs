@@ -187,6 +187,8 @@ pub async fn run_print_mode(
         ApiProtocol::GoogleGenerativeAi => yoagent::agent::Agent::from_config(mc.clone()),
         _ => yoagent::agent::Agent::from_config(mc.clone()),
     };
+    let stationarity = crate::agent::loop_policy::StationarityGuard::new();
+    let stationarity_for_turn = stationarity.clone();
     let mut agent = agent
         .with_api_key(&api_key)
         .with_system_prompt(&system_prompt)
@@ -196,10 +198,13 @@ pub async fn run_print_mode(
         .with_context_config(yoagent::context::ContextConfig::from_context_window(
             mc.context_window,
         ))
-        .with_execution_limits(yoagent::context::ExecutionLimits {
-            max_total_tokens: usize::MAX,
-            max_turns: usize::MAX,
-            max_duration: std::time::Duration::from_secs(u64::MAX),
+        .with_execution_limits(agent_session.loop_limits().execution_limits())
+        .with_tool_middleware(stationarity.clone())
+        .on_before_turn(move |_, turn| {
+            if turn == 0 {
+                stationarity_for_turn.reset();
+            }
+            !stationarity_for_turn.should_stop()
         });
 
     let (yo_tx, mut yo_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -241,6 +246,11 @@ pub async fn run_print_mode(
     let mut error_reported = false;
     // stop 闸门连续续跑次数（上限，防止死循环）。
     let mut gate_continuations: u32 = 0;
+    // 空答复/长度截断恢复预算（每个 print 回合独立）。
+    let mut recovery = crate::agent::recovery::RecoveryState::default();
+    // 软编码状态：读/写文件与验证命令（L-1/L-2）。
+    let mut coding_state = crate::agent::loop_policy::CodingTurnState::default();
+    let coding_cwd = std::path::PathBuf::from(agent_session.session().cwd());
 
     // 溢出恢复的次数与开关来自 `compaction.overflowRecovery` /
     // `overflowRetryLimit`（TUI 共用同一配置）。
@@ -305,6 +315,15 @@ pub async fn run_print_mode(
                     tool_name,
                     args,
                 } => {
+                    if let Some(warning) =
+                        coding_state.observe_tool_start(&coding_cwd, tool_name, args, tool_call_id)
+                    {
+                        eprintln!(
+                            "{} {}",
+                            colored::Colorize::yellow("! "),
+                            colored::Colorize::yellow(warning.as_str())
+                        );
+                    }
                     eprintln!(
                         "\n{} {} {}",
                         colored::Colorize::dimmed("⚙"),
@@ -331,6 +350,7 @@ pub async fn run_print_mode(
                     is_error,
                     ..
                 } => {
+                    coding_state.observe_tool_end(tool_call_id, *is_error);
                     let content: String = result
                         .content
                         .iter()
@@ -415,10 +435,67 @@ pub async fn run_print_mode(
                     }
                     eprintln!();
 
-                    // Stop 闸门：扩展要求继续时，把原因作为新用户消息再跑一回合。
-                    // 供应商错误时不触发，避免在错误之上继续追加。
                     let mut continuation_requested = false;
-                    if !error_reported {
+                    let mut recovery_requested = false;
+                    let stationarity_stopped = stationarity.should_stop();
+                    if stationarity_stopped && !error_reported {
+                        let text = stationarity.stop_reason().unwrap_or_else(|| {
+                            "检测到连续重复的工具调用，已停止本轮。".to_string()
+                        });
+                        eprintln!(
+                            "{}{}",
+                            colored::Colorize::red("✗ "),
+                            colored::Colorize::red(text.as_str())
+                        );
+                        report.error = Some(text);
+                        error_reported = true;
+                    }
+
+                    // 空答复/长度截断：先按预算续跑，再考虑 stop gate。
+                    if !error_reported
+                        && !overflow_detected
+                        && !stationarity_stopped
+                        && let Some(kind) = crate::agent::recovery::detect_final_issue(messages)
+                    {
+                        recovery_requested = true;
+                        if recovery.can_retry(kind) {
+                            recovery.record(kind);
+                            eprintln!("{} {}", colored::Colorize::dimmed("↻"), kind.status());
+                            let msg = crate::agent::recovery::recovery_message(kind);
+                            let _ = req_tx.send(DriverCommand::Prompt(vec![msg]));
+                            continuation_requested = true;
+                        } else {
+                            let text = kind.exhausted().to_string();
+                            eprintln!(
+                                "{}{}",
+                                colored::Colorize::red("✗ "),
+                                colored::Colorize::red(text.as_str())
+                            );
+                            report.error = Some(text);
+                            error_reported = true;
+                        }
+                    }
+
+                    if !error_reported
+                        && !recovery_requested
+                        && !stationarity_stopped
+                        && let Some(notice) =
+                            coding_state.end_notice(agent_session.loop_limits().verify_reminder)
+                    {
+                        eprintln!(
+                            "{} {}",
+                            colored::Colorize::yellow("! "),
+                            colored::Colorize::yellow(notice.as_str())
+                        );
+                    }
+
+                    // Stop 闸门：扩展要求继续时，把原因作为新用户消息再跑一回合。
+                    // 供应商错误/空答复/截断恢复时不触发，避免在不可用答复上继续。
+                    if crate::agent::recovery::stop_gate_allowed(
+                        recovery_requested || stationarity_stopped,
+                        false,
+                        error_reported,
+                    ) {
                         let mut last_text = String::new();
                         let mut stop_reason = String::new();
                         for msg in messages.iter().rev() {
@@ -624,7 +701,7 @@ pub async fn run_print_mode(
         AutoCompactOutcome::Failed(message) => {
             eprintln!(
                 "{}",
-                colored::Colorize::yellow(format!("自动压缩已跳过：{message}").as_str())
+                colored::Colorize::yellow(format!("自动压缩失败：{message}").as_str())
             );
         }
     }

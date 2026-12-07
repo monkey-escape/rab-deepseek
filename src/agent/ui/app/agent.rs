@@ -267,11 +267,8 @@ pub fn build_fresh_agent(
     let thinking_level = crate::agent::types::parse_thinking_level(app.thinking_level.as_deref());
 
     let context_window = mc.context_window;
-    let execution_limits = yoagent::context::ExecutionLimits {
-        max_total_tokens: usize::MAX,
-        max_turns: usize::MAX,
-        max_duration: std::time::Duration::from_secs(u64::MAX),
-    };
+    let execution_limits =
+        crate::agent::loop_policy::LoopLimits::from_settings(&app.settings).execution_limits();
     let context_config = yoagent::context::ContextConfig::from_context_window(context_window);
 
     agent
@@ -283,9 +280,17 @@ pub fn build_fresh_agent(
         .with_tools(tools)
         .with_context_config(context_config)
         .with_execution_limits(execution_limits)
+        .with_tool_middleware(app.stationarity.clone())
         .on_before_turn({
             let stop_flag = app.stop_requested.clone();
-            move |_, _| !stop_flag.load(Ordering::Relaxed)
+            let stationarity = app.stationarity.clone();
+            move |_, turn| {
+                // 每个新用户回合（yoagent 的 turn_number 从 0 重新计数）重置守卫。
+                if turn == 0 {
+                    stationarity.reset();
+                }
+                !stationarity.should_stop() && !stop_flag.load(Ordering::Relaxed)
+            }
         })
 }
 
@@ -311,16 +316,15 @@ pub async fn start_agent_loop(
     // Alt+P 把队列收回编辑器）必须回退到文本重发，避免丢消息。
     // 用非空判断而不是 is_some：`Some(vec![])` 同样没有可发送的内容。
     let had_preloaded = preloaded.as_ref().is_some_and(|msgs| !msgs.is_empty());
-    let resend_complete_message = classify_turn_start(
+    let recovery_submission = app.recovery_submission;
+    app.recovery_submission = false;
+    let turn_start = classify_turn_start(
         app.stop_gate_submission,
         app.overflow_retry_submission,
         had_preloaded,
-    ) == TurnStartKind::OverflowRetry;
-    match classify_turn_start(
-        app.stop_gate_submission,
-        app.overflow_retry_submission,
-        had_preloaded,
-    ) {
+    );
+    let resend_complete_message = turn_start == TurnStartKind::OverflowRetry;
+    match turn_start {
         TurnStartKind::StopGate => {
             app.stop_gate_submission = false;
             app.overflow_retry_submission = false;
@@ -333,6 +337,11 @@ pub async fn start_agent_loop(
             app.overflow_retry_submission = false;
             app.stop_gate_retries = 0;
             app.overflow_recoveries = 0;
+            // 合成恢复回合不是新的用户回合，不能清掉恢复预算。
+            if !recovery_submission {
+                app.recovery = crate::agent::recovery::RecoveryState::default();
+                app.coding_state.reset();
+            }
         }
     }
 

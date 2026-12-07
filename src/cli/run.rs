@@ -652,6 +652,9 @@ pub async fn run_print(
     if let Some(ref cc) = settings.compaction {
         agent_session.apply_compaction_config(cc);
     }
+    agent_session.set_loop_limits(crate::agent::loop_policy::LoopLimits::from_settings(
+        &settings,
+    ));
 
     // Replay continued-session history (error-filtered, compaction-aware)
     // so `-c` print runs see prior turns, matching interactive mode.

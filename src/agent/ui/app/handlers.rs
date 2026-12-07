@@ -674,6 +674,7 @@ pub fn handle_dequeue(app: &mut App) -> bool {
         // 收回溢出重试消息后，用户会编辑并重新提交；这不是溢出重试回合，
         // 必须清除标志，让 start_agent_loop 重置恢复计数。
         app.overflow_retry_submission = false;
+        app.recovery_submission = false;
         app.editor.borrow_mut().editor.set_text(&msg);
         app.status_text = Some("已入队消息已恢复到编辑器".into());
         return true;

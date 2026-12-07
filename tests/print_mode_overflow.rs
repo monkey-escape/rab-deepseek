@@ -19,6 +19,10 @@ use yoagent::types::{AgentMessage, Message};
 enum Reply {
     HttpError(u16, &'static str),
     Sse(&'static str),
+    /// 只有 reasoning_content、没有可见 content 的 SSE 响应。
+    SseReasoning(&'static str),
+    /// 有可见 content，但 finish_reason=length 的 SSE 响应。
+    SseLength(&'static str),
     /// SSE 响应，并在独立的 usage chunk 中报告 token 用量。
     SseUsage(&'static str, u64, u64),
 }
@@ -81,6 +85,28 @@ fn spawn_scripted_server(replies: Vec<Reply>) -> MockServer {
                             let payload = format!(
                                 "data: {{\"choices\":[{{\"delta\":{{\"content\":{text:?}}}}}]}}\n\n\
                                  data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                                 data: [DONE]\n\n"
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                                payload.len()
+                            )
+                        }
+                        Reply::SseReasoning(text) => {
+                            let payload = format!(
+                                "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":{text:?}}}}}]}}\n\n\
+                                 data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                                 data: [DONE]\n\n"
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                                payload.len()
+                            )
+                        }
+                        Reply::SseLength(text) => {
+                            let payload = format!(
+                                "data: {{\"choices\":[{{\"delta\":{{\"content\":{text:?}}}}}]}}\n\n\
+                                 data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"length\"}}]}}\n\n\
                                  data: [DONE]\n\n"
                             );
                             format!(
@@ -352,4 +378,144 @@ async fn partial_summary_cost_survives_second_segment_failure() {
         session.session().total_cost() > 0.0,
         "第一段成本必须写入会话"
     );
+}
+
+/// P2-44：reasoning-only 的空答复会追加合成恢复消息，并只把最终可见答复写入会话。
+#[tokio::test]
+async fn empty_final_recovers_with_visible_answer() {
+    let server = spawn_scripted_server(vec![
+        Reply::SseReasoning("I should answer."),
+        Reply::Sse("visible reply"),
+    ]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = AgentSession::in_memory(dir.path());
+    let mc = mock_model_config(server.port);
+    let messages = session.session().build_context().messages;
+
+    rab::cli::print_mode::run_print_mode(
+        "hello".to_string(),
+        "test-key".to_string(),
+        mc,
+        RabOpenAiCompat::default(),
+        None,
+        "system".to_string(),
+        Vec::new(),
+        messages,
+        &mut session,
+        None,
+        true,
+        None,
+        Vec::new(),
+    )
+    .await
+    .expect("空答复恢复后应成功");
+
+    let requests = server.join();
+    assert_eq!(requests.len(), 2, "首次请求 + 一次恢复请求");
+    assert!(
+        requests[1].contains("[rab-recovery]"),
+        "第二次请求应携带合成恢复消息"
+    );
+    assert!(requests[1].contains("可见"), "恢复请求应要求可见答复");
+
+    let context = session.session().build_context().messages;
+    assert!(
+        context
+            .iter()
+            .any(|m| rab::agent::types::message_text(m) == "visible reply"),
+        "最终可见答复应写入会话"
+    );
+    assert!(
+        !context
+            .iter()
+            .any(rab::agent::recovery::is_recovery_message),
+        "合成恢复消息不能进入会话历史"
+    );
+}
+
+/// P2-45：Length 截断后追加续写消息，最终内容跨两段保留。
+#[tokio::test]
+async fn length_final_recovers_with_continuation() {
+    let server = spawn_scripted_server(vec![Reply::SseLength("partial "), Reply::Sse("done")]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = AgentSession::in_memory(dir.path());
+    let mc = mock_model_config(server.port);
+    let messages = session.session().build_context().messages;
+
+    rab::cli::print_mode::run_print_mode(
+        "hello".to_string(),
+        "test-key".to_string(),
+        mc,
+        RabOpenAiCompat::default(),
+        None,
+        "system".to_string(),
+        Vec::new(),
+        messages,
+        &mut session,
+        None,
+        true,
+        None,
+        Vec::new(),
+    )
+    .await
+    .expect("长度截断恢复后应成功");
+
+    let requests = server.join();
+    assert_eq!(requests.len(), 2, "首次请求 + 一次续写请求");
+    assert!(
+        requests[1].contains("[rab-recovery]"),
+        "续写请求应携带合成恢复消息"
+    );
+
+    let context = session.session().build_context().messages;
+    let texts: Vec<String> = context
+        .iter()
+        .map(rab::agent::types::message_text)
+        .collect();
+    assert!(texts.iter().any(|text| text == "partial "));
+    assert!(texts.iter().any(|text| text == "done"));
+    assert!(
+        !context
+            .iter()
+            .any(rab::agent::recovery::is_recovery_message),
+        "合成恢复消息不能进入会话历史"
+    );
+}
+
+/// P2-44：连续空答复达到预算后停止并返回错误，不能无限重试。
+#[tokio::test]
+async fn empty_final_stops_after_recovery_budget() {
+    let server = spawn_scripted_server(vec![
+        Reply::SseReasoning("thinking 1"),
+        Reply::SseReasoning("thinking 2"),
+        Reply::SseReasoning("thinking 3"),
+    ]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = AgentSession::in_memory(dir.path());
+    let mc = mock_model_config(server.port);
+    let messages = session.session().build_context().messages;
+
+    let result = rab::cli::print_mode::run_print_mode(
+        "hello".to_string(),
+        "test-key".to_string(),
+        mc,
+        RabOpenAiCompat::default(),
+        None,
+        "system".to_string(),
+        Vec::new(),
+        messages,
+        &mut session,
+        None,
+        true,
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert!(result.is_err(), "恢复预算耗尽后应返回错误");
+
+    let requests = server.join();
+    assert_eq!(requests.len(), 3, "首次请求 + 两次恢复请求");
 }

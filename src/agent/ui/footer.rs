@@ -218,31 +218,8 @@ impl Footer {
         // Update session name from session
         self.session_name = session.session_name().map(|s| s.to_string());
 
-        // Pull model/provider/thinking from the latest session changes
-        self.provider.borrow_mut().refresh_from_session(session);
-
-        // Update footer fields from provider (round-trip through session)
-        {
-            let prov = self.provider.borrow();
-            if let Some(mid) = prov.get_model_id() {
-                self.model = mid.to_string();
-            }
-            if let Some(mp) = prov.get_model_provider()
-                && !mp.is_empty()
-            {
-                self.model_provider = Some(mp.to_string());
-            }
-        }
-
-        // Extract latest thinking level from the current branch
-        for entry in &branch {
-            if let yoagent::types::AgentMessage::Extension(ext) = &entry.message
-                && ext.kind == "session/thinking_level_change"
-                && let Some(level) = ext.data.get("level").and_then(|v| v.as_str())
-            {
-                self.thinking_level = Some(level.to_string());
-            }
-        }
+        // model/provider/thinking 是 app 全局运行时状态，不随分支或会话历史
+        // 回退；由 model/thinking 切换路径直接写 footer（P3-62）。
     }
 
     // ── Direct setters (model / settings state) ────────────────
@@ -252,6 +229,13 @@ impl Footer {
     }
 
     pub fn set_model(&mut self, model: impl Into<String>) {
+        self.model = model.into();
+    }
+
+    /// 同步当前实际生效的模型与 provider；空 provider 显示为未知。
+    pub fn set_active_model(&mut self, provider: impl Into<String>, model: impl Into<String>) {
+        let provider = provider.into();
+        self.model_provider = (!provider.is_empty()).then_some(provider);
         self.model = model.into();
     }
 
@@ -490,18 +474,8 @@ impl crate::tui::Component for Footer {
             None => model_name.clone(),
         };
 
-        // Always prepend provider in parentheses if available (non-empty provider name).
-        // Fall back to the cached provider from FooterDataProvider if we don't have
-        // a local copy (shouldn't happen — refresh_from_session always sets it).
-        let pname = self.model_provider.clone().or_else(|| {
-            self.provider.borrow().get_model_provider().and_then(|s| {
-                if s.is_empty() {
-                    None
-                } else {
-                    Some(s.to_string())
-                }
-            })
-        });
+        // Always prepend the active provider in parentheses if available.
+        let pname = self.model_provider.clone();
         let right_side = if let Some(ref pname) = pname {
             format!("({}) {}", pname, right_side_without_provider)
         } else {
@@ -671,12 +645,8 @@ mod tests {
     #[test]
     fn test_footer_render_model_info() {
         let provider = Rc::new(RefCell::new(FooterDataProvider::new("/path".into())));
-        provider
-            .borrow_mut()
-            .set_test_model_provider(Some("test-provider"));
-
         let mut footer = Footer::new("/path", provider);
-        footer.set_model("my-model");
+        footer.set_active_model("test-provider", "my-model");
         footer.set_thinking_level(Some("high".into()));
         footer.set_experimental_enabled(true);
 
@@ -699,6 +669,27 @@ mod tests {
         footer.set_thinking_level(Some("off".into()));
         let lines = footer.render(80);
         assert!(lines[1].contains("思考关闭"), "应显示思考关闭");
+    }
+
+    /// P3-62：model/thinking 是运行时状态，刷新会话统计时不能被
+    /// 分支/历史 model_change、thinking_level_change 条目覆盖。
+    #[test]
+    fn refresh_keeps_runtime_model_and_thinking() {
+        use crate::agent::session::Session;
+
+        let provider = Rc::new(RefCell::new(FooterDataProvider::new("/path".into())));
+        let mut footer = Footer::new("/path", provider);
+        footer.set_active_model("deepseek", "active-model");
+        footer.set_thinking_level(Some("high".into()));
+
+        let mut session = Session::in_memory(std::path::Path::new("/tmp"));
+        session.append_model_change("deepseek", "historical-model");
+        session.append_thinking_level_change("off");
+        footer.refresh_from_session(&session);
+
+        assert_eq!(footer.model, "active-model");
+        assert_eq!(footer.model_provider.as_deref(), Some("deepseek"));
+        assert_eq!(footer.thinking_level.as_deref(), Some("high"));
     }
 
     #[test]

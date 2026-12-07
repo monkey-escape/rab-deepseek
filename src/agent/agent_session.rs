@@ -82,6 +82,8 @@ pub struct AgentSession {
     last_active_tools: Option<Vec<String>>,
     /// Compaction settings (enabled, reserve_tokens, keep_recent_tokens).
     compaction_settings: CompactionSettings,
+    /// Main agent loop budget (print mode reads this; TUI reads settings directly).
+    loop_limits: crate::agent::loop_policy::LoopLimits,
     /// Model context window in tokens (for shouldCompact check).
     context_window: u64,
     /// Model name to use for compaction LLM calls.
@@ -133,6 +135,7 @@ impl AgentSession {
             last_thinking_level,
             last_active_tools: ctx.active_tool_names,
             compaction_settings: CompactionSettings::default(),
+            loop_limits: crate::agent::loop_policy::LoopLimits::default(),
             context_window: 200_000,
             model_name: String::new(),
             compaction_api_key: None,
@@ -230,6 +233,15 @@ impl AgentSession {
         self.model_config = model_config;
         self.rab_compat = rab_compat;
         self.thinking_map = thinking_map;
+    }
+
+    /// Set the main agent loop budget used by print mode.
+    pub fn set_loop_limits(&mut self, limits: crate::agent::loop_policy::LoopLimits) {
+        self.loop_limits = limits;
+    }
+
+    pub fn loop_limits(&self) -> crate::agent::loop_policy::LoopLimits {
+        self.loop_limits
     }
 
     /// Apply compaction settings from the user's settings config.
@@ -517,6 +529,10 @@ impl AgentSession {
     /// Call this from your agent event handler.
     pub fn on_agent_event(&mut self, event: &yoagent::types::AgentEvent) {
         if let yoagent::types::AgentEvent::MessageEnd { message } = event {
+            // 合成恢复消息只存在于当前请求上下文，不进入会话/历史。
+            if crate::agent::recovery::is_recovery_message(message) {
+                return;
+            }
             if crate::agent::types::message_is_user(message) {
                 self.reset_overflow_recovery();
             }
@@ -1209,6 +1225,17 @@ mod tests {
             ._run_compaction(CompactionReason::Manual, None, false)
             .await;
         assert!(result.is_ok(), "{result:?}");
+        assert!(session.session().get_entries().is_empty());
+    }
+
+    /// 合成恢复消息只进入当前请求上下文，不写入会话历史。
+    #[test]
+    fn recovery_message_is_not_persisted() {
+        let mut session = AgentSession::in_memory(Path::new("/tmp"));
+        let message = crate::agent::recovery::recovery_message(
+            crate::agent::recovery::RecoveryKind::EmptyFinal,
+        );
+        session.on_agent_event(&yoagent::types::AgentEvent::MessageEnd { message });
         assert!(session.session().get_entries().is_empty());
     }
 
