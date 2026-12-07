@@ -863,11 +863,12 @@ fn build_request_body(
                     content_to_openai(content, rab_compat)
                 } else {
                     // 保留工具结果的全部文本块（MCP 等可能返回多个），
-                    // 不能只发送第一段（P2-41）。
+                    // 不能只发送第一段（P2-41）；空文本块不参与拼接，
+                    // 避免产生多余的前后换行（OCR review）。
                     let text = content
                         .iter()
                         .filter_map(|c| match c {
-                            Content::Text { text } => Some(text.as_str()),
+                            Content::Text { text } if !text.is_empty() => Some(text.as_str()),
                             _ => None,
                         })
                         .collect::<Vec<_>>()
@@ -1366,7 +1367,13 @@ mod tests {
             tool_name: "mcp".to_string(),
             content: vec![
                 Content::Text {
+                    text: String::new(),
+                },
+                Content::Text {
                     text: "first block".to_string(),
+                },
+                Content::Text {
+                    text: String::new(),
                 },
                 Content::Text {
                     text: "second block".to_string(),
@@ -1376,7 +1383,10 @@ mod tests {
             timestamp: 0,
         }];
         let body = build_request_body(&config, &mc, &deepseek_compat(), None, None);
-        assert_eq!(body["messages"][0]["content"], "first block\nsecond block");
+        assert_eq!(
+            body["messages"][0]["content"], "first block\nsecond block",
+            "空文本块不能产生多余换行"
+        );
     }
 
     #[test]

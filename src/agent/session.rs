@@ -862,21 +862,28 @@ impl Session {
             // 跳过所有尾部 `session/*` 条目（成本、设置、压缩、分支摘要、锚点等），
             // 其中 compaction 也必须在定位失败轮次时跳过（P2-40）。
             let mut idx = branch.len();
+            let mut tail_has_branch_summary = false;
             while idx > 0 && is_non_turn_trailing_entry(&branch[idx - 1].message) {
+                if is_branch_summary_entry(branch[idx - 1]) {
+                    tail_has_branch_summary = true;
+                }
                 idx -= 1;
             }
             if idx == 0 {
                 return false;
             }
 
-            let prune = matches!(
-                &branch[idx - 1].message,
-                AgentMessage::Llm(Message::User { .. })
-                    | AgentMessage::Llm(Message::Assistant {
-                        error_message: Some(_),
-                        ..
-                    })
-            );
+            let prune = match &branch[idx - 1].message {
+                // 切到一个 user 节点后追加的分支摘要，user 是用户主动选择的
+                // 分支目标，不是失败回合留下的孤儿；删除会连同已付费的摘要
+                // 一起丢掉（OCR review）。
+                AgentMessage::Llm(Message::User { .. }) => !tail_has_branch_summary,
+                AgentMessage::Llm(Message::Assistant {
+                    error_message: Some(_),
+                    ..
+                }) => true,
+                _ => false,
+            };
             if !prune {
                 return false;
             }
@@ -1360,6 +1367,10 @@ fn is_non_turn_trailing_entry(msg: &AgentMessage) -> bool {
 
 fn is_compaction_entry(entry: &yoagent::session::SessionEntry) -> bool {
     matches!(&entry.message, AgentMessage::Extension(ext) if ext.kind == KIND_COMPACTION)
+}
+
+fn is_branch_summary_entry(entry: &yoagent::session::SessionEntry) -> bool {
+    matches!(&entry.message, AgentMessage::Extension(ext) if ext.kind == KIND_BRANCH_SUMMARY)
 }
 
 fn append_to_messages(entry: &yoagent::session::SessionEntry, msgs: &mut Vec<AgentMessage>) {
@@ -3524,6 +3535,33 @@ mod tests {
         assert!(s.build_context().messages.is_empty());
         // 没有孤儿时是 no-op。
         assert!(!s.prune_orphan_user_message());
+    }
+
+    /// 切到一个 user 节点后追加的分支摘要不能被下一回合的孤儿裁剪误删：
+    /// 该 user 是用户主动选择的分支目标，不是失败回合留下的孤儿。
+    #[test]
+    fn prune_keeps_branch_target_before_trailing_summary() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = Session::in_memory(tmp.path());
+        s.append_message(user_msg("root"));
+        s.append_message(asst_msg("root answer"));
+        let target = s.append_message(user_msg("branch target"));
+        s.append_message(asst_msg("target answer"));
+        s.set_leaf_id(&target).unwrap();
+        s.append_branch_summary("abandoned", "abandoned branch summary", None);
+
+        assert!(
+            !s.prune_orphan_user_message(),
+            "分支摘要前的 user 是分支目标，不是孤儿"
+        );
+        assert!(s.get_entry(&target).is_some(), "分支目标不能被删除");
+        assert!(
+            s.build_context()
+                .messages
+                .iter()
+                .any(|m| crate::agent::types::message_text(m).contains("abandoned branch summary")),
+            "已付费的分支摘要必须保留在上下文中"
+        );
     }
 
     fn image_user(text: &str, timestamp: u64) -> AgentMessage {

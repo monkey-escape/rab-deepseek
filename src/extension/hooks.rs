@@ -78,12 +78,14 @@ fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
         .map(|text| (*text).to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "非字符串 panic".to_string());
-    let sanitized: String = text
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .collect();
-    let mut truncated: String = sanitized.chars().take(200).collect();
-    if sanitized.chars().count() > 200 {
+    // panic payload 可包含任意字符串；控制字符（含 ESC/OSC）若原样进入
+    // 状态栏会破坏 TUI 显示，统一替换为空格。
+    let mut truncated = String::with_capacity(201);
+    let mut chars = text.chars();
+    for c in chars.by_ref().take(200) {
+        truncated.push(if c.is_control() { ' ' } else { c });
+    }
+    if chars.next().is_some() {
         truncated.push('…');
     }
     truncated
@@ -318,6 +320,23 @@ mod tests {
 
     fn nonblocking_before() -> BeforeHook {
         Arc::new(|_: &serde_json::Value| None)
+    }
+
+    /// panic 文本进入状态栏前必须去掉换行/制表/ESC 等控制字符。
+    #[test]
+    fn panic_payload_text_strips_control_chars() {
+        let payload: &(dyn std::any::Any + Send) = &"line\nwith\tcontrols\x1b[2J";
+        let text = panic_payload_text(payload);
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert!(text.contains("line with controls"), "{text:?}");
+    }
+
+    #[test]
+    fn panic_payload_text_truncates_after_sanitizing() {
+        let payload: &(dyn std::any::Any + Send) = &"a".repeat(300);
+        let text = panic_payload_text(payload);
+        assert_eq!(text.chars().count(), 201);
+        assert!(text.ends_with('…'));
     }
 
     fn content_after() -> AfterHook {

@@ -321,7 +321,11 @@ fn render_memory_blocks(
     let store = crate::memory::MemoryStore::new(project_cwd, agent_dir);
     let (entries, warnings) = store.load_all();
     for warning in &warnings {
-        eprintln!("warning: memory: {warning}");
+        // TUI 占用终端时 stderr 会被下一次重绘覆盖；改走告警队列，
+        // 由回合结束/退出时显示（OCR review）。
+        let message = format!("记忆加载警告：{warning}");
+        tracing::warn!("{message}");
+        crate::extension::record_hook_warning(message);
     }
     let active = crate::memory::active_entries_at(&entries, snapshot_at);
     (

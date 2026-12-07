@@ -280,6 +280,45 @@ mod tests {
         fs::remove_dir_all(&d).ok();
     }
 
+    /// map 形式的放行返回（`#{}` / `#{ block: false }`）属于契约内类型，
+    /// 不能触发“返回值无法识别”告警（OCR review）。
+    #[test]
+    fn test_rhai_user_prompt_pass_map_does_not_warn() {
+        use crate::extension::UserPromptContext;
+
+        let d = td("prompt-pass-map");
+        let p = d.join("pass_map.rhai");
+        fs::write(
+            &p,
+            r#"
+                fn on_load() {
+                    let ext = Extension("pass-map-ext");
+                    ext.add_user_prompt_hook(|_ctx| #{ block: false });
+                    ext
+                }
+            "#,
+        )
+        .unwrap();
+
+        let ext = rhai::load_plugin(&p).unwrap();
+        let hooks = ext.user_prompt_hooks();
+        assert_eq!(hooks.len(), 1);
+        let _ = crate::extension::take_hook_warnings();
+        assert!(
+            (hooks[0].hook)(&UserPromptContext {
+                prompt: "hello".to_string(),
+            })
+            .is_none()
+        );
+        let warnings = crate::extension::take_hook_warnings();
+        assert!(
+            !warnings.iter().any(|warning| warning.contains("无法识别")),
+            "放行 map 不应产生告警：{warnings:?}"
+        );
+
+        fs::remove_dir_all(&d).ok();
+    }
+
     #[test]
     fn test_load_script_empty() {
         let d = td("empty");

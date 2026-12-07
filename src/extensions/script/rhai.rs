@@ -491,6 +491,9 @@ impl RhaiHookFn {
                     .unwrap_or_default();
                 return Some(reason);
             }
+            // map 是契约内的返回类型：`#{ block: false }`/`#{}` 表示放行，
+            // 不能落到下面的“无法识别”告警（OCR review）。
+            return None;
         }
         // `()` 是正常的“放行”；其它无法识别的返回类型不能静默吞掉（P3-40）。
         if !result.is_unit() {

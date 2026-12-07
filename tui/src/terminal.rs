@@ -83,6 +83,7 @@ thread_local! {
 }
 
 /// 临时抑制当前线程 panic hook 的守卫；`Drop` 恢复进入前的状态。
+#[must_use = "panic-hook suppression only lasts while the returned guard is alive"]
 pub struct PanicHookSuppression {
     previous: Option<bool>,
 }

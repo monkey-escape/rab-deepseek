@@ -94,6 +94,8 @@ pub struct TreeSelector {
     parents: HashMap<String, Option<String>>,
     /// Indices into flat_nodes after applying filter + search
     filtered_indices: Vec<usize>,
+    /// entry_id → position in `filtered_indices`，避免每次按键都线性扫描。
+    visible_positions: HashMap<String, usize>,
     selected_index: usize,
     current_leaf_id: Option<String>,
     search_query: String,
@@ -126,6 +128,7 @@ impl TreeSelector {
             flat_nodes,
             parents,
             filtered_indices: (0..total).collect(),
+            visible_positions: HashMap::new(),
             selected_index: 0,
             current_leaf_id,
             search_query: String::new(),
@@ -204,9 +207,7 @@ impl TreeSelector {
 
     /// Find the index in `filtered_indices` for a given entry id.
     fn index_of_entry(&self, entry_id: &str) -> Option<usize> {
-        self.filtered_indices
-            .iter()
-            .position(|&i| self.flat_nodes[i].entry_id == entry_id)
+        self.visible_positions.get(entry_id).copied()
     }
 
     fn move_up(&mut self) {
@@ -321,6 +322,15 @@ impl TreeSelector {
 
                 true
             })
+            .collect();
+
+        // 每次过滤重建一次 id→位置索引：搜索框每敲一个字符都会走到这里，
+        // 祖先回溯若再线性扫描会把开销放大到 O(n·depth)。
+        self.visible_positions = self
+            .filtered_indices
+            .iter()
+            .enumerate()
+            .map(|(position, &index)| (self.flat_nodes[index].entry_id.clone(), position))
             .collect();
 
         match previous {
