@@ -54,8 +54,9 @@ use rhai::{AST, Dynamic, Engine, FnPtr, Scope};
 
 use crate::extension::{
     AfterHook, AfterToolCallResult, BeforeHook, BeforeToolCallResult, CommandHandler,
-    CommandResult, Extension, ExtensionDefault, HookRegistration, StopContext,
-    StopHookRegistration, ToolDefinition,
+    CommandResult, Extension, ExtensionDefault, HookRegistration, SessionEndContext,
+    SessionEndHookRegistration, StopContext, StopHookRegistration, ToolDefinition,
+    UserPromptContext, UserPromptHookRegistration,
 };
 use yoagent::types::{AgentTool, Content, ToolContext, ToolError, ToolResult};
 
@@ -106,6 +107,8 @@ pub struct RhaiPluginExtension {
     commands_data: Vec<CommandEntry>,
     hooks_data: Vec<HookEntry>,
     stop_hooks_data: Vec<FnPtr>,
+    user_prompt_hooks_data: Vec<FnPtr>,
+    session_end_hooks_data: Vec<FnPtr>,
     skills_data: Vec<SkillEntry>,
     inner: Option<Arc<EngineAst>>,
     /// Cached SkillSet built from skills_data during loading.
@@ -154,6 +157,8 @@ impl RhaiPluginExtension {
             commands_data: Vec::new(),
             hooks_data: Vec::new(),
             stop_hooks_data: Vec::new(),
+            user_prompt_hooks_data: Vec::new(),
+            session_end_hooks_data: Vec::new(),
             skills_data: Vec::new(),
             inner: None,
             cached_skills: None,
@@ -189,6 +194,14 @@ impl RhaiPluginExtension {
     /// （或 `#{ block: true, reason: "…" }`）即阻止结束并继续。
     pub fn add_stop_hook(&mut self, handler: FnPtr) {
         self.stop_hooks_data.push(handler);
+    }
+
+    pub fn add_user_prompt_hook(&mut self, handler: FnPtr) {
+        self.user_prompt_hooks_data.push(handler);
+    }
+
+    pub fn add_session_end_hook(&mut self, handler: FnPtr) {
+        self.session_end_hooks_data.push(handler);
     }
 
     pub fn add_skill(&mut self, skill: RhaiSkillDef) {
@@ -334,6 +347,36 @@ impl Extension for RhaiPluginExtension {
             })
             .collect()
     }
+
+    fn user_prompt_hooks(&self) -> Vec<UserPromptHookRegistration> {
+        let inner = self.inner.clone().expect("inner not set");
+        self.user_prompt_hooks_data
+            .iter()
+            .enumerate()
+            .map(|(i, fn_ptr)| {
+                let name = format!("{}.user_prompt[{}]", self.name, i);
+                UserPromptHookRegistration {
+                    name: Cow::Owned(name.clone()),
+                    hook: make_user_prompt_hook(Arc::new(fn_ptr.clone()), inner.clone(), name),
+                }
+            })
+            .collect()
+    }
+
+    fn session_end_hooks(&self) -> Vec<SessionEndHookRegistration> {
+        let inner = self.inner.clone().expect("inner not set");
+        self.session_end_hooks_data
+            .iter()
+            .enumerate()
+            .map(|(i, fn_ptr)| {
+                let name = format!("{}.session_end[{}]", self.name, i);
+                SessionEndHookRegistration {
+                    name: Cow::Owned(name.clone()),
+                    hook: make_session_end_hook(Arc::new(fn_ptr.clone()), inner.clone(), name),
+                }
+            })
+            .collect()
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -396,6 +439,61 @@ impl RhaiHookFn {
             }
         }
         None
+    }
+
+    fn call_user_prompt(&self, ctx: &UserPromptContext) -> Option<String> {
+        let ctx_dynamic = match rhai::serde::to_dynamic(ctx) {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(hook = %self.2, error = %err, "Rhai user-prompt hook 参数转换失败，已跳过");
+                return None;
+            }
+        };
+        let result: Dynamic = match self.0.call::<Dynamic>(
+            &self.1.engine,
+            &self.1.ast,
+            (ctx_dynamic,),
+        ) {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(hook = %self.2, error = %err, "Rhai user-prompt hook 执行失败，已跳过");
+                return None;
+            }
+        };
+        if let Ok(text) = result.clone().into_string() {
+            let text = text.trim().to_string();
+            return (!text.is_empty()).then_some(text);
+        }
+        if let Ok(map) = result.as_map_ref() {
+            let blocked = map
+                .get("block")
+                .and_then(|v| v.as_bool().ok())
+                .unwrap_or(false);
+            if blocked {
+                let reason = map
+                    .get("reason")
+                    .and_then(|v| v.clone().into_string().ok())
+                    .unwrap_or_default();
+                return Some(reason);
+            }
+        }
+        None
+    }
+
+    fn call_session_end(&self, ctx: &SessionEndContext) {
+        let ctx_dynamic = match rhai::serde::to_dynamic(ctx) {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(hook = %self.2, error = %err, "Rhai session-end hook 参数转换失败，已跳过");
+                return;
+            }
+        };
+        if let Err(err) = self
+            .0
+            .call::<Dynamic>(&self.1.engine, &self.1.ast, (ctx_dynamic,))
+        {
+            tracing::warn!(hook = %self.2, error = %err, "Rhai session-end hook 执行失败，已跳过");
+        }
     }
 
     fn call_before(&self, args: &serde_json::Value) -> Option<BeforeToolCallResult> {
@@ -502,6 +600,29 @@ fn make_stop_hook(
     Arc::new(move |ctx: &StopContext| -> Option<String> {
         let handler = RhaiHookFn(fn_ptr.clone(), inner.clone(), label.clone());
         handler.call_stop(ctx)
+    })
+}
+
+/// Create an `AfterHook` from a Rhai `FnPtr` and engine.
+fn make_user_prompt_hook(
+    fn_ptr: Arc<FnPtr>,
+    inner: Arc<EngineAst>,
+    label: String,
+) -> crate::extension::UserPromptHook {
+    Arc::new(move |ctx: &UserPromptContext| -> Option<String> {
+        let handler = RhaiHookFn(fn_ptr.clone(), inner.clone(), label.clone());
+        handler.call_user_prompt(ctx)
+    })
+}
+
+fn make_session_end_hook(
+    fn_ptr: Arc<FnPtr>,
+    inner: Arc<EngineAst>,
+    label: String,
+) -> crate::extension::SessionEndHook {
+    Arc::new(move |ctx: &SessionEndContext| {
+        let handler = RhaiHookFn(fn_ptr.clone(), inner.clone(), label.clone());
+        handler.call_session_end(ctx);
     })
 }
 
@@ -656,6 +777,14 @@ fn register_api(engine: &mut Engine) {
     engine.register_fn("add_command", RhaiPluginExtension::add_command);
     engine.register_fn("add_hook", RhaiPluginExtension::add_hook);
     engine.register_fn("add_stop_hook", RhaiPluginExtension::add_stop_hook);
+    engine.register_fn(
+        "add_user_prompt_hook",
+        RhaiPluginExtension::add_user_prompt_hook,
+    );
+    engine.register_fn(
+        "add_session_end_hook",
+        RhaiPluginExtension::add_session_end_hook,
+    );
     engine.register_fn("add_skill", RhaiPluginExtension::add_skill);
 
     // --- Tool ---

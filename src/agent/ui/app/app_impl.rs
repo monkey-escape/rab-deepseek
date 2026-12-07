@@ -666,6 +666,19 @@ impl App {
         };
     }
 
+    /// 通知 `SessionEnd` 扩展钩子（退出、新会话或切换会话时）。
+    pub fn notify_session_end(&self, reason: &str) {
+        let session_id = self
+            .session
+            .as_ref()
+            .map(|session| session.session_id())
+            .unwrap_or_default();
+        crate::extension::run_session_end_hooks(&crate::extension::SessionEndContext {
+            reason: reason.to_string(),
+            session_id,
+        });
+    }
+
     /// 会话所属项目的 cwd：记忆 recall / 记忆命令 / MCP 配置等项目作用域使用。
     /// 文件工具仍使用启动工作区 [`App::cwd`]（与 print 模式一致）。
     pub fn project_cwd(&self) -> std::path::PathBuf {
@@ -776,6 +789,7 @@ impl App {
 
     /// Switch to a different session: open the file, clear state, rebuild chat.
     pub fn switch_to_session(&mut self, new_session: AgentSession) {
+        self.notify_session_end("switch");
         let old_project_cwd = self.project_cwd();
         let started_at = new_session.session().created_at().to_string();
         let ctx = new_session.session().build_context();
@@ -1509,6 +1523,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
 
     // 退出前清理后台任务，避免留下孤儿进程组。
     crate::builtin::tasks::kill_all();
+    app.notify_session_end("quit");
 
     tui.finalize(&mut stdout)?;
     term.set_color_scheme_notifications(&mut stdout, false)?;

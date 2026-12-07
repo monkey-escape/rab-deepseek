@@ -327,6 +327,21 @@ pub fn register_hooks(extensions: &[Box<dyn Extension>], settings: &Settings) {
         .flat_map(|ext| ext.stop_hooks())
         .collect();
     crate::extension::register_stop_hooks(&stop_hooks);
+
+    // 生命周期钩子：UserPromptSubmit / SessionEnd，同样随扩展重建。
+    crate::extension::clear_lifecycle_hooks();
+    let prompt_hooks: Vec<crate::extension::UserPromptHookRegistration> = extensions
+        .iter()
+        .filter(|ext| crate::extension::is_extension_enabled(ext.as_ref(), settings))
+        .flat_map(|ext| ext.user_prompt_hooks())
+        .collect();
+    crate::extension::register_user_prompt_hooks(&prompt_hooks);
+    let session_end_hooks: Vec<crate::extension::SessionEndHookRegistration> = extensions
+        .iter()
+        .filter(|ext| crate::extension::is_extension_enabled(ext.as_ref(), settings))
+        .flat_map(|ext| ext.session_end_hooks())
+        .collect();
+    crate::extension::register_session_end_hooks(&session_end_hooks);
 }
 
 // ── Skills loading ─────────────────────────────────────────────

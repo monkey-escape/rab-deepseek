@@ -380,7 +380,24 @@ async fn main() -> anyhow::Result<()> {
         .await
     } else {
         let message = args.message_parts.join(" ");
-        run::run_print(
+        let provider = settings.provider().to_string();
+        // `UserPromptSubmit`：斜杠命令是本地命令，不经过模型回合，不触发钩子。
+        if !message.trim_start().starts_with('/')
+            && let Some((hook, reason)) = rab::extension::run_user_prompt_hooks(&message)
+        {
+            let detail = if reason.trim().is_empty() {
+                "扩展未说明原因"
+            } else {
+                reason.trim()
+            };
+            let msg = format!("提示词被扩展「{hook}」拒绝：{detail}");
+            if args.json_output {
+                rab::cli::print_mode::emit_local_json_error(&model, &provider, &msg)?;
+            }
+            anyhow::bail!(msg);
+        }
+        let session_id = session.session_id();
+        let result = run::run_print(
             message,
             model,
             settings,
@@ -394,6 +411,11 @@ async fn main() -> anyhow::Result<()> {
             args.json_output,
             args.images,
         )
-        .await
+        .await;
+        rab::extension::run_session_end_hooks(&rab::extension::SessionEndContext {
+            reason: "print".to_string(),
+            session_id,
+        });
+        result
     }
 }

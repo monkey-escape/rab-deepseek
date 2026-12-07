@@ -4,7 +4,8 @@ use crate::tui::{Component, Theme};
 use std::borrow::Cow;
 
 use crate::extension::types::{
-    HookRegistration, SlashCommand, StopHookRegistration, ToolDefinition, ToolRenderContext,
+    HookRegistration, SessionEndHookRegistration, SlashCommand, StopHookRegistration,
+    ToolDefinition, ToolRenderContext, UserPromptHookRegistration,
 };
 
 // ── Extension default state ────────────────────────────────────
@@ -60,6 +61,16 @@ pub trait Extension: Send + Sync + std::any::Any {
     /// 回合结束闸门：返回 Some(reason) 的扩展会阻止本次结束，并把
     /// reason 作为继续指令交回模型（例如「先跑通测试再结束」）。
     fn stop_hooks(&self) -> Vec<StopHookRegistration> {
+        vec![]
+    }
+
+    /// `UserPromptSubmit` 钩子：模型回合开始前运行，返回 `Some(reason)` 拒绝。
+    fn user_prompt_hooks(&self) -> Vec<UserPromptHookRegistration> {
+        vec![]
+    }
+
+    /// `SessionEnd` 钩子：会话/进程结束时运行（可用于启动外部进程等收尾）。
+    fn session_end_hooks(&self) -> Vec<SessionEndHookRegistration> {
         vec![]
     }
 

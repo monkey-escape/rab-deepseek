@@ -18,6 +18,22 @@ fn should_append_text_message(resend_complete_message: bool, had_preloaded: bool
     !(resend_complete_message && had_preloaded)
 }
 
+/// 运行 `UserPromptSubmit` 钩子；被拒绝时恢复编辑器内容并返回 true。
+pub(super) fn reject_user_prompt(app: &mut App, prompt: &str, editor_text: &str) -> bool {
+    let Some((name, reason)) = crate::extension::run_user_prompt_hooks(prompt) else {
+        return false;
+    };
+    let reason = reason.trim();
+    let detail = if reason.is_empty() {
+        "扩展未说明原因"
+    } else {
+        reason
+    };
+    show_status(app, format!("提示词被扩展「{name}」拒绝：{detail}"));
+    app.editor.borrow_mut().editor.set_text(editor_text);
+    true
+}
+
 /// 回合来源分类。
 ///
 /// 溢出重试只有在恢复消息仍留在 `preloaded` 里时才成立；用户用 Alt+P
@@ -70,6 +86,9 @@ pub fn submit_message(app: &mut App, message: String) {
 
     // If anything expanded (skill or template), submit the expanded content
     if expanded != after_skill || after_skill != trimmed {
+        if reject_user_prompt(app, &expanded, &message) {
+            return;
+        }
         // Handle streaming for expanded content (same logic as below)
         if app.is_streaming {
             // Attachments cannot ride a steer message; defer the whole turn.
@@ -98,6 +117,10 @@ pub fn submit_message(app: &mut App, message: String) {
     // Handle ! and !! bang commands
     if let Some((cmd, _exclude)) = parse_bang_command(&trimmed) {
         handle_bang_command(app, cmd);
+        return;
+    }
+
+    if reject_user_prompt(app, &trimmed, &message) {
         return;
     }
 

@@ -392,6 +392,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             app.status_text = None;
 
             // Create a new session via AgentSession (new ID, new file, resets tracked state)
+            app.notify_session_end("new");
             if let Some(ref mut agent_session) = app.session {
                 agent_session.new_session();
 
@@ -784,6 +785,9 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
         CommandResult::FollowUp { text } => {
             if text.is_empty() {
                 app.status_text = Some("用法：/follow-up <消息>".into());
+                return;
+            }
+            if super::agent::reject_user_prompt(app, &text, &text) {
                 return;
             }
 

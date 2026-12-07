@@ -197,6 +197,51 @@ mod tests {
     }
 
     #[test]
+    fn test_rhai_lifecycle_hooks() {
+        use crate::extension::{SessionEndContext, UserPromptContext};
+
+        let d = td("lifecycle");
+        let p = d.join("hooks.rhai");
+        fs::write(
+            &p,
+            r#"
+                fn on_load() {
+                    let ext = Extension("hooks-ext");
+                    ext.add_user_prompt_hook(|ctx| {
+                        if ctx.prompt == "blocked" { "missing ticket" } else { () }
+                    });
+                    ext.add_session_end_hook(|ctx| {
+                        if ctx.reason == "quit" { () } else { () }
+                    });
+                    ext
+                }
+            "#,
+        )
+        .unwrap();
+
+        let ext = rhai::load_plugin(&p).unwrap();
+        let prompt_hooks = ext.user_prompt_hooks();
+        assert_eq!(prompt_hooks.len(), 1);
+        let blocked = (prompt_hooks[0].hook)(&UserPromptContext {
+            prompt: "blocked".to_string(),
+        });
+        assert_eq!(blocked.as_deref(), Some("missing ticket"));
+        let allowed = (prompt_hooks[0].hook)(&UserPromptContext {
+            prompt: "allowed".to_string(),
+        });
+        assert!(allowed.is_none());
+
+        let end_hooks = ext.session_end_hooks();
+        assert_eq!(end_hooks.len(), 1);
+        (end_hooks[0].hook)(&SessionEndContext {
+            reason: "quit".to_string(),
+            session_id: "s1".to_string(),
+        });
+
+        fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
     fn test_load_script_empty() {
         let d = td("empty");
         fs::create_dir_all(d.join(".rab").join("extensions")).unwrap();

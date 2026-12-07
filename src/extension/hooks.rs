@@ -9,7 +9,8 @@ use std::sync::RwLock;
 
 use crate::extension::types::{
     AfterHook, AfterToolCallResult, BeforeHook, BeforeToolCallResult, HookRegistration,
-    StopContext, StopHookRegistration,
+    SessionEndContext, SessionEndHookRegistration, StopContext, StopHookRegistration,
+    UserPromptContext, UserPromptHookRegistration,
 };
 use yoagent::types::ToolResult;
 
@@ -23,6 +24,12 @@ static EXTENSION_HOOKS: RwLock<Option<HashMap<String, ToolHookSet>>> = RwLock::n
 
 /// Global stop-gate hooks, run when an agent turn is about to end.
 static STOP_HOOKS: RwLock<Option<Vec<StopHookRegistration>>> = RwLock::new(None);
+
+/// `UserPromptSubmit` hooks: may reject a user prompt before a turn starts.
+static USER_PROMPT_HOOKS: RwLock<Option<Vec<UserPromptHookRegistration>>> = RwLock::new(None);
+
+/// `SessionEnd` hooks: notified when a session/process ends.
+static SESSION_END_HOOKS: RwLock<Option<Vec<SessionEndHookRegistration>>> = RwLock::new(None);
 
 /// Clear all registered extension hooks.
 pub fn clear_tool_hooks() {
@@ -61,6 +68,57 @@ pub fn run_stop_hooks(ctx: &StopContext) -> Option<(String, String)> {
         }
     }
     None
+}
+
+/// Clear all registered lifecycle hooks.
+pub fn clear_lifecycle_hooks() {
+    *USER_PROMPT_HOOKS.write().unwrap() = None;
+    *SESSION_END_HOOKS.write().unwrap() = None;
+}
+
+pub fn register_user_prompt_hooks(registrations: &[UserPromptHookRegistration]) {
+    let mut hooks = USER_PROMPT_HOOKS.write().unwrap();
+    let list = hooks.get_or_insert_with(Vec::new);
+    list.extend(registrations.iter().cloned());
+}
+
+pub fn register_session_end_hooks(registrations: &[SessionEndHookRegistration]) {
+    let mut hooks = SESSION_END_HOOKS.write().unwrap();
+    let list = hooks.get_or_insert_with(Vec::new);
+    list.extend(registrations.iter().cloned());
+}
+
+/// Run `UserPromptSubmit` hooks. The first rejection wins.
+pub fn run_user_prompt_hooks(prompt: &str) -> Option<(String, String)> {
+    let hooks: Vec<UserPromptHookRegistration> = {
+        let guard = USER_PROMPT_HOOKS.read().ok()?;
+        guard.as_ref()?.clone()
+    };
+    let ctx = UserPromptContext {
+        prompt: prompt.to_string(),
+    };
+    for reg in &hooks {
+        if let Some(reason) = (reg.hook)(&ctx) {
+            return Some((reg.name.to_string(), reason));
+        }
+    }
+    None
+}
+
+/// Notify every `SessionEnd` hook. Hook failures are isolated per registration.
+pub fn run_session_end_hooks(ctx: &SessionEndContext) {
+    let hooks: Vec<SessionEndHookRegistration> = {
+        let Ok(guard) = SESSION_END_HOOKS.read() else {
+            return;
+        };
+        let Some(hooks) = guard.as_ref() else {
+            return;
+        };
+        hooks.clone()
+    };
+    for reg in &hooks {
+        (reg.hook)(ctx);
+    }
 }
 
 /// Register extension hooks for a tool name (called during startup).
@@ -326,5 +384,46 @@ mod tests {
 
         clear_stop_hooks();
         assert!(run_stop_hooks(&StopContext::default()).is_none());
+    }
+
+    #[test]
+    fn lifecycle_hook_lifecycle() {
+        clear_lifecycle_hooks();
+        assert!(run_user_prompt_hooks("hello").is_none());
+
+        register_user_prompt_hooks(&[UserPromptHookRegistration {
+            name: std::borrow::Cow::Borrowed("prompt-gate"),
+            hook: Arc::new(|ctx: &UserPromptContext| {
+                (ctx.prompt == "blocked").then(|| "not allowed".to_string())
+            }),
+        }]);
+        assert!(run_user_prompt_hooks("hello").is_none());
+        let (name, reason) = run_user_prompt_hooks("blocked").expect("prompt rejected");
+        assert_eq!(name, "prompt-gate");
+        assert_eq!(reason, "not allowed");
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        register_session_end_hooks(&[SessionEndHookRegistration {
+            name: std::borrow::Cow::Borrowed("session-end"),
+            hook: Arc::new(move |ctx: &SessionEndContext| {
+                sink.lock()
+                    .unwrap()
+                    .push((ctx.reason.clone(), ctx.session_id.clone()));
+            }),
+        }]);
+        run_session_end_hooks(&SessionEndContext {
+            reason: "quit".to_string(),
+            session_id: "s1".to_string(),
+        });
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("quit".to_string(), "s1".to_string())]
+        );
+
+        clear_lifecycle_hooks();
+        assert!(run_user_prompt_hooks("blocked").is_none());
+        run_session_end_hooks(&SessionEndContext::default());
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }

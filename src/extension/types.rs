@@ -64,6 +64,39 @@ pub struct StopHookRegistration {
     pub hook: StopHook,
 }
 
+// ── Lifecycle hooks ────────────────────────────────────────────
+
+/// `UserPromptSubmit` 上下文：模型回合开始前，扩展可以拒绝该提示词。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct UserPromptContext {
+    pub prompt: String,
+}
+
+/// `SessionEnd` 上下文：会话/进程结束时通知扩展（可在此启动外部进程）。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct SessionEndContext {
+    pub reason: String,
+    pub session_id: String,
+}
+
+/// `UserPromptSubmit` 钩子：返回 `Some(reason)` 拒绝本次提示词。
+pub type UserPromptHook = Arc<dyn Fn(&UserPromptContext) -> Option<String> + Send + Sync>;
+
+/// `SessionEnd` 钩子：在会话结束时执行（返回值忽略）。
+pub type SessionEndHook = Arc<dyn Fn(&SessionEndContext) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct UserPromptHookRegistration {
+    pub name: std::borrow::Cow<'static, str>,
+    pub hook: UserPromptHook,
+}
+
+#[derive(Clone)]
+pub struct SessionEndHookRegistration {
+    pub name: std::borrow::Cow<'static, str>,
+    pub hook: SessionEndHook,
+}
+
 // ── Tool definition ─────────────────────────────────────────────
 
 /// A tool bundled with its prompt metadata.

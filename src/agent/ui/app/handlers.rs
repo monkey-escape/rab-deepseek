@@ -628,6 +628,9 @@ pub fn handle_follow_up(app: &mut App, text: String) {
     }
 
     if app.is_streaming {
+        if super::agent::reject_user_prompt(app, &trimmed, &text) {
+            return;
+        }
         let follow_msg = user_agent_message(&trimmed);
         if let Some(ref agent) = app.agent {
             agent.follow_up(follow_msg);
@@ -636,15 +639,22 @@ pub fn handle_follow_up(app: &mut App, text: String) {
         return;
     }
 
-    if let Some(ref agent) = app.agent
-        && (agent.steering_queue_len() > 0 || agent.follow_up_queue_len() > 0)
-    {
-        let mut msgs = agent.take_steering_queue();
-        msgs.extend(agent.take_follow_up_queue());
-        msgs.push(user_agent_message(&trimmed));
-        app.pending_preloaded_msgs = Some(msgs);
-        app.pending_submit = Some(trimmed);
-        app.status_text = Some("已入队消息与跟进消息将在下一步发送".into());
+    let has_queued = app
+        .agent
+        .as_ref()
+        .is_some_and(|agent| agent.steering_queue_len() > 0 || agent.follow_up_queue_len() > 0);
+    if has_queued {
+        if super::agent::reject_user_prompt(app, &trimmed, &text) {
+            return;
+        }
+        if let Some(ref agent) = app.agent {
+            let mut msgs = agent.take_steering_queue();
+            msgs.extend(agent.take_follow_up_queue());
+            msgs.push(user_agent_message(&trimmed));
+            app.pending_preloaded_msgs = Some(msgs);
+            app.pending_submit = Some(trimmed);
+            app.status_text = Some("已入队消息与跟进消息将在下一步发送".into());
+        }
         return;
     }
 
