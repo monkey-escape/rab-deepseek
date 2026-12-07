@@ -307,6 +307,29 @@ pub fn show_help_overlay(app: &mut App, tui: &mut TUI) {
     tui.show_overlay(Box::new(overlay), Default::default());
 }
 
+/// 按会话快照时间加载并渲染 pinned 记忆与紧凑索引。
+///
+/// 时间由调用方传入而不是读取墙钟：召回关闭（`memoryRecallLimit = 0`）时
+/// 仍必须复用会话快照，否则扩展开关/`/reload` 重渲系统提示会移动前缀（P3-38）。
+fn render_memory_blocks(
+    project_cwd: &std::path::Path,
+    agent_dir: &std::path::Path,
+    snapshot_at: chrono::DateTime<chrono::Local>,
+    pinned_budget: usize,
+    index_budget: usize,
+) -> (Option<String>, Option<String>) {
+    let store = crate::memory::MemoryStore::new(project_cwd, agent_dir);
+    let (entries, warnings) = store.load_all();
+    for warning in &warnings {
+        eprintln!("warning: memory: {warning}");
+    }
+    let active = crate::memory::active_entries_at(&entries, snapshot_at);
+    (
+        crate::memory::render_pinned_at(&active, pinned_budget, snapshot_at),
+        crate::memory::render_index_at(&active, index_budget, snapshot_at),
+    )
+}
+
 /// Refresh all agent-facing configuration (system prompt, tools, commands,
 /// skills, autocomplete) from the current extension enablement state.
 ///
@@ -479,26 +502,14 @@ pub fn refresh_agent_config(app: &mut App) {
     // ── Pinned memory (must match the startup prompt) ────────────
     // 启动路径（main.rs）把 pinned 记忆放在时间戳之前的稳定前缀；
     // /new、/reload、切扩展与会话切换重建提示时必须保持一致。
-    let memory_store = crate::memory::MemoryStore::new(&app.project_cwd(), &app.agent_dir);
-    let (memory_entries, memory_warnings) = memory_store.load_all();
-    for warning in &memory_warnings {
-        eprintln!("warning: memory: {warning}");
-    }
-    let memory_now = app
-        .memory_recall
-        .as_ref()
-        .map(|recall| recall.snapshot_at)
-        .unwrap_or_else(chrono::Local::now);
-    let active_memory = crate::memory::active_entries_at(&memory_entries, memory_now);
-    let memory_block = crate::memory::render_pinned_at(
-        &active_memory,
+    // 始终使用会话级快照时间：召回关闭（limit=0）时也不能回退墙钟，
+    // 否则扩展开关重渲 pinned/索引会移动缓存前缀（P3-38）。
+    let (memory_block, memory_index) = render_memory_blocks(
+        &app.project_cwd(),
+        &app.agent_dir,
+        app.memory_snapshot_at,
         app.settings.memory_pinned_budget(),
-        memory_now,
-    );
-    let memory_index = crate::memory::render_index_at(
-        &active_memory,
         app.settings.memory_index_budget(),
-        memory_now,
     );
 
     // ── Build system prompt ──────────────────────────────────────
@@ -992,5 +1003,58 @@ mod summary_prompt_key_tests {
             classify_summary_prompt_key(&key(KeyCode::Enter, KeyModifiers::ALT)),
             SummaryPromptKey::Ignore
         );
+    }
+}
+
+#[cfg(test)]
+mod memory_snapshot_tests {
+    use super::render_memory_blocks;
+    use crate::memory::{MemoryMeta, MemoryScope, MemoryStore};
+
+    /// P3-38：pinned/索引必须按会话快照时间渲染；即使墙钟已过过期点，
+    /// 快照在过期点之前时仍应可见。
+    #[test]
+    fn memory_blocks_use_the_session_snapshot_time() {
+        let project = tempfile::TempDir::new().unwrap();
+        let agent = tempfile::TempDir::new().unwrap();
+        let store = MemoryStore::new(project.path(), agent.path());
+        let now = chrono::Local::now();
+        let expires = (now - chrono::Duration::minutes(1)).to_rfc3339();
+        store
+            .upsert_with_meta(
+                MemoryScope::Project,
+                "pin.fact",
+                "部署到 eu-central-1",
+                true,
+                MemoryMeta {
+                    expires_at: Some(expires),
+                    volatility: None,
+                },
+            )
+            .unwrap();
+        // 索引只列非 pinned 条目，另加一条同时过期的普通记忆。
+        store
+            .upsert_with_meta(
+                MemoryScope::Project,
+                "recall.fact",
+                "使用 eu-central-1 区域",
+                false,
+                MemoryMeta {
+                    expires_at: Some((now - chrono::Duration::minutes(1)).to_rfc3339()),
+                    volatility: None,
+                },
+            )
+            .unwrap();
+
+        // 会话快照早于过期点：按快照仍可见（若回退墙钟则会消失）。
+        let earlier = now - chrono::Duration::hours(1);
+        let (pinned, index) = render_memory_blocks(project.path(), agent.path(), earlier, 0, 2000);
+        assert!(pinned.is_some(), "快照早于过期点时 pinned 必须可见");
+        assert!(index.is_some(), "快照早于过期点时索引必须可见");
+
+        // 快照晚于过期点：过滤。
+        let (pinned, index) = render_memory_blocks(project.path(), agent.path(), now, 0, 2000);
+        assert!(pinned.is_none());
+        assert!(index.is_none());
     }
 }

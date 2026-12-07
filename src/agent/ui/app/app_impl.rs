@@ -236,6 +236,10 @@ pub struct App {
     /// 时复用，保证同一会话的历史召回重放逐字节稳定。
     pub memory_recall: Option<crate::provider::openai_compat::MemoryRecall>,
 
+    /// 会话级记忆快照时间：即使 `memoryRecallLimit = 0`（无召回块）也保留，
+    /// 供 pinned/索引在扩展开关重渲时使用，避免回退墙钟挪动前缀（P3-38）。
+    pub memory_snapshot_at: chrono::DateTime<chrono::Local>,
+
     /// Header component (welcome/onboarding).
     pub header: Rc<RefCell<crate::agent::ui::components::HeaderComponent>>,
 
@@ -594,6 +598,7 @@ impl App {
             scoped_model_ids: config.settings.enabled_models.clone(),
             settings: config.settings,
             memory_recall,
+            memory_snapshot_at: config.memory_snapshot_at,
             auto_compact: true,
             status_text: None,
             context_files: context_file_paths.clone(),
@@ -656,13 +661,18 @@ impl App {
         if let Some(ref mut session) = self.session {
             session.set_recall_overhead_per_user_tokens(recall_config.overhead_tokens_per_user());
         }
+        // 新会话快照时间：pinned/索引与召回共用；召回关闭时也保留，供
+        // 扩展开关重渲系统提示时使用（P3-38）。
+        let snapshot_at = chrono::Local::now();
+        self.memory_snapshot_at = snapshot_at;
         self.memory_recall = if recall_config.limit == 0 {
             None
         } else {
             let store = crate::memory::MemoryStore::new(&self.project_cwd(), &self.agent_dir);
-            Some(crate::provider::openai_compat::MemoryRecall::new(
+            Some(crate::provider::openai_compat::MemoryRecall::new_at(
                 &store,
                 recall_config,
+                snapshot_at,
             ))
         };
     }
