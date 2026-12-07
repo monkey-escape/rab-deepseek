@@ -304,9 +304,13 @@ async fn main() -> anyhow::Result<()> {
     for warning in &memory_warnings {
         eprintln!("warning: memory: {warning}");
     }
-    let active_memory = rab::memory::active_entries(&memory_entries);
-    let memory_block = rab::memory::render_pinned(&active_memory, settings.memory_pinned_budget());
-    let memory_index = rab::memory::render_index(&active_memory, settings.memory_index_budget());
+    // pinned/index 使用同一个快照时间，避免同一会话内两个视图按不同墙钟过滤。
+    let memory_now = chrono::Local::now();
+    let active_memory = rab::memory::active_entries_at(&memory_entries, memory_now);
+    let memory_block =
+        rab::memory::render_pinned_at(&active_memory, settings.memory_pinned_budget(), memory_now);
+    let memory_index =
+        rab::memory::render_index_at(&active_memory, settings.memory_index_budget(), memory_now);
 
     // Build system prompt. Freeze the session creation timestamp verbatim
     // so resumed sessions keep a byte-stable prefix.
@@ -376,11 +380,13 @@ async fn main() -> anyhow::Result<()> {
             auth,
             registry,
             session,
+            memory_now,
         )
         .await
     } else {
         let message = args.message_parts.join(" ");
         let provider = settings.provider().to_string();
+        let session_id = session.session_id();
         // `UserPromptSubmit`：斜杠命令是本地命令，不经过模型回合，不触发钩子。
         if !message.trim_start().starts_with('/')
             && let Some((hook, reason)) = rab::extension::run_user_prompt_hooks(&message)
@@ -394,9 +400,14 @@ async fn main() -> anyhow::Result<()> {
             if args.json_output {
                 rab::cli::print_mode::emit_local_json_error(&model, &provider, &msg)?;
             }
+            // 拒绝也是 print 模式的一种结束：与其他退出路径一样通知 SessionEnd，
+            // 避免钩子只能观察到“成功结束”的会话（HANDOVER_REVIEW P2-32）。
+            rab::extension::run_session_end_hooks(&rab::extension::SessionEndContext {
+                reason: "print".to_string(),
+                session_id,
+            });
             anyhow::bail!(msg);
         }
-        let session_id = session.session_id();
         let result = run::run_print(
             message,
             model,
@@ -410,6 +421,7 @@ async fn main() -> anyhow::Result<()> {
             thinking_level_str,
             args.json_output,
             args.images,
+            memory_now,
         )
         .await;
         rab::extension::run_session_end_hooks(&rab::extension::SessionEndContext {

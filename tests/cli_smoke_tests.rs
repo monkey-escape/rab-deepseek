@@ -521,3 +521,54 @@ fn overflow_recovery_failure_exits_nonzero_with_single_json_object() {
         "json={json}"
     );
 }
+
+/// P2-32：print 模式提示词被 UserPromptSubmit 拒绝时，仍必须触发 SessionEnd。
+#[test]
+fn print_prompt_rejection_still_runs_session_end() {
+    let home = tempfile::tempdir().unwrap();
+    let extensions = home.path().join(".rab").join("agent").join("extensions");
+    std::fs::create_dir_all(&extensions).unwrap();
+    std::fs::write(
+        extensions.join("hooks.rhai"),
+        r#"
+            fn on_load() {
+                let ext = Extension("p2-32-hooks");
+                ext.add_user_prompt_hook(|ctx| {
+                    if ctx.prompt == "blocked" { "missing ticket" } else { () }
+                });
+                ext.add_session_end_hook(|ctx| {
+                    print("SESSION_END:" + ctx.reason);
+                });
+                ext
+            }
+        "#,
+    )
+    .unwrap();
+
+    let output = rab(home.path(), &["--json", "--no-session", "blocked"]);
+    assert!(
+        !output.status.success(),
+        "拒绝必须非零退出：{:?}",
+        output.status.code()
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.lines().count(),
+        1,
+        "stdout 必须只有一个 JSON：{stdout}"
+    );
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
+    assert_eq!(json["ok"], false);
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("missing ticket"),
+        "json={json}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("SESSION_END:print"),
+        "拒绝路径也必须运行 SessionEnd；stderr={stderr}"
+    );
+}

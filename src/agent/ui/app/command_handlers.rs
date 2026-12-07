@@ -377,6 +377,9 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
             for ext in app.extensions.iter() {
                 ext.on_session_start("reload");
             }
+            // 系统提示、工具集与召回快照都已变化；现有 Agent 仍持有旧副本，
+            // 下一回合重建（流式进行中则等它结束）。
+            app.pending_agent_rebuild = true;
 
             show_status(app, format!("{} 已重新加载。", reload_parts.join(", ")));
         }
@@ -790,7 +793,7 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                 app.status_text = Some("用法：/follow-up <消息>".into());
                 return;
             }
-            if super::agent::reject_user_prompt(app, &text, &text) {
+            if super::agent::reject_user_prompt(app, &text, &follow_up_editor_text(&text)) {
                 return;
             }
 
@@ -807,6 +810,11 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
     }
 }
 
+/// `/follow-up` 被扩展拒绝时恢复到编辑器的完整命令行，保留原命令语义。
+fn follow_up_editor_text(text: &str) -> String {
+    format!("/follow-up {text}")
+}
+
 /// Look up a tool renderer by name from extensions (bundled in ToolDefinition.renderer).
 pub fn find_tool_renderer(
     extensions: &[Box<dyn crate::extension::Extension>],
@@ -820,4 +828,15 @@ pub fn find_tool_renderer(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P3-39：拒绝 `/follow-up` 后编辑器恢复完整命令行，而不是裸消息。
+    #[test]
+    fn follow_up_rejection_restores_full_command() {
+        assert_eq!(follow_up_editor_text("继续修复"), "/follow-up 继续修复");
+    }
 }

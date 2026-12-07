@@ -52,6 +52,9 @@ pub struct AppConfig {
     pub model: String,
     pub provider: String,
     pub system_prompt: String,
+    /// 构建 `system_prompt` 时使用的记忆快照时间；首次召回快照必须复用它，
+    /// 否则初始会话的 pinned/index 与召回会在过期边界上分叉。
+    pub memory_snapshot_at: chrono::DateTime<chrono::Local>,
     pub extensions: Vec<Box<dyn Extension>>,
     pub cwd: PathBuf,
     pub thinking_level: Option<String>,
@@ -139,6 +142,8 @@ pub struct App {
     pub pending_compact: Option<Option<String>>,
     /// Pending auto-compaction check after AgentEnd (pi-compatible).
     pub pending_auto_compact: bool,
+    /// `/reload` 修改了系统提示/工具/召回快照：丢弃当前 Agent，下一回合重建。
+    pub pending_agent_rebuild: bool,
     /// The reused Agent (accumulates messages across turns, supports mid-turn steering).
     pub agent: Option<yoagent::agent::Agent>,
     /// Handle for the forwarding task that relays events from the agent's event
@@ -345,9 +350,10 @@ impl App {
                 std::path::Path::new(agent_session.session().cwd()),
                 &config.agent_dir,
             );
-            Some(crate::provider::openai_compat::MemoryRecall::new(
+            Some(crate::provider::openai_compat::MemoryRecall::new_at(
                 &store,
                 recall_config,
+                config.memory_snapshot_at,
             ))
         };
 
@@ -554,6 +560,7 @@ impl App {
             pending_preloaded_msgs: None,
             pending_compact: None,
             pending_auto_compact: false,
+            pending_agent_rebuild: false,
             agent: None,
             forward_handle: None,
             pending_command_result: if config.open_session_picker {
@@ -673,14 +680,11 @@ impl App {
     /// 模型切换后刷新召回开销上界（只影响压缩阈值；快照条目/时间保持冻结，
     /// 避免历史召回重放被改写）。
     pub fn refresh_recall_overhead(&mut self) {
+        let window = self.current_context_window_tokens();
         let overhead = self
             .memory_recall
-            .as_ref()
-            .map(|recall| {
-                let mut config = recall.config.clone();
-                config.context_window_tokens = self.current_context_window_tokens();
-                config.overhead_tokens_per_user()
-            })
+            .as_mut()
+            .map(|recall| update_recall_window(recall, window))
             .unwrap_or(0);
         if let Some(ref mut session) = self.session {
             session.set_recall_overhead_per_user_tokens(overhead);
@@ -731,6 +735,7 @@ impl App {
         self.pending_preloaded_msgs = None;
         self.saved_queued_msgs.clear();
         self.pending_overflow_compact = false;
+        self.pending_agent_rebuild = false;
         self.overflow_recoveries = 0;
         self.overflow_retry_submission = false;
         self.stop_requested.store(false, Ordering::Relaxed);
@@ -858,6 +863,21 @@ impl App {
         self.prompt_started_at = started_at;
         super::overlays::refresh_agent_config(self);
     }
+}
+
+/// `/reload` 后是否应在当前循环丢弃旧 Agent：必须已标记且没有流式回合。
+fn should_rebuild_agent(pending: bool, is_streaming: bool) -> bool {
+    pending && !is_streaming
+}
+
+/// 把新模型的上下文窗口写回召回快照配置并返回新的单条开销上界。
+/// 条目与 `snapshot_at` 不动；模型切换本身已经会重建 Agent。
+fn update_recall_window(
+    recall: &mut crate::provider::openai_compat::MemoryRecall,
+    window_tokens: usize,
+) -> u64 {
+    recall.config.context_window_tokens = window_tokens;
+    recall.config.overhead_tokens_per_user()
 }
 
 /// 从会话记录解析项目 cwd；没有会话或 cwd 为空时回退到启动工作区。
@@ -1283,6 +1303,18 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
             }
         }
 
+        // `/reload` 后旧 Agent 仍持有旧系统提示/工具/召回快照；空闲时丢弃，
+        // 下一次提交会按当前配置重建。
+        if should_rebuild_agent(app.pending_agent_rebuild, app.is_streaming) {
+            // 丢弃旧 Agent 前保留已入队的 steer/follow-up 消息，下一回合重发。
+            if let Some(ref agent) = app.agent {
+                app.saved_queued_msgs.extend(agent.take_steering_queue());
+                app.saved_queued_msgs.extend(agent.take_follow_up_queue());
+            }
+            app.agent = None;
+            app.pending_agent_rebuild = false;
+        }
+
         // Handle pending agent submission (async)
         if !app.is_streaming
             && let Some(text) = app.pending_submit.take()
@@ -1556,7 +1588,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
 
 #[cfg(test)]
 mod project_cwd_tests {
-    use super::session_project_cwd;
+    use super::{session_project_cwd, should_rebuild_agent, update_recall_window};
 
     /// P2-13：项目作用域必须取会话记录的 cwd，而不是启动工作区。
     #[test]
@@ -1570,5 +1602,32 @@ mod project_cwd_tests {
             project.path()
         );
         assert_eq!(session_project_cwd(None, launch.path()), launch.path());
+    }
+
+    /// P1-26：/reload 标记只有在非流式回合才会丢弃旧 Agent。
+    #[test]
+    fn reload_rebuild_waits_for_idle() {
+        assert!(!should_rebuild_agent(false, false));
+        assert!(!should_rebuild_agent(false, true));
+        assert!(!should_rebuild_agent(true, true));
+        assert!(should_rebuild_agent(true, false));
+    }
+
+    /// P3-35：模型切换写回窗口，开销与快照配置保持一致。
+    #[test]
+    fn model_switch_writes_back_recall_window() {
+        let mut recall = crate::provider::openai_compat::MemoryRecall {
+            entries: Vec::new(),
+            config: crate::memory::RecallConfig {
+                limit: 4,
+                max_chars: 0,
+                context_window_tokens: 0,
+            },
+            snapshot_at: chrono::Local::now(),
+        };
+        let overhead = update_recall_window(&mut recall, 128_000);
+        assert_eq!(recall.config.context_window_tokens, 128_000);
+        assert_eq!(recall.config.effective_max_chars(), 25_600);
+        assert_eq!(overhead, recall.config.overhead_tokens_per_user());
     }
 }

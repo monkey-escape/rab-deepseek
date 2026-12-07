@@ -309,39 +309,14 @@ pub fn build_tools_and_snippets(
 }
 
 pub fn register_hooks(extensions: &[Box<dyn Extension>], settings: &Settings) {
-    let all_hooks: Vec<crate::extension::HookRegistration> = extensions
-        .iter()
-        .filter(|ext| crate::extension::is_extension_enabled(ext.as_ref(), settings))
-        .flat_map(|ext| ext.tool_hooks())
-        .collect();
-    // 注册表是全局且累加的：重建前必须清空，否则 /reload 或重复调用会让
-    // 同一个 before/after 钩子执行多次。
-    crate::extension::clear_tool_hooks();
-    crate::extension::register_tool_hooks(&all_hooks);
-
-    // 回合结束闸门：同一次注册流程里重建，避免 /reload 后残留旧钩子。
-    crate::extension::clear_stop_hooks();
-    let stop_hooks: Vec<crate::extension::StopHookRegistration> = extensions
-        .iter()
-        .filter(|ext| crate::extension::is_extension_enabled(ext.as_ref(), settings))
-        .flat_map(|ext| ext.stop_hooks())
-        .collect();
-    crate::extension::register_stop_hooks(&stop_hooks);
-
-    // 生命周期钩子：UserPromptSubmit / SessionEnd，同样随扩展重建。
-    crate::extension::clear_lifecycle_hooks();
-    let prompt_hooks: Vec<crate::extension::UserPromptHookRegistration> = extensions
-        .iter()
-        .filter(|ext| crate::extension::is_extension_enabled(ext.as_ref(), settings))
-        .flat_map(|ext| ext.user_prompt_hooks())
-        .collect();
-    crate::extension::register_user_prompt_hooks(&prompt_hooks);
-    let session_end_hooks: Vec<crate::extension::SessionEndHookRegistration> = extensions
-        .iter()
-        .filter(|ext| crate::extension::is_extension_enabled(ext.as_ref(), settings))
-        .flat_map(|ext| ext.session_end_hooks())
-        .collect();
-    crate::extension::register_session_end_hooks(&session_end_hooks);
+    // 注册表是全局且累加的：统一入口会先清空再注册，避免 /reload 或重复调用
+    // 让同一个钩子执行多次，也保证 stop/生命周期钩子与工具钩子同步重建。
+    crate::extension::install_extension_hooks(
+        extensions
+            .iter()
+            .filter(|ext| crate::extension::is_extension_enabled(ext.as_ref(), settings))
+            .map(|ext| ext.as_ref()),
+    );
 }
 
 // ── Skills loading ─────────────────────────────────────────────
@@ -427,6 +402,7 @@ pub async fn run_interactive(
     auth: crate::provider::auth::AuthStorage,
     registry: Arc<crate::provider::ProviderRegistry>,
     session: crate::agent::AgentSession,
+    memory_snapshot_at: chrono::DateTime<chrono::Local>,
 ) -> anyhow::Result<()> {
     let api_key = resolved
         .as_ref()
@@ -442,6 +418,7 @@ pub async fn run_interactive(
         model,
         provider,
         system_prompt,
+        memory_snapshot_at,
         extensions,
         cwd,
         thinking_level: thinking_level_str.map(|s| s.to_string()),
@@ -480,6 +457,7 @@ pub async fn run_print(
     thinking_level: Option<&str>,
     json_output: bool,
     image_paths: Vec<String>,
+    memory_snapshot_at: chrono::DateTime<chrono::Local>,
 ) -> anyhow::Result<()> {
     let provider = resolved
         .as_ref()
@@ -520,9 +498,10 @@ pub async fn run_print(
             agent_session.cwd(),
             &crate::cli::args::get_agent_dir(),
         );
-        Some(crate::provider::openai_compat::MemoryRecall::new(
+        Some(crate::provider::openai_compat::MemoryRecall::new_at(
             &store,
             recall_config,
+            memory_snapshot_at,
         ))
     };
 

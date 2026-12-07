@@ -353,13 +353,9 @@ pub fn refresh_agent_config(app: &mut App) {
     let has_read_tool = tool_snippets.iter().any(|t| t.name == "read");
 
     // ── Re-register hooks from enabled extensions ────────────────
-    use crate::extension::HookRegistration;
-    let enabled_hooks: Vec<HookRegistration> = enabled_exts
-        .iter()
-        .flat_map(|ext| ext.tool_hooks())
-        .collect();
-    crate::extension::clear_tool_hooks();
-    crate::extension::register_tool_hooks(&enabled_hooks);
+    // 与启动路径共用同一入口：`/extensions` 开关后 stop 与生命周期钩子
+    // 也会立即按启用状态重建（HANDOVER_REVIEW P2-33）。
+    crate::extension::install_extension_hooks(enabled_exts.iter().copied());
 
     // ── Collect skills: disk-loaded + enabled extensions ─────────
     let mut all_skills = yoagent::skills::SkillSet::load(&app.skill_dirs).unwrap_or_default();
@@ -486,11 +482,22 @@ pub fn refresh_agent_config(app: &mut App) {
     for warning in &memory_warnings {
         eprintln!("warning: memory: {warning}");
     }
-    let active_memory = crate::memory::active_entries(&memory_entries);
-    let memory_block =
-        crate::memory::render_pinned(&active_memory, app.settings.memory_pinned_budget());
-    let memory_index =
-        crate::memory::render_index(&active_memory, app.settings.memory_index_budget());
+    let memory_now = app
+        .memory_recall
+        .as_ref()
+        .map(|recall| recall.snapshot_at)
+        .unwrap_or_else(chrono::Local::now);
+    let active_memory = crate::memory::active_entries_at(&memory_entries, memory_now);
+    let memory_block = crate::memory::render_pinned_at(
+        &active_memory,
+        app.settings.memory_pinned_budget(),
+        memory_now,
+    );
+    let memory_index = crate::memory::render_index_at(
+        &active_memory,
+        app.settings.memory_index_budget(),
+        memory_now,
+    );
 
     // ── Build system prompt ──────────────────────────────────────
     let new_system_prompt = crate::agent::SystemPromptBuilder::new()
