@@ -241,6 +241,102 @@ mod tests {
         fs::remove_dir_all(&d).ok();
     }
 
+    #[test]
+    fn test_rhai_loop_context_and_turn_hooks() {
+        use crate::extension::{LoopContext, TurnContext};
+
+        let d = td("loop-hooks");
+        let p = d.join("loop.rhai");
+        fs::write(
+            &p,
+            r#"
+                fn loop_facts(ctx) {
+                    if ctx.message_count > 0 {
+                        let facts = ["alpha", " beta ", ""];
+                        facts
+                    } else {
+                        ()
+                    }
+                }
+
+                fn on_load() {
+                    let ext = Extension("loop-ext");
+                    ext.add_loop_context_hook(loop_facts);
+                    ext.add_turn_hook(|_ctx| ());
+                    ext
+                }
+            "#,
+        )
+        .unwrap();
+
+        let ext = rhai::load_plugin(&p).unwrap();
+        let hooks = ext.loop_context_hooks();
+        assert_eq!(hooks.len(), 1);
+        let empty: Vec<yoagent::types::Message> = Vec::new();
+        assert!(
+            (hooks[0].hook)(&LoopContext { messages: &empty }).is_empty(),
+            "message_count 为 0 时应返回空片段"
+        );
+        let messages = vec![yoagent::types::Message::User {
+            content: vec![yoagent::types::Content::Text {
+                text: "hello".to_string(),
+            }],
+            timestamp: 0,
+        }];
+        assert_eq!(
+            (hooks[0].hook)(&LoopContext {
+                messages: &messages
+            }),
+            vec!["alpha".to_string(), "beta".to_string()],
+            "字符串数组应按顺序返回，空白片段被过滤"
+        );
+
+        let turn_hooks = ext.turn_hooks();
+        assert_eq!(turn_hooks.len(), 1);
+        (turn_hooks[0].hook)(&TurnContext {
+            phase: "end".to_string(),
+            last_assistant_text: "done".to_string(),
+            stop_reason: "Stop".to_string(),
+        });
+
+        fs::remove_dir_all(&d).ok();
+    }
+
+    /// L-6：loop context 钩子返回无法识别的类型时 fail-open（不注入），
+    /// 但必须写一次可见告警。
+    #[test]
+    fn test_rhai_loop_context_unrecognized_return_warns() {
+        use crate::extension::LoopContext;
+
+        let d = td("loop-bad-return");
+        let p = d.join("bad_loop.rhai");
+        fs::write(
+            &p,
+            r#"
+                fn on_load() {
+                    let ext = Extension("bad-loop-ext");
+                    ext.add_loop_context_hook(|_ctx| 42);
+                    ext
+                }
+            "#,
+        )
+        .unwrap();
+
+        let ext = rhai::load_plugin(&p).unwrap();
+        let hooks = ext.loop_context_hooks();
+        assert_eq!(hooks.len(), 1);
+        let _ = crate::extension::take_hook_warnings();
+        let empty: Vec<yoagent::types::Message> = Vec::new();
+        assert!((hooks[0].hook)(&LoopContext { messages: &empty }).is_empty());
+        let warnings = crate::extension::take_hook_warnings();
+        assert!(
+            warnings.iter().any(|warning| warning.contains("无法识别")),
+            "警告应进入 TUI 队列：{warnings:?}"
+        );
+
+        fs::remove_dir_all(&d).ok();
+    }
+
     /// P3-40：user-prompt 钩子返回无法识别的类型时不能静默放行，错误要进
     /// TUI 读取的告警队列（同时写 stderr）。
     #[test]

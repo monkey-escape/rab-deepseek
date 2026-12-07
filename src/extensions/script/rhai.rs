@@ -38,6 +38,16 @@
 //!         }
 //!     });
 //!
+//!     // Loop 上下文：字符串/字符串数组追加到本轮请求尾部，不落盘、不显示
+//!     ext.add_loop_context_hook(|ctx| {
+//!         if ctx.message_count > 0 { ["工作区：clean"] } else { () }
+//!     });
+//!
+//!     // Turn 观察：只读，返回值忽略
+//!     ext.add_turn_hook(|ctx| {
+//!         if ctx.phase == "end" { debug(`stop: ${ctx.stop_reason}`); }
+//!     });
+//!
 //!     // Skill (contributes to system prompt)
 //!     let skill = Skill("my-skill", "Does something useful");
 //!     ext.add_skill(skill);
@@ -48,15 +58,16 @@
 
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rhai::{AST, Dynamic, Engine, FnPtr, Scope};
 
 use crate::extension::{
     AfterHook, AfterToolCallResult, BeforeHook, BeforeToolCallResult, CommandHandler,
-    CommandResult, Extension, ExtensionDefault, HookRegistration, SessionEndContext,
-    SessionEndHookRegistration, StopContext, StopHookRegistration, ToolDefinition,
-    UserPromptContext, UserPromptHookRegistration,
+    CommandResult, Extension, ExtensionDefault, HookRegistration, LoopContext,
+    LoopContextHookRegistration, SessionEndContext, SessionEndHookRegistration, StopContext,
+    StopHookRegistration, ToolDefinition, TurnContext, TurnHookRegistration, UserPromptContext,
+    UserPromptHookRegistration,
 };
 use yoagent::types::{AgentTool, Content, ToolContext, ToolError, ToolResult};
 
@@ -109,6 +120,8 @@ pub struct RhaiPluginExtension {
     stop_hooks_data: Vec<FnPtr>,
     user_prompt_hooks_data: Vec<FnPtr>,
     session_end_hooks_data: Vec<FnPtr>,
+    loop_context_hooks_data: Vec<FnPtr>,
+    turn_hooks_data: Vec<FnPtr>,
     skills_data: Vec<SkillEntry>,
     inner: Option<Arc<EngineAst>>,
     /// Cached SkillSet built from skills_data during loading.
@@ -159,6 +172,8 @@ impl RhaiPluginExtension {
             stop_hooks_data: Vec::new(),
             user_prompt_hooks_data: Vec::new(),
             session_end_hooks_data: Vec::new(),
+            loop_context_hooks_data: Vec::new(),
+            turn_hooks_data: Vec::new(),
             skills_data: Vec::new(),
             inner: None,
             cached_skills: None,
@@ -202,6 +217,17 @@ impl RhaiPluginExtension {
 
     pub fn add_session_end_hook(&mut self, handler: FnPtr) {
         self.session_end_hooks_data.push(handler);
+    }
+
+    /// 注册一个每请求运行的 loop context 钩子。返回值可以是字符串、
+    /// 字符串数组或 `()`；预算、去重与持久化语义由 native 层统一处理。
+    pub fn add_loop_context_hook(&mut self, handler: FnPtr) {
+        self.loop_context_hooks_data.push(handler);
+    }
+
+    /// 注册一个只读的 turn 观察钩子（Start/End），返回值被忽略。
+    pub fn add_turn_hook(&mut self, handler: FnPtr) {
+        self.turn_hooks_data.push(handler);
     }
 
     pub fn add_skill(&mut self, skill: RhaiSkillDef) {
@@ -377,6 +403,36 @@ impl Extension for RhaiPluginExtension {
             })
             .collect()
     }
+
+    fn loop_context_hooks(&self) -> Vec<LoopContextHookRegistration> {
+        let inner = self.inner.clone().expect("inner not set");
+        self.loop_context_hooks_data
+            .iter()
+            .enumerate()
+            .map(|(i, fn_ptr)| {
+                let name = format!("{}.loop_context[{}]", self.name, i);
+                LoopContextHookRegistration {
+                    name: Cow::Owned(name.clone()),
+                    hook: make_loop_context_hook(Arc::new(fn_ptr.clone()), inner.clone(), name),
+                }
+            })
+            .collect()
+    }
+
+    fn turn_hooks(&self) -> Vec<TurnHookRegistration> {
+        let inner = self.inner.clone().expect("inner not set");
+        self.turn_hooks_data
+            .iter()
+            .enumerate()
+            .map(|(i, fn_ptr)| {
+                let name = format!("{}.turn[{}]", self.name, i);
+                TurnHookRegistration {
+                    name: Cow::Owned(name.clone()),
+                    hook: make_turn_hook(Arc::new(fn_ptr.clone()), inner.clone(), name),
+                }
+            })
+            .collect()
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -392,6 +448,29 @@ impl Extension for RhaiPluginExtension {
 /// 第三个字段是日志用标签（`<插件>.<工具>.before/after` 或 `<插件>.stop[i]`），
 /// 脚本执行失败时用它定位具体 hook。
 struct RhaiHookFn(Arc<FnPtr>, Arc<EngineAst>, String);
+
+/// Loop/turn 钩子会在每个请求/回合运行；脚本错误或返回类型错误只告警一次，
+/// 避免日志与状态栏被逐请求刷屏。按 hook label 去重，进程内共享。
+static HOOK_WARNED_ONCE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn warn_hook_once(label: &str, message: String) {
+    let first = {
+        let Ok(mut warned) = HOOK_WARNED_ONCE.lock() else {
+            return;
+        };
+        if warned.iter().any(|seen| seen == label) {
+            false
+        } else {
+            warned.push(label.to_string());
+            true
+        }
+    };
+    if first {
+        tracing::warn!(hook = label, "{message}");
+        eprintln!("{message}");
+        crate::extension::record_hook_warning(message);
+    }
+}
 
 // SAFETY: FnPtr is Send+Sync when Rhai's `sync` feature is enabled
 // (all internal types: ImmutableString, Dynamic via Arc, etc. are Send+Sync).
@@ -524,6 +603,104 @@ impl RhaiHookFn {
         }
     }
 
+    /// 调用 loop context 钩子。返回值契约：`()`/空串 = 不注入；字符串 =
+    /// 单段；字符串数组 = 多段。trim、去重与 8 段/4000 字符预算由 native
+    /// `run_loop_context_hooks` 统一执行，这里不重复实现。
+    fn call_loop_context(&self, ctx: &LoopContext<'_>) -> Vec<String> {
+        let ctx_dynamic = rhai::Dynamic::from_map(
+            std::iter::IntoIterator::into_iter([(
+                "message_count".into(),
+                rhai::Dynamic::from_int(ctx.messages.len() as i64),
+            )])
+            .collect(),
+        );
+        let result: Dynamic =
+            match self
+                .0
+                .call::<Dynamic>(&self.1.engine, &self.1.ast, (ctx_dynamic,))
+            {
+                Ok(value) => value,
+                Err(err) => {
+                    warn_hook_once(
+                        &self.2,
+                        format!(
+                            "警告：扩展钩子「{}」执行失败，本轮不注入 loop context：{err}",
+                            self.2
+                        ),
+                    );
+                    return Vec::new();
+                }
+            };
+        if result.is_unit() {
+            return Vec::new();
+        }
+        let mut fragments = Vec::new();
+        if let Ok(text) = result.clone().into_string() {
+            let text = text.trim();
+            if !text.is_empty() {
+                fragments.push(text.to_string());
+            }
+            return fragments;
+        }
+        if let Ok(array) = result.as_array_ref() {
+            for value in array.iter() {
+                match value.clone().into_string() {
+                    Ok(text) => {
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            fragments.push(text.to_string());
+                        }
+                    }
+                    Err(_) => warn_hook_once(
+                        &self.2,
+                        format!(
+                            "警告：扩展钩子「{}」返回数组中包含非字符串元素，已忽略",
+                            self.2
+                        ),
+                    ),
+                }
+            }
+            return fragments;
+        }
+        warn_hook_once(
+            &self.2,
+            format!(
+                "警告：扩展钩子「{}」返回值无法识别（应为字符串、字符串数组或 ()），本轮不注入 loop context",
+                self.2
+            ),
+        );
+        Vec::new()
+    }
+
+    /// 调用只读 turn 观察钩子；返回值忽略，脚本错误只告警一次。
+    fn call_turn(&self, ctx: &TurnContext) {
+        let ctx_dynamic = match rhai::serde::to_dynamic(ctx) {
+            Ok(value) => value,
+            Err(err) => {
+                warn_hook_once(
+                    &self.2,
+                    format!(
+                        "警告：扩展钩子「{}」参数转换失败，已跳过本次 turn 观察：{err}",
+                        self.2
+                    ),
+                );
+                return;
+            }
+        };
+        if let Err(err) = self
+            .0
+            .call::<Dynamic>(&self.1.engine, &self.1.ast, (ctx_dynamic,))
+        {
+            warn_hook_once(
+                &self.2,
+                format!(
+                    "警告：扩展钩子「{}」执行失败，已跳过本次 turn 观察：{err}",
+                    self.2
+                ),
+            );
+        }
+    }
+
     fn call_before(&self, args: &serde_json::Value) -> Option<BeforeToolCallResult> {
         let args_dynamic = match rhai::serde::to_dynamic(args) {
             Ok(value) => value,
@@ -651,6 +828,28 @@ fn make_session_end_hook(
     Arc::new(move |ctx: &SessionEndContext| {
         let handler = RhaiHookFn(fn_ptr.clone(), inner.clone(), label.clone());
         handler.call_session_end(ctx);
+    })
+}
+
+fn make_loop_context_hook(
+    fn_ptr: Arc<FnPtr>,
+    inner: Arc<EngineAst>,
+    label: String,
+) -> crate::extension::LoopContextHook {
+    Arc::new(move |ctx: &LoopContext<'_>| -> Vec<String> {
+        let handler = RhaiHookFn(fn_ptr.clone(), inner.clone(), label.clone());
+        handler.call_loop_context(ctx)
+    })
+}
+
+fn make_turn_hook(
+    fn_ptr: Arc<FnPtr>,
+    inner: Arc<EngineAst>,
+    label: String,
+) -> crate::extension::TurnHook {
+    Arc::new(move |ctx: &TurnContext| {
+        let handler = RhaiHookFn(fn_ptr.clone(), inner.clone(), label.clone());
+        handler.call_turn(ctx);
     })
 }
 
@@ -822,6 +1021,11 @@ fn register_api(engine: &mut Engine) {
         "add_session_end_hook",
         RhaiPluginExtension::add_session_end_hook,
     );
+    engine.register_fn(
+        "add_loop_context_hook",
+        RhaiPluginExtension::add_loop_context_hook,
+    );
+    engine.register_fn("add_turn_hook", RhaiPluginExtension::add_turn_hook);
     engine.register_fn("add_skill", RhaiPluginExtension::add_skill);
 
     // --- Tool ---
