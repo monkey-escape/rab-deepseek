@@ -195,6 +195,8 @@ pub struct CodingTurnState {
     verification: VerificationState,
     verification_call: Option<String>,
     end_notice_shown: bool,
+    /// 本轮发生的“有进展”动作数（写入/编辑/非验证命令）。
+    activity_count: usize,
 }
 
 impl CodingTurnState {
@@ -226,6 +228,7 @@ impl CodingTurnState {
                     && !self.edited_files.contains(&key))
                 .then(|| format!("未先读取 {path} 就覆盖写入；已继续执行（软提醒）。"));
                 self.edited_files.insert(key);
+                self.activity_count = self.activity_count.saturating_add(1);
                 self.mark_edit();
                 warning
             }
@@ -233,18 +236,22 @@ impl CodingTurnState {
                 if let Some(path) = tool_path(args) {
                     self.edited_files.insert(resolve_path(cwd, path));
                 }
+                self.activity_count = self.activity_count.saturating_add(1);
                 self.mark_edit();
                 None
             }
             "bash" => {
-                if args
-                    .get("command")
-                    .and_then(|value| value.as_str())
-                    .is_some_and(is_verification_command)
-                {
+                let command = args.get("command").and_then(|value| value.as_str());
+                if command.is_some_and(is_verification_command) {
                     // 新的验证命令开始；上一次结果不再覆盖它。
                     self.verification = VerificationState::NotRun;
                     self.verification_call = Some(call_id.to_string());
+                } else if command.is_some_and(|command| !is_read_only_bash_command(command)) {
+                    // 非验证命令只有在可能产生副作用时才视为进展；纯浏览
+                    // （cat/grep/git status 等）不能重置无进展刹车。
+                    self.activity_count = self.activity_count.saturating_add(1);
+                    // 副作用命令同样会让之前的验证结果失效。
+                    self.mark_edit();
                 }
                 None
             }
@@ -282,6 +289,10 @@ impl CodingTurnState {
 
     pub fn edited_count(&self) -> usize {
         self.edited_files.len()
+    }
+
+    pub fn activity_count(&self) -> usize {
+        self.activity_count
     }
 
     pub fn verification(&self) -> VerificationState {
@@ -331,6 +342,64 @@ fn is_verification_command(command: &str) -> bool {
             "test" | "check" | "clippy" | "fmt" | "lint" | "build"
         )
     })
+}
+
+/// 判断一条非验证 bash 命令是否只是只读探索。
+///
+/// 只覆盖常见的简单命令；管道/重定向/串联可能写文件，统一按“有活动”
+/// 处理。未知命令（自定义脚本等）也按有活动处理，避免把真实修改误判为
+/// 无进展而提前停掉目标。
+fn is_read_only_bash_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '|' | ';' | '&' | '>' | '<' | '\n'))
+    {
+        return false;
+    }
+    let mut tokens = trimmed.split_whitespace();
+    let Some(program) = tokens.next() else {
+        return false;
+    };
+    let mut rest = tokens.peekable();
+    match program {
+        "cat" | "grep" | "rg" | "ls" | "head" | "tail" | "wc" | "pwd" | "which" | "whereis"
+        | "stat" | "file" | "du" | "tree" | "jq" | "sort" | "uniq" | "cut" | "basename"
+        | "dirname" | "realpath" | "echo" | "printf" | "test" | "true" | "false" | "sleep"
+        | "date" => true,
+        "find" => {
+            !rest.any(|token| matches!(token, "-exec" | "-execdir" | "-delete" | "-ok" | "-okdir"))
+        }
+        "sed" => {
+            !rest.any(|token| token == "-i" || token.starts_with("-i") || token == "--in-place")
+        }
+        "git" => {
+            let subcommand = rest.next().unwrap_or_default();
+            let writes_output = rest.any(|token| token.starts_with("--output"));
+            !writes_output
+                && matches!(
+                    subcommand,
+                    "status"
+                        | "diff"
+                        | "log"
+                        | "show"
+                        | "blame"
+                        | "rev-parse"
+                        | "ls-files"
+                        | "grep"
+                        | "shortlog"
+                        | "describe"
+                )
+        }
+        "cargo" => matches!(
+            rest.next().unwrap_or_default(),
+            "check" | "test" | "clippy" | "tree" | "metadata" | "search" | "locate-project"
+        ),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -474,6 +543,140 @@ mod tests {
         assert_eq!(state.verification(), VerificationState::Failed);
         assert!(state.end_notice(true).is_none());
         assert!(state.end_notice(false).is_none());
+    }
+
+    #[test]
+    fn coding_state_counts_non_verification_activity() {
+        let mut state = CodingTurnState::default();
+        state.observe_tool_start(
+            std::path::Path::new("/tmp"),
+            "bash",
+            &serde_json::json!({"command": "sed -i s/a/b/ src/lib.rs"}),
+            "b1",
+        );
+        assert_eq!(state.activity_count(), 1);
+
+        // 只读探索不应重置无进展刹车。
+        for command in [
+            "cat src/lib.rs",
+            "git status",
+            "grep -n TODO src/lib.rs",
+            "find src -name '*.rs'",
+            "sed 's/a/b/' src/lib.rs",
+        ] {
+            state.observe_tool_start(
+                std::path::Path::new("/tmp"),
+                "bash",
+                &serde_json::json!({"command": command}),
+                command,
+            );
+        }
+        assert_eq!(state.activity_count(), 1);
+
+        // 验证命令本身不算进展，否则连续失败的验证会阻止无进展刹车。
+        state.observe_tool_start(
+            std::path::Path::new("/tmp"),
+            "bash",
+            &serde_json::json!({"command": "cargo test"}),
+            "b2",
+        );
+        assert_eq!(state.activity_count(), 1);
+
+        state.observe_tool_start(
+            std::path::Path::new("/tmp"),
+            "edit",
+            &serde_json::json!({"path": "src/lib.rs"}),
+            "e1",
+        );
+        state.observe_tool_start(
+            std::path::Path::new("/tmp"),
+            "read",
+            &serde_json::json!({"path": "src/lib.rs"}),
+            "r1",
+        );
+        assert_eq!(state.activity_count(), 2);
+        assert_eq!(state.edited_count(), 1);
+    }
+
+    #[test]
+    fn side_effecting_bash_invalidates_verification() {
+        let mut state = CodingTurnState::default();
+        let cwd = std::path::Path::new("/tmp");
+        state.observe_tool_start(
+            cwd,
+            "bash",
+            &serde_json::json!({"command": "cargo test"}),
+            "v1",
+        );
+        state.observe_tool_end("v1", false);
+        assert_eq!(state.verification(), VerificationState::Passed);
+
+        state.observe_tool_start(
+            cwd,
+            "bash",
+            &serde_json::json!({"command": "sed -i s/a/b/ src/lib.rs"}),
+            "b1",
+        );
+        assert_eq!(
+            state.verification(),
+            VerificationState::NotRun,
+            "副作用命令后旧验证结果必须失效"
+        );
+
+        // 只读命令不影响验证状态。
+        state.observe_tool_start(
+            cwd,
+            "bash",
+            &serde_json::json!({"command": "grep -n TODO src/lib.rs"}),
+            "b2",
+        );
+        state.observe_tool_start(
+            cwd,
+            "bash",
+            &serde_json::json!({"command": "cargo test"}),
+            "v2",
+        );
+        state.observe_tool_end("v2", false);
+        state.observe_tool_start(
+            cwd,
+            "bash",
+            &serde_json::json!({"command": "git status"}),
+            "b3",
+        );
+        assert_eq!(state.verification(), VerificationState::Passed);
+    }
+
+    #[test]
+    fn read_only_bash_recognizer_is_conservative() {
+        for command in [
+            "cat src/lib.rs",
+            "grep -n TODO src/lib.rs",
+            "git diff --stat",
+            "git status",
+            "find src -name '*.rs'",
+            "sed 's/a/b/' src/lib.rs",
+            "cargo tree",
+        ] {
+            assert!(
+                is_read_only_bash_command(command),
+                "应识别为只读：{command}"
+            );
+        }
+        for command in [
+            "sed -i s/a/b/ src/lib.rs",
+            "sed --in-place s/a/b/ src/lib.rs",
+            "git apply fix.patch",
+            "git diff --output=diff.txt",
+            "find src -delete",
+            "printf x > out.txt",
+            "cat a | tee b",
+            "./fix.sh",
+        ] {
+            assert!(
+                !is_read_only_bash_command(command),
+                "有副作用或未知命令应算活动：{command}"
+            );
+        }
     }
 
     #[test]

@@ -352,6 +352,7 @@ async fn goal_survives_overflow_recovery_and_then_verifies() {
         max_cost_usd: None,
         max_duration_seconds: 0,
         verify_timeout_seconds: 5,
+        shell_path: None,
     }
     .normalized();
 

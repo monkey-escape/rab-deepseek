@@ -634,6 +634,7 @@ pub fn handle_follow_up(app: &mut App, text: String) {
         if super::agent::reject_user_prompt(app, &trimmed, &text) {
             return;
         }
+        super::goal::pause_goal(app, "检测到用户输入");
         let follow_msg = user_agent_message(&trimmed);
         if let Some(ref agent) = app.agent {
             agent.follow_up(follow_msg);
@@ -650,6 +651,7 @@ pub fn handle_follow_up(app: &mut App, text: String) {
         if super::agent::reject_user_prompt(app, &trimmed, &text) {
             return;
         }
+        super::goal::pause_goal(app, "检测到用户输入");
         if let Some(ref agent) = app.agent {
             let mut msgs = agent.take_steering_queue();
             msgs.extend(agent.take_follow_up_queue());

@@ -108,6 +108,7 @@ fn goal_spec(verify: &str, max_iterations: u32, checkpoint_every: u32) -> GoalSp
         max_cost_usd: None,
         max_duration_seconds: 0,
         verify_timeout_seconds: 5,
+        shell_path: None,
     }
     .normalized()
 }

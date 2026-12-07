@@ -594,6 +594,7 @@ pub async fn run_print_mode(
                         && let Some(ref mut supervisor) = goal
                     {
                         let edited_files = coding_state.edited_count();
+                        let activity = coding_state.activity_count();
                         coding_state.reset();
                         let outcome = TurnOutcome {
                             provider_error: error_reported
@@ -604,6 +605,7 @@ pub async fn run_print_mode(
                             user_interrupted: false,
                             system_stopped: system_stop_detected,
                             edited_files,
+                            activity,
                         };
                         let cost = agent_session.session().total_cost();
                         if let Some(action) = supervisor.on_turn_finished(outcome, cost) {
@@ -621,6 +623,7 @@ pub async fn run_print_mode(
                                         &spec.verify_command,
                                         coding_cwd.as_path(),
                                         spec.verify_timeout(),
+                                        spec.shell_path.as_deref(),
                                     )
                                     .await;
                                     match supervisor.on_verification(result, cost) {

@@ -69,7 +69,8 @@ pub(crate) fn handle_goal_command(app: &mut App, result: CommandResult) {
             if let Some(value) = verify_timeout_seconds {
                 limits.verify_timeout_seconds = value;
             }
-            let spec = GoalSpec::from_limits(objective, verify_command, limits);
+            let spec = GoalSpec::from_limits(objective, verify_command, limits)
+                .with_shell_path(app.settings.shell_path.clone());
             start_goal(app, spec);
         }
         CommandResult::GoalStatus => {
@@ -248,11 +249,12 @@ fn spawn_verification(app: &mut App) {
     };
     let command = goal.spec().verify_command.clone();
     let timeout = goal.spec().verify_timeout();
+    let shell_path = goal.spec().shell_path.clone();
     let cwd = app.cwd.clone();
     abort_verification(app);
     let (tx, rx) = tokio::sync::oneshot::channel::<VerifyResult>();
     let handle = tokio::spawn(async move {
-        let result = run_verification(&command, &cwd, timeout).await;
+        let result = run_verification(&command, &cwd, timeout, shell_path.as_deref()).await;
         let _ = tx.send(result);
     });
     app.goal_verify_rx = Some(rx);

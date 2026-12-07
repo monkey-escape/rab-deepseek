@@ -29,6 +29,8 @@ pub struct GoalSpec {
     /// `0` = 不限。
     pub max_duration_seconds: u64,
     pub verify_timeout_seconds: u64,
+    /// 验证命令使用的 shell；与 `bash` 工具保持一致，`None` = 自动探测。
+    pub shell_path: Option<String>,
 }
 
 impl GoalSpec {
@@ -46,8 +48,14 @@ impl GoalSpec {
             max_cost_usd: limits.max_cost_usd,
             max_duration_seconds: limits.max_duration_seconds,
             verify_timeout_seconds: limits.verify_timeout_seconds,
+            shell_path: None,
         }
         .normalized()
+    }
+
+    pub fn with_shell_path(mut self, shell_path: Option<String>) -> Self {
+        self.shell_path = shell_path;
+        self
     }
 
     pub fn normalized(mut self) -> Self {
@@ -145,6 +153,9 @@ pub struct TurnOutcome {
     pub system_stopped: bool,
     /// 本轮修改过的文件数（`CodingTurnState::edited_count`）。
     pub edited_files: usize,
+    /// 本轮除验证外的工具活动数（write/edit/bash），用于避免把
+    /// `sed -i`/`git apply` 等非 write/edit 修改误判为“无进展”。
+    pub activity: usize,
 }
 
 /// 验证命令的一次执行结果。
@@ -230,6 +241,7 @@ pub struct GoalSupervisor {
     last_verify: Option<VerifyResult>,
     no_progress_rounds: u32,
     last_edited_files: usize,
+    last_activity: usize,
 }
 
 impl GoalSupervisor {
@@ -243,6 +255,7 @@ impl GoalSupervisor {
             last_verify: None,
             no_progress_rounds: 0,
             last_edited_files: 0,
+            last_activity: 0,
         }
     }
 
@@ -280,7 +293,7 @@ impl GoalSupervisor {
     pub fn on_turn_finished(
         &mut self,
         outcome: TurnOutcome,
-        _cost_now_usd: f64,
+        cost_now_usd: f64,
     ) -> Option<GoalAction> {
         if self.phase != GoalPhase::Running {
             return None;
@@ -300,8 +313,14 @@ impl GoalSupervisor {
         if outcome.system_stopped {
             return Some(self.stop("系统停止（执行预算/终止），目标已停止。"));
         }
+        // 预算刹车在验证前评估：超限时不再启动可能很长的验证命令。
+        // 若目标其实已经达成，用户可提高预算后重开。
+        if let Some(reason) = self.budget_stop_reason(cost_now_usd) {
+            return Some(self.stop(reason));
+        }
         self.iterations_done = self.iterations_done.saturating_add(1);
         self.last_edited_files = outcome.edited_files;
+        self.last_activity = outcome.activity;
         self.phase = GoalPhase::Verifying;
         Some(GoalAction::Verify)
     }
@@ -324,15 +343,17 @@ impl GoalSupervisor {
             };
         }
 
-        // 无进展：验证失败且本轮没有修改任何文件，连续两轮即停。
-        if self.last_edited_files == 0 {
+        // 无进展：验证失败且本轮既未修改文件、也没有任何工具活动，
+        // 连续两轮即停。bash（sed -i/git apply/cargo fmt 等）算作活动，
+        // 避免把非 write/edit 的合法修改误判为无进展。
+        if self.last_edited_files == 0 && self.last_activity == 0 {
             self.no_progress_rounds = self.no_progress_rounds.saturating_add(1);
         } else {
             self.no_progress_rounds = 0;
         }
         if self.no_progress_rounds >= MAX_NO_PROGRESS_ROUNDS {
             return self.stop(format!(
-                "连续 {} 轮未修改文件且验证失败，目标已停止。",
+                "连续 {} 轮既未修改文件也未执行命令且验证失败，目标已停止。",
                 self.no_progress_rounds
             ));
         }
@@ -430,11 +451,16 @@ impl GoalSupervisor {
             self.spec.max_iterations
         );
         if let Some(result) = &self.last_verify {
-            text.push_str(&format!(
-                "\n最近验证：{}（{}）",
-                result.failure_reason(),
-                format_duration(result.duration)
-            ));
+            let verdict = if result.success {
+                format!("通过（{}）", format_duration(result.duration))
+            } else {
+                format!(
+                    "{}（{}）",
+                    result.failure_reason(),
+                    format_duration(result.duration)
+                )
+            };
+            text.push_str(&format!("\n最近验证：{verdict}"));
         }
         text
     }
@@ -578,6 +604,7 @@ mod tests {
             max_cost_usd: None,
             max_duration_seconds: 0,
             verify_timeout_seconds: DEFAULT_VERIFY_TIMEOUT_SECONDS,
+            shell_path: None,
         }
         .normalized()
     }
@@ -737,6 +764,87 @@ mod tests {
     }
 
     #[test]
+    fn activity_resets_the_no_progress_counter_without_edits() {
+        let mut goal = GoalSupervisor::new(spec(5, 0), 0.0);
+
+        // 第 1 轮完全无进展。
+        assert_eq!(
+            goal.on_turn_finished(TurnOutcome::default(), 0.0),
+            Some(GoalAction::Verify)
+        );
+        assert!(matches!(
+            goal.on_verification(failure(), 0.0),
+            GoalAction::Continue { .. }
+        ));
+
+        // 第 2 轮只执行了非验证命令（如 sed -i），即使没有 write/edit
+        // 也必须重置无进展计数。
+        assert_eq!(
+            goal.on_turn_finished(
+                TurnOutcome {
+                    edited_files: 0,
+                    activity: 1,
+                    ..Default::default()
+                },
+                0.0
+            ),
+            Some(GoalAction::Verify)
+        );
+        assert!(matches!(
+            goal.on_verification(failure(), 0.0),
+            GoalAction::Continue { .. }
+        ));
+
+        // 第 3、4 轮再次无进展；第 4 轮才是连续第 2 轮，应停止。
+        for _ in 0..2 {
+            assert_eq!(
+                goal.on_turn_finished(TurnOutcome::default(), 0.0),
+                Some(GoalAction::Verify)
+            );
+            let action = goal.on_verification(failure(), 0.0);
+            if goal.iterations_done() < 4 {
+                assert!(
+                    matches!(action, GoalAction::Continue { .. }),
+                    "round {} should continue, got {action:?}",
+                    goal.iterations_done()
+                );
+                continue;
+            }
+            assert!(
+                matches!(&action, GoalAction::Stop { reason } if reason.contains("既未修改文件也未执行命令")),
+                "expected no-progress stop, got {action:?}"
+            );
+        }
+    }
+
+    /// 预算刹车在验证前生效：即使验证本来会通过，也不再启动命令。
+    /// 这是 D-22 的有界设计取舍，用户可提高预算后重开。
+    #[test]
+    fn over_budget_stops_without_running_verification() {
+        let mut goal = GoalSupervisor::new(spec(5, 0), 0.0);
+        goal.spec_mut_for_tests().max_cost_usd = Some(0.1);
+        let action = goal
+            .on_turn_finished(
+                TurnOutcome {
+                    edited_files: 1,
+                    activity: 1,
+                    ..Default::default()
+                },
+                1.0,
+            )
+            .expect("budget stop");
+        assert!(
+            matches!(&action, GoalAction::Stop { reason } if reason.contains("费用")),
+            "expected cost stop, got {action:?}"
+        );
+        assert!(goal.phase().is_terminal());
+        assert!(
+            !goal.status_text().contains("最近验证"),
+            "超预算时不应启动验证命令"
+        );
+    }
+
+    #[test]
     fn hard_failures_stop_the_goal() {
         for (outcome, needle) in [
             (
@@ -788,43 +896,42 @@ mod tests {
     }
 
     #[test]
-    fn cost_and_duration_brakes_stop_after_failed_verification() {
+    fn cost_and_duration_brakes_stop_before_verification() {
         let mut goal = GoalSupervisor::new(spec(5, 0), 1.0);
         goal.spec_mut_for_tests().max_cost_usd = Some(0.5);
-        assert_eq!(
-            goal.on_turn_finished(
+        // 超预算时不再启动验证命令，直接停止。
+        let action = goal
+            .on_turn_finished(
                 TurnOutcome {
                     edited_files: 1,
                     ..Default::default()
                 },
                 2.0,
-            ),
-            Some(GoalAction::Verify)
-        );
-        let action = goal.on_verification(failure(), 2.0);
+            )
+            .expect("budget stop");
         assert!(
             matches!(&action, GoalAction::Stop { reason } if reason.contains("费用")),
             "expected cost stop, got {action:?}"
         );
+        assert!(goal.phase().is_terminal());
 
         let mut goal = GoalSupervisor::new(spec(5, 0), 0.0);
         goal.spec_mut_for_tests().max_duration_seconds = 30;
         goal.backdate(Duration::from_secs(31));
-        assert_eq!(
-            goal.on_turn_finished(
+        let action = goal
+            .on_turn_finished(
                 TurnOutcome {
                     edited_files: 1,
                     ..Default::default()
                 },
                 0.0,
-            ),
-            Some(GoalAction::Verify)
-        );
-        let action = goal.on_verification(failure(), 0.0);
+            )
+            .expect("duration stop");
         assert!(
             matches!(&action, GoalAction::Stop { reason } if reason.contains("时长")),
             "expected duration stop, got {action:?}"
         );
+        assert!(goal.phase().is_terminal());
     }
 
     #[test]

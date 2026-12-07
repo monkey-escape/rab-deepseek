@@ -854,10 +854,10 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                 app.status_text = Some("用法：/follow-up <消息>".into());
                 return;
             }
-            super::goal::pause_goal(app, "检测到用户输入");
             if super::agent::reject_user_prompt(app, &text, &follow_up_editor_text(&text)) {
                 return;
             }
+            super::goal::pause_goal(app, "检测到用户输入");
 
             if app.is_streaming {
                 if let Some(ref agent) = app.agent {

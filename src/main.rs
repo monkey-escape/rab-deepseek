@@ -457,11 +457,10 @@ async fn main() -> anyhow::Result<()> {
             if args.goal_checkpoint_every.is_some_and(|value| value != 0) {
                 eprintln!("提示：打印模式忽略 --goal-checkpoint-every（无交互 checkpoint）。");
             }
-            Some(rab::agent::goal::GoalSpec::from_limits(
-                message.clone(),
-                verify,
-                limits,
-            ))
+            Some(
+                rab::agent::goal::GoalSpec::from_limits(message.clone(), verify, limits)
+                    .with_shell_path(settings.shell_path.clone()),
+            )
         } else {
             None
         };

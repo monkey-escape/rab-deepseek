@@ -322,17 +322,30 @@ fn parse_goal_u64(value: &str, flag: &str) -> Result<u64, String> {
         .map_err(|_| format!("参数 {flag} 需要非负整数，收到：{value}"))
 }
 
-/// 按空白切分，支持双引号包裹带空格的参数；仅 `\"` 与 `\\` 是转义，
-/// 其余反斜杠原样保留（验证命令常含 `\.`、`\n` 等正则/printf 序列）。
+/// 按空白切分，支持双引号包裹带空格的参数，以及 `--verify` 值上的单引号。
+/// 双引号内仅 `\"` 与 `\\` 是转义，其余反斜杠原样保留（验证命令常含
+/// `\.`、`\n` 等正则/printf 序列）；单引号只在 `--verify` 的值位置生效，
+/// 目标文本里的撇号（`don't`、`'90s`）一律按字面保留。
 fn tokenize_goal_args(input: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
-    let mut in_quotes = false;
+    let mut quote: Option<char> = None;
+    let mut expect_verify_value = false;
+    let mut verify_seen = false;
+    let mut after_double_dash = false;
     let mut chars = input.chars();
     while let Some(c) = chars.next() {
         match c {
-            '"' => in_quotes = !in_quotes,
-            '\\' if in_quotes => match chars.next() {
+            // 单引号仅在 --verify 的值位置开启引号；目标文本中的撇号保持字面。
+            '\'' if quote.is_none() && (!expect_verify_value || after_double_dash) => {
+                current.push('\'');
+            }
+            '"' | '\'' => match quote {
+                None => quote = Some(c),
+                Some(active) if active == c => quote = None,
+                Some(_) => current.push(c),
+            },
+            '\\' if quote == Some('"') => match chars.next() {
                 Some('"') => current.push('"'),
                 Some('\\') => current.push('\\'),
                 Some(other) => {
@@ -341,16 +354,28 @@ fn tokenize_goal_args(input: &str) -> Result<Vec<String>, String> {
                 }
                 None => current.push('\\'),
             },
-            c if c.is_whitespace() && !in_quotes => {
+            c if c.is_whitespace() && quote.is_none() => {
                 if !current.is_empty() {
-                    tokens.push(std::mem::take(&mut current));
+                    let token = std::mem::take(&mut current);
+                    if !after_double_dash && token == "--verify" && !verify_seen {
+                        verify_seen = true;
+                        expect_verify_value = true;
+                    } else {
+                        if expect_verify_value {
+                            expect_verify_value = false;
+                        }
+                        if token == "--" {
+                            after_double_dash = true;
+                        }
+                    }
+                    tokens.push(token);
                 }
             }
             c => current.push(c),
         }
     }
-    if in_quotes {
-        return Err("引号未闭合".to_string());
+    if let Some(active) = quote {
+        return Err(format!("引号未闭合（{active}）"));
     }
     if !current.is_empty() {
         tokens.push(current);
@@ -766,6 +791,51 @@ mod goal_command_tests {
         };
         assert_eq!(verify_command, "true");
         assert_eq!(objective, "修复 --help 输出");
+    }
+
+    #[test]
+    fn single_quoted_verify_is_supported() {
+        let CommandResult::GoalStart {
+            objective,
+            verify_command,
+            ..
+        } = parse("start --verify 'cargo test --workspace' 修复")
+        else {
+            panic!("expected GoalStart");
+        };
+        assert_eq!(verify_command, "cargo test --workspace");
+        assert_eq!(objective, "修复");
+    }
+
+    #[test]
+    fn apostrophes_inside_objective_are_literal() {
+        let CommandResult::GoalStart {
+            objective,
+            verify_command,
+            ..
+        } = parse("start --verify \"cargo test\" fix the runner's module")
+        else {
+            panic!("expected GoalStart");
+        };
+        assert_eq!(verify_command, "cargo test");
+        assert_eq!(objective, "fix the runner's module");
+    }
+
+    #[test]
+    fn leading_apostrophes_in_objective_are_literal() {
+        for objective in ["修复 the '90s 兼容性", "fix the '90s and it's fine"] {
+            let input = format!("start --verify \"cargo test\" {objective}");
+            let CommandResult::GoalStart {
+                objective: parsed,
+                verify_command,
+                ..
+            } = parse(&input)
+            else {
+                panic!("expected GoalStart for {input}");
+            };
+            assert_eq!(verify_command, "cargo test");
+            assert_eq!(parsed, objective);
+        }
     }
 
     #[test]
