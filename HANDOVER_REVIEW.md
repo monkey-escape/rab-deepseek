@@ -18,7 +18,7 @@
 - `cargo fmt --all`：通过（2026-12-07，PASS7 残余修复）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 668（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、print_mode_overflow 2、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS8 后续处理）
+- `cargo test --workspace`：lib 670（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、print_mode_overflow 2、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS8 后续处理）
 
 ---
 
@@ -202,7 +202,8 @@
 - [x] **P1-27** `prune_orphan_user_message` 重建后 head 落到最后一条保留条目而非失败轮次的前驱：`from_jsonl` 把 head 置为 JSONL 最后一行（`session.rs:937-943`），裁剪没有 seek 回 `branch[user_index - 1]`。场景：主分支对话 → 在早期消息分叉出另一支（其条目先于失败轮次写入）→ 回主分支产生失败轮次 → 裁剪后 head 变成另一支的末条，当前上下文复活废弃分支并丢掉主分支前驱，后续追加（重试 user、模型变更、压缩条目）全部挂错分支。对照 `prune_images` 在 `session.rs:189-194` 写盘前正确 seek。
   方案：保留 `user_index > 0` 时的 `branch[user_index - 1].id`，`from_jsonl` 成功后先 `seek(predecessor)` 再赋值，seek 失败返回 false 保持原会话；补“无关分支在前、失败轮次在后”的回归测试（现有 off-branch 测试只覆盖失败轮次自身后代，末条恰好是正确前驱）。
   残余边界（2026-12-07）：若失败 user 本身就是分支根（`user_index == 0`），且会话里还保留其它根分支，yoagent 没有“把 head 置空”的公开 API；当前实现只能保留最后一条 kept 条目为 head，无法回到空分支。该形态需要 import 或手工多根 JSONL，正常 UI 流程不产生；未修改 yoagent。
-  补充修复（2026-12-07）：`seek` 只修内存 head，重启会按 JSONL 最后一行恢复；现在裁剪时只有在过滤后最后一条 kept 不是前驱（通常是其它分支排在后面）时，才在完整克隆树上向前驱追加 `session/head_anchor` 元数据（不进入 LLM 上下文），再过滤被删条目，使锚点成为最后一行、head 随 append 持久化，且锚点 id 不复用被删 id。线性失败轮次不写锚点，避免重复失败累积；树选择器把隐藏的当前 leaf 解析到最近可见祖先。`prune_anchor_keeps_branch_across_reopen` 覆盖 flush→reopen→继续追加，`prune_linear_turn_needs_no_anchor` 覆盖线性路径。上述多根残余仍存在。
+  补充修复（2026-12-07）：`seek` 只修内存 head，重启会按 JSONL 最后一行恢复；现在裁剪时只有在过滤后最后一条 kept 不是前驱（通常是其它分支排在后面）时，才在完整克隆树上向前驱追加 `session/head_anchor` 元数据（不进入 LLM 上下文），再过滤被删条目，使锚点成为最后一行、head 随 append 持久化，且锚点 id 不复用被删 id。线性失败轮次不写锚点，避免重复失败累积；树选择器把隐藏的当前 leaf 解析到最近可见祖先。`prune_anchor_keeps_branch_across_reopen` 覆盖 flush→reopen→继续追加，`prune_linear_turn_needs_no_anchor` 覆盖线性路径。
+  多根残余已解决（2026-12-07）：失败 user 是分支根（`predecessor = None`）且过滤后仍有其它条目时，在 JSONL 末尾追加一条 `parent_id: null` 的根级 `session/head_anchor`（字段由临时 `yoagent::Session` 序列化后只替换唯一 id）。`from_jsonl` 后当前分支为空、head 为该根锚点，其它根/分支保留且可切换；根锚点不参与 P3-45 的回收，后续子锚点仍可正常回收，不会累积或生成孤儿。若失败回合是唯一根，过滤后为空会话（head=None），下一次 append 自动成为新根。回归测试 `prune_multi_root_failed_root_leaves_an_empty_branch`、`repeated_prune_under_a_root_anchor_keeps_the_empty_branch`、`prune_only_root_clears_the_session`。
 
 ### P2（契约 / 预算 / 一致性）
 
@@ -282,9 +283,9 @@
 
 ### 上轮残余复核（PASS7 当轮记录）
 
-> 下列描述是 PASS7 复核当时的状态；P3-36/38/40/41/42 已在 2026-12-07 的后续修复中关闭（见各条目“已解决”行），只剩 P1-27 多根残余仍存在。
+> 下列描述是 PASS7 复核当时的状态；P3-36/38/40/41/42 与 P1-27 多根残余均已在 2026-12-07 的后续修复中关闭（见各条目“已解决”行）。
 
-- **P1-27 多根残余**：失败 user 为分支根（`user_index == 0`）且另有根分支保留时不写锚点、head 落到他根末尾。行为与已文档化残余一致。补充（2026-12-07）：新增 characterization 测试 `prune_multi_root_residual_moves_head_to_the_other_root`（手工多根 JSONL → 裁剪 → head 落到其它根、无锚点、flush/reopen 保持），钉住当前行为，防止回归时静默改变；残余本身仍不支持。
+- **P1-27 多根残余（已解决，2026-12-07）**：失败 user 为分支根（`user_index == 0`）时，裁剪现在追加根级 `session/head_anchor`，当前分支为空、其它根保留；见 P1-27 条目“多根残余已解决”。回归测试 `prune_multi_root_failed_root_leaves_an_empty_branch`、`repeated_prune_under_a_root_anchor_keeps_the_empty_branch`、`prune_only_root_clears_the_session`。
 - **P3-36**：`keep_recent_tokens` 切点与二次折叠回收量分子仍只算历史 token（分母与事后估算已修）；纯召回开销触发时仍可能判收益不足而跳过，方向保守。已回收为 `[ ]` 并在条目内追加残余行。
 - **P3-38**：`memoryRecallLimit=0` 时 `memory_recall=None`，开关扩展重渲 pinned/索引回退墙钟（`overlays.rs:489`），会话内前缀仍可漂移；召回关闭故不影响双视图分叉原场景。
 - **P3-40**：TUI 路径脚本错误仅一行 eprintln（raw-mode 重绘可覆盖），无 `status_text` 呈现；不可识别返回类型静默放行。
@@ -321,7 +322,7 @@
 - [x] **P3-51**（防御性，正常流程不可达）P3-45 的锚点回收缺少两处防御：① 祖先/后代回溯没有 `visited`（与 P3-46 同类的环形条目防御缺口）；② 若所有祖先锚点都被回收（如导入的根锚点链），`effective` 仍停在将被删除的 id 上，`source.seek(effective)` 在完整克隆上仍成功，于是新锚点挂在待删父节点下，重写后 `from_jsonl` 因未知 parent 失败，`prune_orphan_user_message` 静默返回 false。
   方案：回溯带 visited；回收后若 `remove_ids.contains(effective)`，放弃本轮回收（或直接返回 false 并保留原会话），避免生成孤儿锚点。
   二次复核（2026-12-07，PASS8）：**部分成立/防御性**。① 环不可达：`yoagent::Session::from_jsonl` 要求 parent 已出现（前向引用即报错），`append`/`seek` 也不会造环；② 只有“根节点本身是 `head_anchor`”的导入/手写 JSONL 才能让整条祖先链都被回收——正常裁剪生成的锚点父节点必然是非锚点前驱。保留为低优先防御缺口，不阻塞功能。
-  已关闭（2026-12-07，采用方案 B，不修复）：在 `prune_orphan_user_message` 的回收代码处写明所依赖的 `from_jsonl` 树不变量与“不设 visited/effective 守卫”的理由；不为不可达状态增加分支（与最小改动一致）。
+  已关闭（2026-12-07，采用方案 B，不修复）：在 `prune_orphan_user_message` 的回收代码处写明所依赖的 `from_jsonl` 树不变量与“不设 visited/effective 守卫”的理由。P1-27 修复后新增“根级锚点永不回收”约束，`effective` 始终能走到保留祖先，② 的结构性前提消失；visited 仍依赖合法 JSONL 无环，属防御性缺口。不为不可达状态增加分支（与最小改动一致）。
 
 - [x] **P3-52** P3-36 的两条回归测试硬编码 token 算术（400 字符≈100 token、4000 字符≈1000 token），依赖 `message_tokens = bytes/4`。估算器一旦调整（例如 CJK 感知）测试会误报。
   方案：用 `estimate_entry_tokens` / `message_tokens` 从 fixture 反推 `keep_recent_tokens` 与 overhead 阈值，而不是写死 250/100 与 0.15。
