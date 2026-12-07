@@ -117,5 +117,9 @@
   未做：L-7 可见 steering API；需先固定可见性、去重与每回合上限语义（L-6 Rhai 暴露已于 2026-12-07 完成）。
 
 - [x] **D-22** 有界 Goal Supervisor（对应 L-8）。
-  决策（2026-12-08）：仅显式启动（TUI `/goal start` / print `--goal`）；`--verify` 命令必填，只有退出码 0 才完成，模型自报完成无效；默认 28 轮（上限 50，类似 Reasonix 的轮次刹车），goal 总时长默认 3600s，费用上限可选、默认不设；验证失败且连续 2 轮零编辑即无进展停止；TUI 默认每轮失败后暂停，print 无交互 checkpoint 连续跑；续跑提示是可见、持久化的 `[goal N/M]` user 消息，不使用隐藏 loop context，不改系统提示；goal 状态仅内存，`/new`、会话切换/导入与进程退出即清空。
+  决策（2026-12-08）：仅显式启动（TUI `/goal start` / print `--goal`）；`--verify` 命令必填，只有退出码 0 才完成，模型自报完成无效；默认 28 轮（上限 50，类似 Reasonix 的轮次刹车），goal 总时长默认 3600s，费用上限可选、默认不设；验证失败且连续 2 轮零编辑、零有副作用工具活动即无进展停止（只读 `cat`/`grep`/`git status` 不计活动）；费用/时长刹车在验证前评估——超预算不再启动验证命令，即使验证可能通过也按停止处理，用户可提高预算后重开；TUI 默认每轮失败后暂停，print 无交互 checkpoint 连续跑；续跑提示是可见、持久化的 `[goal N/M]` user 消息，不使用隐藏 loop context，不改系统提示；goal 状态仅内存，`/new`、会话切换/导入与进程退出即清空。
   未采用：无界自动续跑、模型自报完成、goal 状态写入系统提示或隐藏注入、goal 跨进程恢复（v1 不做）、TUI 键位启动（终端事件不可靠，命令更明确）。
+
+- [x] **D-23** 可见 steering（对应 L-7）。
+  决策（2026-12-08）：采用声明式 `Extension::steer_hooks`（Rhai `add_steer_hook`），在用户发起的回合开始运行一次；返回消息通过现有 `agent.steer` 队列注入，TUI 正常展示、`MessageEnd` 持久化为 user 消息，print 随首轮 prompt 写入历史并输出到 stderr。同一回合按 `(source, dedupe_key)` 去重，最多 2 条、每条 1000 字符；空 `dedupe_key` 以文本为键。goal、stop gate、overflow retry、empty-final recovery 等宿主续跑不运行，避免扩展消息改变自驱/恢复语义；v1 不提供回合中途注入，也不新增隐藏注入或系统提示修改。
+  未采用：全局可变 steer 队列/回合中途竞态注入、跨回合全局去重（会阻止状态提醒重复出现）、扩展消息写入系统提示。

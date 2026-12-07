@@ -18,7 +18,7 @@
 - `cargo fmt --all`：通过（2026-12-07，PASS7 残余修复）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 735（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-08，OCR PASS15 修复后）
+- `cargo test --workspace`：lib 754（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-08，PASS16 OCR 修复后）
 - PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
 - PASS13（2026-12-07）：L-4 loop context 注入、L-5 turn 观察钩子与 L-6 Rhai 暴露完成；L-7 可见 steering 评估后暂缓。
 
@@ -536,7 +536,7 @@
 - [x] **L-6** Rhai 暴露：`add_loop_context_hook` / `add_turn_hook`。返回值与预算语义已固定：loop context 处理函数收到 `#{ message_count }`，返回字符串、字符串数组或 `()`，其它类型 fail-open 且每个 hook 只告警一次；预算（8 段/4000 字符、trim、去重）仍由 native `run_loop_context_hooks` 统一执行。turn 处理函数收到 `#{ phase, last_assistant_text, stop_reason }`，返回值忽略；脚本错误同样 fail-open + 每 hook 一次告警。
   验证：`test_rhai_loop_context_and_turn_hooks`（字符串数组返回、空 `()`、turn 观察）、`test_rhai_loop_context_unrecognized_return_warns`（非法返回告警）；`fmt/check/clippy/test --workspace` 全过（lib 701）。
 
-- [ ] **L-7** 可见 steering 注入：当前 loop context 只有隐藏尾部；扩展若要给用户显示“继续/先别改”的消息，还没有公开的 steer API。现有用户输入队列可复用，但需要定义可见性、去重和每回合上限；评估后暂缓，v1 契约建议：append-only 持久化为 user 消息、同 `(source, dedupe_key)` 去重、每回合最多 2 条 / 每条 1000 字符、只在 TurnStart 安全点注入、print 写 stderr。需要具体扩展用例再实现。
+- [x] **L-7** 可见 steering 注入：新增 `Extension::steer_hooks`（Rhai `add_steer_hook`），只在用户发起的回合开始时运行一次；返回的 `SteerMessage` 走现有 `agent.steer` 队列，因此 TUI 正常展示并由 `MessageEnd` 持久化为 user 消息，print 模式随首轮 prompt 写入历史并把文本写到 stderr。宿主续跑（goal/stop gate/overflow retry/empty-final recovery）不运行，避免干扰自驱与恢复。native registry 按 `(source, dedupe_key)` 去重，每回合最多 2 条、每条 1000 字符；Rhai 支持字符串、字符串数组、`#{ dedupe_key, text }` 或混合数组，格式错误 fail-open 并单次告警。验证：`steer_hooks_are_bounded_deduplicated_and_panic_isolated`、`steer_hook_truncates_long_text`、`steer_hooks_run_only_for_user_originated_turns`、`test_rhai_steer_hooks`；`tests/print_mode_steer.rs` 验证 print 会话顺序持久化，`tests/print_mode_steer_overflow.rs` 验证整批裁剪/重发与恢复回合溢出；`fmt/check/clippy/test --workspace` 全过（lib 754）。
 
 ### 开源借鉴结论
 
@@ -600,6 +600,24 @@
   已解决（2026-12-08）：`args::goal_parent_error` 汇总所有 goal 子参数并在缺 `--goal` 时报错；回归测试 `goal_subflags_require_goal_parent`。
 - [x] **P2-49** skill/模板展开路径在暂停 goal 之前提前返回，用户消息被 supervisor 当成 goal 轮次自动验证并续跑。
   已解决（2026-12-08）：展开分支在提交前同样调用 `pause_goal("检测到用户输入")`。
+- [x] **P2-50** `/image paste` 临时文件路径可预测且用 `fs::write`（跟随符号链接、0644、不清理）；共享 /tmp 下可被预创建/符号链接利用。
+  已解决（2026-12-08）：改用 `tempfile::Builder`（随机名、`O_EXCL`、0600）并 `keep()`；新增 `cleanup_temp_images`，在 `/image clear` 与发送成功后删除。`tempfile` 从 dev-dependencies 移到常规依赖；测试断言 0600 与清理行为。
+- [x] **P2-51** `wl-paste` 仅按二进制存在选择，X11 会话或 XWayland 下失败后不回退 `xclip`。
+  已解决（2026-12-08）：Wayland 读取失败且存在 `xclip` 时回退 X11，错误合并报告。
+- [x] **P2-52** 剪贴板工具无超时，`xclip -o` 等卡住会冻结 TUI 输入线程。
+  已解决（2026-12-08）：`run_bounded` 以 20ms 轮询 + 5s deadline，超时 kill 子进程并返回中文错误；测试覆盖超时。
+- [x] **P2-53** 超时只约束 `try_wait` 循环，后续读取线程 `join()` 仍无界：工具 fork 的后代继承管道时可能永久阻塞，违背“剪贴板工具必须有界返回”。
+  已解决（2026-12-08）：读取线程改为 mpsc 汇报，等待 EOF 也加 500ms deadline；超时杀整个进程组让管道关闭。测试 `bounded_runner_does_not_wait_for_orphaned_descendants`（`sleep 5 & printf x`）。
+- [x] **P2-54** TUI 中 Ctrl+Enter 进入 follow-up 流时未暂停 goal：消息被当作目标轮次继续验证并自动续跑。
+  已解决（2026-12-08）：`handle_follow_up` 在流式与排队两个分支都在 `reject_user_prompt` 之后调用 `pause_goal("检测到用户输入")`；Slash `/follow-up` 同步。
+- [x] **P2-55** 无进展刹车只统计 `write`/`edit`，用 `bash`（`sed -i`、`git apply`、`cargo fmt`）完成的合法修改会被当成“未修改文件”，两轮后误停目标。
+  已解决（2026-12-08）：`CodingTurnState` 增加 `activity_count`（write/edit/非验证 bash）；`TurnOutcome.activity` 贯穿 TUI 与 print；无进展条件改为“未编辑且无活动”。测试 `coding_state_counts_non_verification_activity`。
+- [x] **P2-56** 费用/时长刹车在验证之后才评估：预算已超限仍会启动最长 900 秒的验证命令，且验证输出被丢弃。
+  已解决（2026-12-08）：`on_turn_finished` 先检查 `budget_stop_reason` 再进入 `Verifying`；超限直接停止，用户可提高预算后重开。测试 `cost_and_duration_brakes_stop_before_verification`。
+- [x] **P2-57** 验证命令固定 `resolve_shell(None)`，忽略 `settings.shellPath`；用户自定义 shell 在 `bash` 工具生效、在 goal 验证不生效。
+  已解决（2026-12-08）：`GoalSpec.shell_path` 由 TUI 设置与 print 设置传入，`run_verification` 使用 `resolve_shell(shell_path)`。
+- [x] **P2-58** `goal_runner` 用 `child.wait_with_output()` 整体缓冲 stdout/stderr；验证命令输出大量日志时内存无界。
+  已解决（2026-12-08）：stdout/stderr 改为并发增量读取，各自只保留尾部 64 KiB；子进程退出后读取任务最多等 500ms，后代持有管道时 abort，不阻塞目标推进。测试 `keeps_only_the_output_tail`（2000 行输出只保留尾部）。
 
 ### P3（健壮性 / 低风险）
 
@@ -617,12 +635,84 @@
   已解决（2026-12-08）：提示改为“检查是否漏写验证命令或调整参数顺序”。
 - [x] **P3-73** `goal_parent_error` 只在 print 分支执行，交互式 `rab --goal-max-iterations 5` 仍静默忽略。
   已解决（2026-12-08）：校验移到 settings/model 加载之后、两种模式分发之前；`--json` 仍按契约输出错误对象。
+- [x] **P3-74** `/image paste` 的 `Command::output()` 先把整个 stdout 读进内存，32 MB 上限并不约束峰值分配。
+  已解决（2026-12-08）：`run_bounded` 用 `.take(limit + 1)` 并发读取 stdout/stderr，超限即报错；测试 `bounded_runner_reads_and_limits_output`。
+- [x] **P3-75** `read_bounded` 丢弃读取错误（`let _ =`），部分数据 + I/O 错误会被当成完整输出，`run_bytes` 可能接受被截断的图片。
+  已解决（2026-12-08）：返回 `io::Result`，`wait_reader` 将读取失败作为明确错误上报。
+- [x] **P3-76** 剪贴板 `sh -c` 测试与 `goal_runner` 的 shell 测试未按平台门控，非 Unix 平台会编译/运行失败。
+  已解决（2026-12-08）：剪贴板三个 runner 测试加 `#[cfg(unix)]`，`goal_runner` 测试模块改为 `#[cfg(all(test, unix))]`。
+- [x] **P3-77** `/goal` tokenizer 只支持双引号，`--verify 'cargo test'` 会把单引号当成命令的一部分。
+  已解决（2026-12-08）：tokenizer 支持 `"` 与 `'` 两种引号；单引号内不做转义。测试 `single_quoted_verify_is_supported`。
+- [x] **P3-78** `/goal status` 验证通过文案显示 `exit 0`，与中文状态输出不一致。
+  已解决（2026-12-08）：改为 `通过（耗时）`，失败仍显示退出码。
 
 ### OCR 覆盖率备注
 
 - 第一轮 `status=partial`：`builtin` 组 grace round 完成；`goal core`、`UI`、`cli/main` 三组 grace round 未完成，第二轮被预算跳过。上述 10 条来自已完成部分，不代表全部文件已被审查。
 - 第二轮（修复 diff）`status=partial`：`cli/main` 组中断，8/10 项未完成；2 条意见来自已完成部分。
-- 若需要完整覆盖，建议以更大 `--max-tokens-budget`（例如 1.5M）或按分组/文件范围复跑；第一轮 session id 为 `3ecaffbc-207e-4a0a-bba3-460beabc577d`。
+- 第三轮（不设预算，全 range）`status=partial`：36 项中 35 项在 28 秒内因 `LLM completion error: error reading response body: remote end closed connection` 失败（非预算）；`session 75e9c334`。
+- 第四轮（同 session 低并发重试，新建 `session 44275b67`）：36 项中完成 3 项，新增上述 `/image paste` 4 条；其余 33 项仍被 provider 连接重置打断。
+- 第五轮（剪贴板修复 diff，低并发）：`status=complete`，4 个文件，新增 P2-53/P3-75/P3-76，全部修复。
+- 第六轮（定向审查 `0be319c`，不设 token 预算、低并发）：`status=complete`，19 个代码文件，4,251,029 tokens，12m46s。13 条发现中多条是 `2f081d8` 已修复项的重复确认（JoinHandle 取消、skill/模板暂停、溢出/goal 冲突、`--verify` 取值）；新发现已记入 P2-54～P2-58、P3-77/P3-78 并修复。
+- 结论：OCR 覆盖率仍不完整（goal/UI/cli 等大文件组多数未完成）；预算已不是限制，需在网络稳定时以 `--concurrency 1` 分小批（按 commit/目录）复跑。第一轮 session id 为 `3ecaffbc-207e-4a0a-bba3-460beabc577d`。
+
+---
+
+## 第十六轮（2026-12-08，PASS16：L-7 + PASS15 修复复核）
+
+> 对当前工作区 19 个代码文件做全量 OCR（`deepseek-flash`，排除 Markdown/`.zcode`/tests）。首次运行 `status=partial`：5 条意见、12 个文件因 provider TLS 断流失败（6.07M tokens，8m09s，session `24be8e34`）。随后按逻辑组低并发补审：goal core（3 文件，9 条，complete）、goal UI（5 文件，0 条）、extension core（4 文件，0 条）；CLI 与 clipboard 组见覆盖率备注。
+
+### P2（行为 / 契约）
+
+- [x] **P2-59** `/goal` tokenizer 把目标文本中的撇号当引号：`runner's`、`'90s`、`it's` 会静默丢字符或报引号未闭合。
+  已解决（2026-12-08）：单引号只在 `--verify` 的值位置生效，目标文本中的单引号全部按字面保留；`--verify 'cargo test'` 继续可用。CLI 组再次确认了词首撇号（`'90s`）问题，最终实现已覆盖。测试 `apostrophes_inside_objective_are_literal`、`leading_apostrophes_in_objective_are_literal`、`single_quoted_verify_is_supported`。
+- [x] **P2-60** print 溢出重试与可见 steering 冲突：失败回合的 `main, steer1, steer2` 会被逐条 prune，最后只重发 `main`，会话/重发请求出现重复的主请求并丢失 steering。
+  已解决（2026-12-08）：print 跟踪本轮完整 `current_prompts`，溢出时按该批次数逐条裁剪，再整批重发；新增 `tests/print_mode_steer_overflow.rs` 覆盖 413 → 压缩 → 重试。
+- [x] **P2-61** 预算刹车移到验证前，可能把“本轮其实已完成”的目标判为失败（验证本可退出 0）。
+  保留设计（2026-12-08，D-22）：超预算直接停止，不再启动最长 900 秒的验证命令；用户可提高预算后重开。新增 `over_budget_stops_without_running_verification` 明确该取舍。
+- [x] **P2-62** 任意非验证 bash 都算“进展”，只读 `cat`/`grep`/`git status` 会阻止无进展刹车。
+  已解决（2026-12-08）：新增保守的只读命令识别（简单命令；管道/重定向/`find -exec`/`sed -i`/`git apply` 等算活动，未知脚本也算活动）；测试 `read_only_bash_recognizer_is_conservative`。
+- [x] **P2-63** 验证命令正常退出但后代仍持有管道时，`finish_reader` 只 abort 读取任务，不清理进程组，后台进程可继续改工作区。
+  已解决（2026-12-08）：`finish_reader` 返回是否超时；任一流卡住时 `killpg` 清理进程组。测试覆盖超时保留部分输出。
+- [x] **P2-64** `run_verification` future 被取消时，读取任务 `JoinHandle` 只被 drop（detach），可能永久阻塞并泄漏管道/缓冲。
+  已解决（2026-12-08）：引入 `ReaderTask` Drop guard，取消/错误/超时路径都会 abort 两个读取任务。
+- [x] **P2-65** 副作用 bash（`sed -i`/`git apply`）增加 activity 但不失效旧验证结果，回合可能在“已修改但已验证”状态下结束。
+  已解决（2026-12-08）：副作用命令调用 `mark_edit()` 清空验证状态；测试 `side_effecting_bash_invalidates_verification`。
+- [x] **P2-66** print 把合成恢复提示记为 `current_prompts`：该消息不写入会话，恢复回合再溢出时重试会按 1 条裁剪真实主请求，然后只重发合成恢复提示，导致用户回合永久丢失。
+  已解决（2026-12-08）：恢复消息不再覆盖 `current_prompts`，保留上一批已持久化 prompt；新增 `recovery_turn_overflow_keeps_the_persisted_prompt_batch`（长度恢复 → 413 → 压缩 → 重发主请求）。
+- [x] **P2-67** TUI `/image paste` 在主事件循环同步读取剪贴板；Wayland 失败回退 X11 时最多约 20 秒冻结渲染与输入。
+  已解决（2026-12-08）：剪贴板读取/写临时文件移到后台线程，结果通过 `App.pending_image_paste` 在主循环轮询；读取期间重复 paste 直接提示。模型/数量在结果到达时重新校验。
+- [x] **P2-68** `cleanup_temp_images` 按 `/tmp` + `rab-clipboard-` 前缀判断所有权，会误删用户通过 `/image` 添加的同前缀文件。
+  已解决（2026-12-08）：模块维护实际创建的路径集合，清理只删除集合内文件；测试 `cleanup_ignores_user_file_with_clipboard_prefix`。
+
+### P3（健壮性 / 低风险）
+
+- [x] **P3-79** 剪贴板图片超限时，读取端提前关闭管道会让工具因 EPIPE 非零退出，`run_bytes` 先判退出码，导致“图片过大”提示被通用读取失败覆盖。
+  已解决（2026-12-08）：`run_text`/`run_bytes` 先判输出超限再判退出码；注释说明 EPIPE 场景。
+- [x] **P3-80** `killpg` 的 `unsafe` 缺少 `SAFETY` 说明。
+  已解决（2026-12-08）：补充 pid 来源、`setpgid` 独立进程组与 best-effort 清理窗口说明。
+- [x] **P3-81** 剪贴板失败信息直接嵌入最多 64 KiB stderr，可能污染 TUI 状态栏。
+  已解决（2026-12-08）：`failure_message` 截断到 500 字符并加省略号。
+- [x] **P3-82** 无进展停因“未修改文件或执行命令”有歧义（可读成“或执行了命令”）。
+  已解决（2026-12-08）：改为“既未修改文件也未执行命令”。
+- [x] **P3-83** `TurnOutcome.activity` 接入后没有状态机测试，回归可能静默失效。
+  已解决（2026-12-08）：新增 `activity_resets_the_no_progress_counter_without_edits`。
+- [x] **P3-84** goal_runner 每次 8 KiB 读取都用 `Vec::drain` 搬移 64 KiB，热循环写放大。
+  已解决（2026-12-08）：改用 `VecDeque` + `pop_front`，尾部裁剪 O(1)。
+- [x] **P3-85** 64 KiB 捕获裁剪与超时部分输出分支未被测试覆盖。
+  已解决（2026-12-08）：`keeps_only_the_output_tail` 输出约 180 KB；`timeout_kills_the_command` 断言超时前输出被保留。
+- [x] **P3-86** 空 `dedupe_key` 回退到完整原文作为键，超长文本可撑大去重表与返回值（自查发现）。
+  已解决（2026-12-08）：先截断文本再生成键，显式键上限 200 字符；`steer_hook_truncates_long_text` 覆盖。
+
+### OCR 覆盖率备注（PASS16）
+
+- 全量 workspace 审查 `24be8e34`：19 文件、5 条意见、12 文件失败（`EOF` / `tls: bad record MAC`），非预算问题；结论为 partial。
+- 补审 `fa63ded2`（goal core 3 文件）：complete，9 条，对应上述 P2-61～P2-65、P3-82～P3-85。
+- 补审 `489dce1f`（goal UI 5 文件）：complete，0 条。
+- 补审 `ff8d5100`（extension core 4 文件）：complete，0 条。
+- 补审 `c047b1e9`（CLI/main/commands 4 文件）：complete，2 条；其中词首撇号是 P2-59 的再次确认，新增 P2-66（合成恢复提示导致溢出重试丢主请求）。
+- 补审 `0c5bf455`（clipboard 1 文件）：complete，2 条，对应 P2-67/P2-68；P3-79～P3-81 的修复在本次审查中确认。
+- `--resume 24be8e34` 因工作区已变化被拒绝，需新开 review。
 
 ---
 

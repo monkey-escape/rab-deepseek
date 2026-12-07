@@ -374,6 +374,15 @@ The project is a **Cargo workspace** with two crates:
   `()` and see only `message_count`, while turn handlers receive the turn
   context and their return value is ignored. Compaction reserves a fixed
   4100-token bound whenever any loop context hook is installed.
+  Visible steering (`Extension::steer_hooks`, Rhai `add_steer_hook`) runs once
+  at the start of a user-originated turn and injects returned messages through
+  the normal steering queue, so they are displayed and persisted as user
+  messages (append-only). Host continuations (goal, stop gate, overflow retry,
+  empty-final recovery) skip these hooks. Per turn the registry deduplicates by
+  `(source, dedupe_key)` and caps output at 2 messages of 1000 chars; Rhai
+  handlers see `#{ prompt, message_count }` and return strings,
+  `#{ dedupe_key, text }` maps, arrays of either, or `()`. Print mode writes
+  steer text to stderr before the first prompt.
 
 - **Pluggable operations** — every built-in tool (read, write, edit, bash,
   grep, find, ls) delegates filesystem/shell operations through a trait
@@ -416,13 +425,15 @@ The project is a **Cargo workspace** with two crates:
   (cap 50), 1-hour goal budget, 900-second verification timeout, TUI pauses
   for `/goal continue` after every failed verification (`--checkpoint-every 0`
   disables). Hard brakes include iteration/time/cost limits, two consecutive
-  failed rounds without edits, provider errors, context overflow, stationarity
-  stops and user interrupts. TUI uses `/goal start|status|continue|stop`;
-  print mode uses `--goal/--goal-verify` and ignores interactive checkpoints.
-  Continuations are visible, persisted user messages (never hidden loop
-  context); goal state is in-memory only and resets on `/new`, session switches
-  and imports. Verification runs through the shared zsh shell resolver in the
-  workspace cwd with process-group cleanup on timeout.
+  failed rounds without edits or side-effecting tool activity, provider errors,
+  context overflow, stationarity stops and user interrupts. TUI uses
+  `/goal start|status|continue|stop`; print mode uses `--goal/--goal-verify`
+  and ignores interactive checkpoints. Continuations are visible, persisted
+  user messages (never hidden loop context); goal state is in-memory only and
+  resets on `/new`, session switches and imports. Verification runs through the
+  shared zsh shell resolver (honoring `shellPath`) in the workspace cwd with
+  process-group cleanup on timeout; stdout/stderr are drained incrementally and
+  only a bounded tail is retained.
 
 - **Final-answer recovery** — `src/agent/recovery.rs` classifies the last
   assistant message: no visible text/tool call (e.g. DeepSeek reasoning-only)
@@ -1381,7 +1392,10 @@ for details.
 
 - **Image paste in TUI** — clipboard integration differs per platform
   (Linux: wl-paste / xclip). Kitty protocol covers display; `/image paste`
-  reads clipboard bytes through the available tool and queues them like a path.
+  reads clipboard bytes on a background thread (so a stuck clipboard owner
+  cannot freeze the event loop), writes a 0600 temp file, and queues it like
+  a path. The module tracks the temp paths it created and only those are
+  removed on send/clear.
 - **Command deny-list** — decided: this personal fork has no sandbox or permission
   layer; the former destructive-command guard was removed deliberately.
 - **Provider fallback** — if the primary provider fails, should rab retry
