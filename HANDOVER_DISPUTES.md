@@ -29,7 +29,7 @@
   方案 A（推荐）：只向最后一条 user 消息注入召回。前缀天然稳定、请求体积有界，顺带消除时间依赖；代价是模型看不到历史轮次的召回块，需同步 AGENTS。
   方案 B：保留逐条注入，给 `MemoryRecall` 固定 `snapshot_at`，并把召回量计入 `prompt_overhead_tokens` / compaction 阈值。改动更大，跨时间仍可能 `Rewrite`。
   决策记录：2026-12-06 用户选择“暂不做，继续记录”。
-  决策（2026-12-07，采用修正方案）：保留“历史 user 消息逐条重放召回”的既有契约（字面方案 A 只注入最后一条，会让上一轮已注入召回的历史 user 在本轮变回原文，从该消息起前缀缓存失效）。改为：① `MemoryRecall.snapshot_at` 固定会话快照时间，过期/新鲜度按该时间计算；② TUI 快照提升到会话级，agent 重建不刷新，`/new`、导入、会话切换重建；③ 召回块按每条 user 的 token 上界计入 compaction 阈值；④ 索引移除墙钟派生的新鲜度标记。验证：`recall_uses_the_frozen_snapshot_time`（memory/provider）、`recall_overhead_per_user_tracks_config`、`memory_index_has_no_freshness_markers`；`fmt/check/clippy/test --workspace` 全过。
+  决策（2026-12-07，采用修正方案）：保留“历史 user 消息逐条重放召回”的既有契约（字面方案 A 只注入最后一条，会让上一轮已注入召回的历史 user 在本轮变回原文，从该消息起前缀缓存失效）。改为：① `MemoryRecall.snapshot_at` 固定会话快照时间，过期/新鲜度按该时间计算；② TUI 快照提升到会话级，agent 重建不刷新，`/new`、导入、会话切换与 `/reload` 重建；③ 召回块按每条 user 的 token 上界计入 compaction 阈值；④ 索引移除墙钟派生的新鲜度标记。验证：`recall_uses_the_frozen_snapshot_time`（memory/provider）、`recall_overhead_per_user_tracks_config`、`memory_index_has_no_freshness_markers`；`fmt/check/clippy/test --workspace` 全过。
 
 - [x] **D-4** `prune_images` 的保留策略与实现（对应 `P1-8` 第 1–3、5 点）。
   现状：按文件插入顺序保留最新 N 张，不区分当前分支；整体 `serde_json::Value` 化后 join；图片占位符是独立 text 块；`seek(head)` 失败被忽略。
@@ -71,6 +71,10 @@
   已实现（2026-12-06）：新增 `QueueSlot`，注册后立即接管释放；失败路径不再由顺序语句负责。回归测试覆盖取消等待者与路径等价 key；`fmt/check/clippy/test` 全过。
   复核（2026-12-07，PASS4）：`P2-30` 指出取消“等待中的”槽位会删除最新条目，后继以 `prev=None` 与仍在运行的操作并发；修复时需重新评估本决策（per-key mutex 或区分 running/waiting）。
   修订（2026-12-07，改为 per-key mutex）：放弃 `Notify` 链与 `QueueSlot`，改为 `HashMap<String, Weak<tokio::sync::Mutex<()>>>`。每个 key 一个异步互斥锁，等待者持有 `Arc` 排队；future 被 drop 只会退出队列，不会释放运行者的锁。仅在 map 锁内确认 `strong_count == 1` 且 weak 仍指向当前锁时移除条目，避免清理与后继升级竞争。key 规范化不变，接口不变；回归测试 `cancelled_waiter_does_not_admit_the_next_waiter` 覆盖“A 运行、B 取消、C 必须等 A”，`fmt/check/clippy/test` 全过。
+
+- [x] **D-16** Rhai user-prompt 钩子错误契约（对应 `P3-40`）。
+  决策（2026-12-07，fail-open + 可见告警）：脚本错误不阻断用户提示词，保持与工具/stop 钩子“脚本失败不拖垮主流程”的一致方向；但错误不再静默——`tracing::warn!` 之外直接写 stderr，`RAB_LOG` 未设时也能看到。需要 fail-closed 的钩子应显式返回拒绝原因，而不是依赖运行时错误。理由：fail-closed 会让一个有语法/运行时 bug 的扩展冻结所有输入，对个人 agent 代价过高；关键是让失败可见并写进 AGENTS 契约。
+  未采用：错误统一转成 `Some("hook error: …")` 的 fail-closed（会放大脚本 bug 的破坏面），或仅在 `RAB_LOG` 下记录（默认不可见）。
 
 ## 已决策（不采纳）
 

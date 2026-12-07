@@ -44,7 +44,7 @@ Model metadata comes from the official DeepSeek `/models` endpoint and is synced
   compact prefix index, freshness states (`/memory verify`), expiry and audit history.
 - **Image attachments** — PNG/JPEG/GIF/WebP with downscaling, model capability gating,
   and per-message/session retention caps to keep context and session files bounded;
-  `/session prune-images [--keep N] [--dry-run]` clears older image payloads from the session file.
+  `/session prune-images [--keep N] [--dry-run]` clears older image payloads from the current branch of the session file.
 - **Tree-sitter AST tools** — `list_symbols`, `find_definition`, `find_callers`, `get_symbol_body`,
   `find_callees` for 20+ languages.
 - **MCP support** — Model Context Protocol servers via SSE or WebSocket transport.

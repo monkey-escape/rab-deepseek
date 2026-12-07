@@ -351,12 +351,13 @@ The project is a **Cargo workspace** with two crates:
   for before/after tool hooks, the stop gate (`Extension::stop_hooks`), and
   lifecycle hooks (`Extension::user_prompt_hooks` rejects a user turn;
   `Extension::session_end_hooks` fires with `{reason, session_id}` on TUI
-  quit/new/switch and at the end of print mode). Extensions register hooks at
-  startup via `Extension::tool_hooks()` (etc.), `run_before_hooks()` /
-  `run_after_hooks()` invoke them during tool execution, and
-  `register_hooks()` rebuilds all registries on startup and `/reload` (the
-  `/extensions` toggle currently rebuilds tool hooks only — see
-  `HANDOVER_REVIEW.md` P2-33).
+  quit/new/switch and at the end of print mode, including prompt rejection).
+  Extensions register hooks at startup via `Extension::tool_hooks()` (etc.),
+  `run_before_hooks()` / `run_after_hooks()` invoke them during tool execution,
+  and `install_extension_hooks()` rebuilds all registries together on startup,
+  `/reload`, `/new` and the `/extensions` toggle. Native hook panics are
+  isolated per registration; Rhai user-prompt script errors are fail-open with
+  a stderr warning.
 
 - **Pluggable operations** — every built-in tool (read, write, edit, bash,
   grep, find, ls) delegates filesystem/shell operations through a trait
