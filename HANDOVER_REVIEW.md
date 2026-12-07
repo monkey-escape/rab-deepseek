@@ -66,11 +66,13 @@
   已解决（2026-12-07，修正方案）：`MemoryRecall` 增加冻结的 `snapshot_at`，召回/过期判断全部按快照时间（`recall_at` / `is_expired_at` / `freshness_at`）；TUI 把快照提升到 `App.memory_recall`，agent 重建复用，`/new`、导入与会话切换时重建。保留逐条历史重放（字面方案 A 会让历史 user 变回原文，反而击穿前缀缓存）。回归测试 `recall_uses_the_frozen_snapshot_time`（memory + provider 各一条）。
 - [x] **P1-6** 召回注入量不计入 compaction/上下文预算，可能把请求推过窗口。 → `D-3`
   已解决（2026-12-07）：`RecallConfig::overhead_tokens_per_user` 给出单条 user 召回块的最坏 token 上界，`AgentSession::recall_overhead_per_user_tokens` 在压缩阈值中按 user 消息数计入；print 与 TUI 启动/切换会话时设置。回归测试 `recall_overhead_per_user_tracks_config`。
+  PASS5 补充（2026-12-07）：TUI 模型切换后按新上下文窗口刷新该上界（`App::refresh_recall_overhead`），召回快照条目/时间仍冻结，避免历史重放被改写。`memoryRecallMaxChars = 0` 不再视为无界：显式上限关闭后仍受“上下文窗口约 10%（窗口未知时 2400 字符）”约束，使 compaction 预算始终有确定上界；`/reload` 会按新设置重建召回快照（显式前缀重建点）。
 - [x] **P1-7** 启动路径未把有效 `session_dir` 传给 builtin 扩展；`--session-id` 归档压缩静默退化。
   已解决（2026-12-06；main 用 `AgentSession::session_dir()`；`--session-id` 传已解析目录）。
 - [x] **P1-8** `prune_images` 按文件顺序而非当前分支保留图片；dry-run 尺寸估算；文本块未合并。 → `D-1`、`D-4`
   （第 4 点“bytes_after 直接取 bytes_before”经复核不成立。）
   已解决（2026-12-07，按 `D-4` 方案 A）：只统计当前分支（`get_branch`）的图片，其他分支原样保留；占位符优先并入相邻文本块；dry-run 报告与实际写出一致的精确序列化字节数；写盘前先恢复 head，失败则中止。报告文案改为“当前分支发现”。回归测试 `prune_images_only_touches_the_current_branch`、`prune_images_keeps_newest_and_rewrites_file`（含 dry-run 字节一致性）。
+  PASS5 补充（2026-12-07）：相邻 text 块结构异常（`text` 非字符串）时不再直接删除图片块，而是回退为独立占位文本；测试 `placeholder_survives_malformed_neighbor_text`。
 - [x] **P1-9** `/history` 的“继续”提示对跨项目命中不可用。
   已解决（2026-12-06；`SessionHit.path` + 跨目录输出绝对路径；回归测试 `cross_project_hits_use_absolute_path`）。
 - [x] **P1-21** meta 行损坏仍静默新建会话（无备份/告警）。
@@ -171,6 +173,7 @@
 - [x] **P2-29** 溢出重试的重复 user 仍未根治：`464c2d2` 只按文本匹配裁剪 **live Agent** 的消息；失败 user 仍留在会话文件与已重建的聊天区，重试后会话/界面出现两条相同请求。print 模式没有做裁剪，仍直接重发。另：按文本 `rposition` 裁剪时，若失败 user 已被摘要掉而存在更早的同文 prompt，可能连同合法的近期消息一起截掉。
   方案：在压缩前先从会话移除本轮孤儿 user（`prune_orphan_user_message` 需在 compaction 追加 head 之前调用），再压缩/重建/重发一次；print 同样先裁剪或改用重建后的上下文；补“会话回放/聊天区只有一份请求”的测试。
   已解决（2026-12-07；`prune_orphan_user_message` 会跳过尾部 `session/*` 元数据并识别“user + 错误 assistant”失败回合；TUI 与 print 都在压缩前调用并删除按文本 `rposition` 的裁剪。回归测试 `prune_failed_turn_keeps_earlier_same_text_context`、`prune_trailing_user_without_response`、`overflow_recovery_rebuilds_agent_and_keeps_one_user_copy`）。
+  PASS5 补充（2026-12-07）：失败轮次可能已经产生 tool call/result（工具结果把上下文推过窗口后才 413）；裁剪现在从该轮**最后一个 user** 起整轮移除，不再要求 user 紧邻错误 assistant。若该轮上已分叉出子分支，其后代也一并移除，避免重写后出现未知 parent。回归测试 `prune_failed_turn_after_tool_calls`、`prune_failed_turn_removes_off_branch_children`。
 - [x] **P2-30** `file_mutation_queue` 的取消语义仍破坏互斥（本次未改）：A 运行、B 等待、B 被取消后 `QueueSlot::drop` 删除 map 条目，C 以 `prev=None` 立即与 A 并发写同一文件。现有回归测试只在 A 结束后启动 C。
   方案：per-key `Arc<tokio::sync::Mutex<()>>` + weak map；或区分 running/waiting，取消等待者时保留槽位并让后继等待真正的运行者。补“B 取消时 C 启动、A 仍在运行”的测试。
   已解决（2026-12-07；改为 per-key `tokio::sync::Mutex<()>` + `Weak` map，锁 guard 取消安全；仅在 map 锁内确认无 waiter 时清理 weak 条目。回归测试 `cancelled_waiter_does_not_admit_the_next_waiter`：A 持锁、B 取消后 C 必须等 A 释放）。
