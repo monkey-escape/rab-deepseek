@@ -356,9 +356,9 @@ The project is a **Cargo workspace** with two crates:
   `run_before_hooks()` / `run_after_hooks()` invoke them during tool execution,
   and `install_extension_hooks()` rebuilds all registries together on startup,
   `/new`, session switches, `/reload` and the `/extensions` toggle. Native
-  lifecycle-hook panics are isolated per registration (tool before/after and
-  stop-hook panics are not isolated yet, `HANDOVER_REVIEW.md` P3-41); Rhai
-  user-prompt script errors are fail-open with a stderr warning.
+  hook panics (tool before/after, stop gate and lifecycle hooks) are isolated
+  per registration; Rhai user-prompt script errors are fail-open with a stderr
+  warning and a TUI-visible status notice.
 
 - **Pluggable operations** — every built-in tool (read, write, edit, bash,
   grep, find, ls) delegates filesystem/shell operations through a trait
