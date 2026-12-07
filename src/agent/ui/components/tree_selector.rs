@@ -127,14 +127,25 @@ impl TreeSelector {
             on_cancel: None,
         };
         selector.apply_filter();
-        // Start selection on the current leaf, or last entry if not in view
-        if let Some(ref leaf) = selector.current_leaf_id
-            && let Some(idx) = selector.index_of_entry(leaf)
-        {
-            selector.selected_index = idx;
-            selector.adjust_scroll();
-        }
+        selector.select_initial(entries);
         selector
+    }
+
+    /// 初始选中当前 leaf；若它被过滤（如 head 锚点、成本等 bookkeeping 条目），
+    /// 沿 parent 链向上选最近的可见祖先，而不是跳到最旧节点。
+    fn select_initial(&mut self, entries: &[SessionEntry]) {
+        let mut cursor = self.current_leaf_id.clone();
+        while let Some(id) = cursor {
+            if let Some(idx) = self.index_of_entry(&id) {
+                self.selected_index = idx;
+                self.adjust_scroll();
+                return;
+            }
+            cursor = entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| entry.parent_id.clone());
+        }
     }
 
     /// Find the index in `filtered_indices` for a given entry id.
@@ -849,4 +860,33 @@ fn build_label_map(entries: &[SessionEntry]) -> HashMap<String, String> {
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yoagent::types::{AgentMessage, ExtensionMessage, Message};
+
+    /// 当前 leaf 被默认过滤器隐藏时，选最近的可见祖先而不是最旧节点。
+    #[test]
+    fn hidden_current_leaf_selects_nearest_visible_ancestor() {
+        let mut session = yoagent::Session::new();
+        let root = session.append(AgentMessage::Llm(Message::user("hello")));
+        let anchor = session.append(AgentMessage::Extension(ExtensionMessage::new(
+            "session/head_anchor",
+            serde_json::json!({}),
+        )));
+        let selector = TreeSelector::new(session.entries(), Some(anchor), 10);
+        assert_eq!(selector.selected_entry_id().as_deref(), Some(root.as_str()));
+    }
+
+    /// 可见的当前 leaf 仍按原逻辑选中。
+    #[test]
+    fn visible_current_leaf_stays_selected() {
+        let mut session = yoagent::Session::new();
+        session.append(AgentMessage::Llm(Message::user("hello")));
+        let leaf = session.append(AgentMessage::Llm(Message::user("again")));
+        let selector = TreeSelector::new(session.entries(), Some(leaf.clone()), 10);
+        assert_eq!(selector.selected_entry_id().as_deref(), Some(leaf.as_str()));
+    }
 }
