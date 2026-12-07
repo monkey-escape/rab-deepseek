@@ -270,10 +270,20 @@ pub struct MemoryRecall {
 impl MemoryRecall {
     /// 从存储读取 active 记忆并固定为本次会话快照。
     pub fn new(store: &crate::memory::MemoryStore, config: crate::memory::RecallConfig) -> Self {
+        Self::new_at(store, config, chrono::Local::now())
+    }
+
+    /// 以调用方给定的时间建立快照；同一会话的 pinned/index 与召回必须共享
+    /// 这个时间，避免过期边界上两个视图分叉。
+    pub fn new_at(
+        store: &crate::memory::MemoryStore,
+        config: crate::memory::RecallConfig,
+        snapshot_at: chrono::DateTime<chrono::Local>,
+    ) -> Self {
         Self {
-            entries: store.active(),
+            entries: store.active_at(snapshot_at),
             config,
-            snapshot_at: chrono::Local::now(),
+            snapshot_at,
         }
     }
 }
@@ -1381,6 +1391,39 @@ mod tests {
             agent,
             MemoryRecall::new(&store, RecallConfig::default()),
         )
+    }
+
+    #[test]
+    fn memory_recall_new_at_uses_the_caller_snapshot() {
+        use crate::memory::{MemoryMeta, MemoryScope, MemoryStore, RecallConfig};
+        let project = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(project.path(), agent.path());
+        let now = chrono::Local::now();
+        store
+            .upsert_with_meta(
+                MemoryScope::Project,
+                "project.expiring",
+                "部署到 eu-central-1",
+                false,
+                MemoryMeta {
+                    expires_at: Some((now + chrono::Duration::days(1)).to_rfc3339()),
+                    volatility: None,
+                },
+            )
+            .unwrap();
+        let config = RecallConfig::default();
+        assert_eq!(
+            MemoryRecall::new_at(&store, config.clone(), now)
+                .entries
+                .len(),
+            1
+        );
+        assert!(
+            MemoryRecall::new_at(&store, config, now + chrono::Duration::days(2))
+                .entries
+                .is_empty()
+        );
     }
 
     #[test]

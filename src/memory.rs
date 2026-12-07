@@ -277,6 +277,12 @@ impl MemoryStore {
         active_entries(&entries)
     }
 
+    /// 以固定快照时间解析有效记忆，供会话级召回快照使用。
+    pub fn active_at(&self, now: chrono::DateTime<chrono::Local>) -> Vec<MemoryEntry> {
+        let (entries, _) = self.load_all();
+        active_entries_at(&entries, now)
+    }
+
     /// 按 subject_key 新增或更新（写入指定作用域）。
     pub fn upsert(
         &self,
@@ -604,10 +610,21 @@ pub fn age_days(entry: &MemoryEntry) -> Option<i64> {
 }
 
 /// 按冲突规则挑选有效条目：项目覆盖全局，同层取最新，名称兜底排序。
+///
+/// 这是按墙钟过滤的便捷包装；会话内需要稳定视图时使用 [`active_entries_at`]
+/// 固定快照时间。
 pub fn active_entries(entries: &[MemoryEntry]) -> Vec<MemoryEntry> {
+    active_entries_at(entries, chrono::Local::now())
+}
+
+/// 以固定快照时间过滤过期条目并解析冲突。
+pub fn active_entries_at(
+    entries: &[MemoryEntry],
+    now: chrono::DateTime<chrono::Local>,
+) -> Vec<MemoryEntry> {
     let mut best: HashMap<&str, &MemoryEntry> = HashMap::new();
     for entry in entries {
-        if entry.is_expired() {
+        if entry.is_expired_at(now) {
             continue;
         }
         match best.get(entry.subject_key.as_str()) {
@@ -669,8 +686,9 @@ pub struct RecallConfig {
     /// 动态字符预算约束（窗口/10 × 2 字符，窗口未知时用 `DEFAULT_RECALL_MAX_CHARS`）。
     pub max_chars: usize,
     /// 当前模型上下文窗口（token）；0 表示未知。
-    /// 用于推导字符预算（窗口/10 × 2 字符）；按 history 的 bytes/4 估算器
-    /// 换算，纯 CJK 时实际 token 占比可达窗口的约 15%，并非严格的 10%（见 HANDOVER_REVIEW P2-31）。
+    /// 用于推导字符预算（窗口/10 × 2 字符）。该换算按 2 字符/token 设计，
+    /// 纯 CJK 的实际 token 可达窗口约 15%；compaction 开销按 1 token/字符
+    /// 计入这个最坏值，因此不会低估（`overhead_tokens_per_user`）。
     pub context_window_tokens: usize,
 }
 
@@ -691,8 +709,7 @@ impl RecallConfig {
     /// 256 字符，避免小窗口下召回失效。
     /// `max_chars = 0` 不再表示“无界”：显式上限关闭后，窗口派生的字符预算
     /// （窗口未知时 `DEFAULT_RECALL_MAX_CHARS`）仍是硬性字符上限，注入块在
-    /// 字符数上有确定界。注意该换算与 history 的 bytes/4 估算器不一致：
-    /// 纯 CJK 块的实际估算 token 可达计数开销的约 1.5 倍（HANDOVER_REVIEW P2-31）。
+    /// 字符数上有确定界。token 开销见 [`RecallConfig::overhead_tokens_per_user`]。
     pub fn effective_max_chars(&self) -> usize {
         let dynamic = if self.context_window_tokens == 0 {
             DEFAULT_RECALL_MAX_CHARS
@@ -713,16 +730,17 @@ impl RecallConfig {
         self
     }
 
-    /// 单条 user 消息召回块的 token 开销近似估算，用于 compaction/上下文预算。
-    /// 字符与 token 按 2:1 粗算，加上标签与换行开销；`limit = 0` 时为 0。
-    /// 这不是严格上界：history 估算用 bytes/4，纯 CJK 块可达该值的约 1.5 倍
-    /// （HANDOVER_REVIEW P2-31）。
+    /// 单条 user 消息召回块的 token 开销上界，用于 compaction/上下文预算。
+    ///
+    /// history 侧估算器按 `bytes/4` 计 token。UTF-8 每字符最多 4 字节，因此
+    /// `bytes/4 <= 字符数`；召回块总字符数不超过 `effective_max_chars()` 加上
+    /// 标签/条目包装的固定余量，所以“1 token/字符 + 160”是该估算器下的严格上界。
+    /// `limit = 0` 时为 0。
     pub fn overhead_tokens_per_user(&self) -> u64 {
         if self.limit == 0 {
             return 0;
         }
-        let chars = self.effective_max_chars().saturating_add(160);
-        chars.div_ceil(2) as u64
+        self.effective_max_chars().saturating_add(160) as u64
     }
 }
 
@@ -938,11 +956,21 @@ fn dedup_tokens(tokens: Vec<String>) -> Vec<String> {
 /// 渲染 pinned 记忆块；无条目返回 None。`budget_chars` 为 0 表示不限制。
 ///
 /// 输出只依赖条目内容与顺序（不含时间戳），保证同一记忆集合的字节稳定，
-/// 便于 DeepSeek 前缀缓存命中。
+/// 便于 DeepSeek 前缀缓存命中。这是按墙钟过滤的包装；会话内需要与召回
+/// 使用同一快照时调用 [`render_pinned_at`]。
 pub fn render_pinned(entries: &[MemoryEntry], budget_chars: usize) -> Option<String> {
+    render_pinned_at(entries, budget_chars, chrono::Local::now())
+}
+
+/// 以固定快照时间渲染 pinned 记忆块。
+pub fn render_pinned_at(
+    entries: &[MemoryEntry],
+    budget_chars: usize,
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<String> {
     let pinned: Vec<&MemoryEntry> = entries
         .iter()
-        .filter(|e| e.pinned && !e.description.is_empty() && !e.is_expired())
+        .filter(|e| e.pinned && !e.description.is_empty() && !e.is_expired_at(now))
         .collect();
     if pinned.is_empty() {
         return None;
@@ -981,12 +1009,21 @@ pub fn render_pinned(entries: &[MemoryEntry], budget_chars: usize) -> Option<Str
 /// 索引只含名称、subject_key 与截短描述，让模型知道有哪些记忆可按需读取；
 /// 详情由 `memory` 工具提供。输出不含时间戳，保证会话前缀稳定。
 pub fn render_index(entries: &[MemoryEntry], budget_chars: usize) -> Option<String> {
+    render_index_at(entries, budget_chars, chrono::Local::now())
+}
+
+/// 以固定快照时间渲染未固定记忆索引。
+pub fn render_index_at(
+    entries: &[MemoryEntry],
+    budget_chars: usize,
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<String> {
     if budget_chars == 0 {
         return None;
     }
     let candidates: Vec<&MemoryEntry> = entries
         .iter()
-        .filter(|entry| !entry.pinned && !entry.description.is_empty() && !entry.is_expired())
+        .filter(|entry| !entry.pinned && !entry.description.is_empty() && !entry.is_expired_at(now))
         .collect();
     if candidates.is_empty() {
         return None;
@@ -1917,6 +1954,38 @@ mod tests {
         );
     }
 
+    /// P3-38：pinned/索引/active 都提供固定快照版本，同一快照内不再按墙钟分叉。
+    #[test]
+    fn snapshot_views_share_one_expiry_clock() {
+        let (_root, _agent, store) = store();
+        let now = chrono::Local::now();
+        let expires = (now + chrono::Duration::days(1)).to_rfc3339();
+        for (key, pinned) in [("pinned.fact", true), ("recall.fact", false)] {
+            store
+                .upsert_with_meta(
+                    MemoryScope::Project,
+                    key,
+                    "部署到 eu-central-1",
+                    pinned,
+                    MemoryMeta {
+                        expires_at: Some(expires.clone()),
+                        volatility: None,
+                    },
+                )
+                .unwrap();
+        }
+        let (entries, _) = store.load_all();
+        let later = now + chrono::Duration::days(2);
+
+        assert_eq!(active_entries_at(&entries, now).len(), 2);
+        assert!(render_pinned_at(&entries, 0, now).is_some());
+        assert!(render_index_at(&entries, 2000, now).is_some());
+
+        assert!(active_entries_at(&entries, later).is_empty());
+        assert!(render_pinned_at(&entries, 0, later).is_none());
+        assert!(render_index_at(&entries, 2000, later).is_none());
+    }
+
     /// P3-17：前缀索引不渲染墙钟派生的新鲜度标记。
     #[test]
     fn memory_index_has_no_freshness_markers() {
@@ -1953,6 +2022,53 @@ mod tests {
             .overhead_tokens_per_user(),
             0
         );
+    }
+
+    /// P2-31：`overhead_tokens_per_user` 在 history 的 bytes/4 估算器下是严格上界，
+    /// 纯 CJK 召回块也不会超出。
+    #[test]
+    fn recall_overhead_is_a_strict_token_upper_bound() {
+        let (_root, _agent, store) = store();
+        for index in 0..24 {
+            store
+                .upsert(
+                    MemoryScope::Project,
+                    &format!("deploy.region.{index}"),
+                    &format!("部署区域说明{}", "汉".repeat(90)),
+                    false,
+                )
+                .unwrap();
+        }
+        let entries = store.active();
+        let configs = [
+            // 窗口派生预算：1600 字符。
+            RecallConfig {
+                limit: 24,
+                max_chars: 0,
+                context_window_tokens: 8_000,
+            },
+            // 显式小预算。
+            RecallConfig {
+                limit: 24,
+                max_chars: 240,
+                context_window_tokens: 0,
+            },
+        ];
+        for config in configs {
+            let (block, count) = recall_block(&entries, "部署区域", &config).expect("命中");
+            assert!(count > 0);
+            assert!(
+                block.chars().count() <= config.effective_max_chars() + 160,
+                "块字符数必须落在预算余量内"
+            );
+            let message = yoagent::AgentMessage::Llm(yoagent::types::Message::user(block));
+            let tokens = yoagent::context::message_tokens(&message) as u64;
+            assert!(
+                tokens <= config.overhead_tokens_per_user(),
+                "tokens={tokens} overhead={}",
+                config.overhead_tokens_per_user()
+            );
+        }
     }
 
     /// P3-18：过期条目不能靠 verify“变新鲜”，必须先更新内容或过期时间。

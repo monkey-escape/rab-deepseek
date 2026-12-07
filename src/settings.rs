@@ -750,9 +750,13 @@ impl Settings {
         self.memory_recall_limit.unwrap_or(4)
     }
 
-    /// 每轮召回注入的最大字符数（0 表示不限制）。
+    /// 每轮召回注入的字符上限；0 表示不设显式上限（仍受窗口派生预算约束）。
+    /// 防御性钳制到 100k 字符，避免异常配置让召回块与预算计数失控。
     pub fn memory_recall_max_chars(&self) -> usize {
-        self.memory_recall_max_chars.unwrap_or(2400)
+        const MAX_RECALL_MAX_CHARS: usize = 100_000;
+        self.memory_recall_max_chars
+            .unwrap_or(2400)
+            .min(MAX_RECALL_MAX_CHARS)
     }
 
     /// 记忆过期判定天数（默认 90，0 关闭）。

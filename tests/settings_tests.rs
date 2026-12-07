@@ -26,6 +26,16 @@ fn defaults_when_no_config() {
     assert!(!s.verbose);
 }
 
+/// P3-37：异常大的召回字符上限在设置层被钳制。
+#[test]
+fn recall_max_chars_is_clamped() {
+    let tmp = tmp_dir();
+    let global = tmp.join("global.json");
+    write_file(&global, r#"{"memoryRecallMaxChars": 100000000}"#);
+    let s = Settings::load_from(global, &tmp).unwrap();
+    assert_eq!(s.memory_recall_max_chars(), 100_000);
+}
+
 #[test]
 fn project_override_takes_precedence() {
     let tmp = tmp_dir();

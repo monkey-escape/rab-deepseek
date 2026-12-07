@@ -108,12 +108,10 @@ impl Session {
         }
         let meta_line = serde_json::to_string(&self.meta)?;
         let entries_json = self.inner.to_jsonl();
-        let estimated = (meta_line.len() + entries_json.len()) as u64;
-        let bytes_before = path
-            .as_ref()
-            .and_then(|p| fs::metadata(p).ok())
-            .map(|m| m.len())
-            .unwrap_or(estimated);
+        // 与正式清理写盘格式完全一致：meta 行 + 条目行 + 结尾换行。
+        // 已持久化时也不取磁盘大小：dry-run 的基线应是“先 flush 再清理”的
+        // 内存快照，否则未 flush 的条目会让预测与正式运行分叉（P3-44）。
+        let bytes_before = (meta_line.len() + entries_json.len() + 2) as u64;
 
         let mut docs: Vec<serde_json::Value> = Vec::new();
         for (index, line) in entries_json.lines().enumerate() {
@@ -852,7 +850,7 @@ impl Session {
     ///
     /// Returns `true` if a turn was pruned.
     pub fn prune_orphan_user_message(&mut self) -> bool {
-        let user_id = {
+        let (user_id, predecessor_id) = {
             let branch = self.get_branch(None);
             if branch.is_empty() {
                 return false;
@@ -884,7 +882,12 @@ impl Session {
                 .iter()
                 .rposition(|entry| matches!(entry.message, AgentMessage::Llm(Message::User { .. })))
             {
-                Some(user_index) => branch[user_index].id.clone(),
+                Some(user_index) => (
+                    branch[user_index].id.clone(),
+                    user_index
+                        .checked_sub(1)
+                        .map(|index| branch[index].id.clone()),
+                ),
                 None => return false,
             }
         };
@@ -935,8 +938,17 @@ impl Session {
         // 裁剪后可能为空（整段上下文只有这一轮）：from_jsonl("") 返回空会话。
         let new_jsonl = kept.join("\n");
         match yoagent::Session::from_jsonl(&new_jsonl) {
-            Ok(new_inner) => {
+            Ok(mut new_inner) => {
+                // JSONL 的最后一行可能是无关分支；显式回到失败轮次的前驱，
+                // 否则 head 会漂移到废弃分支。
+                if let Some(predecessor) = predecessor_id.as_deref()
+                    && new_inner.seek(predecessor).is_err()
+                {
+                    return false;
+                }
                 self.inner = new_inner;
+                // 条目变少；强制下一次 flush 走全量重写，避免追加偏移错位。
+                self.persisted_meta = None;
                 true
             }
             Err(_) => false,
@@ -1225,17 +1237,14 @@ pub struct SessionContext {
 /// 会话元数据扩展（成本、模型/思考/工具变更、标签）：不进入 LLM 上下文，
 /// 也不代表对话轮次。压缩/树干摘要扩展不在此列。
 fn is_session_metadata(msg: &AgentMessage) -> bool {
+    // 除压缩/树枝摘要外，`session/*` 都是不进入 LLM 上下文的元数据；
+    // 用前缀判断避免新增 kind（如 custom_message）再次漏掉。
     matches!(
         msg,
         AgentMessage::Extension(ext)
-            if matches!(
-                ext.kind.as_str(),
-                KIND_SESSION_COST
-                    | KIND_MODEL_CHANGE
-                    | KIND_THINKING_LEVEL_CHANGE
-                    | KIND_ACTIVE_TOOLS_CHANGE
-                    | KIND_LABEL
-            )
+            if ext.kind.starts_with("session/")
+                && ext.kind.as_str() != KIND_COMPACTION
+                && ext.kind.as_str() != KIND_BRANCH_SUMMARY
     )
 }
 
@@ -1942,6 +1951,8 @@ mod tests {
 
         let dry = s.prune_images(1, true).unwrap();
         assert_eq!((dry.found, dry.kept, dry.removed), (3, 1, 2));
+        // 已 flush 时，dry-run 基线必须等于磁盘字节数（含两个结尾换行）。
+        assert_eq!(dry.bytes_before, before.len() as u64);
         assert_eq!(
             fs::read_to_string(&path)
                 .unwrap()
@@ -1972,6 +1983,20 @@ mod tests {
             })
             .sum();
         assert_eq!(images, 1);
+    }
+
+    /// P3-44：未持久化会话的 dry-run 也必须按写盘格式（含两个换行）估算。
+    #[test]
+    fn prune_images_dry_run_uses_write_format_for_unpersisted_session() {
+        let mut s = Session::in_memory(Path::new("/tmp/test"));
+        s.append_message(user_msg("hello"));
+        s.append_message(asst_msg("hi"));
+        let meta_line = serde_json::to_string(&s.meta).unwrap();
+        let expected = (meta_line.len() + s.inner.to_jsonl().len() + 2) as u64;
+        let report = s.prune_images(0, true).unwrap();
+        assert_eq!(report.removed, 0, "没有图片时只做统计");
+        assert_eq!(report.bytes_before, expected);
+        assert_eq!(report.bytes_after, expected);
     }
 
     #[test]
@@ -2838,6 +2863,63 @@ mod tests {
         assert!(info.contains("Input: 10"), "info={info}");
         assert!(info.contains("Output: 5"), "info={info}");
         assert!(info.contains("Cache Read: 2"), "info={info}");
+    }
+
+    /// 裁剪后 head 必须回到失败轮次的前驱，而不是 JSONL 最后一行（无关分支）。
+    #[test]
+    fn prune_keeps_head_on_the_failed_turn_predecessor() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = Session::in_memory(tmp.path());
+        s.append_message(user_msg("one"));
+        let predecessor = s.append_message(asst_msg("ok"));
+        let root = s.get_entries()[0].id.clone();
+        s.set_leaf_id(&root).unwrap();
+        let unrelated = s.append_message(user_msg("unrelated branch"));
+        s.set_leaf_id(&predecessor).unwrap();
+        let failed = s.append_message(user_msg("failed"));
+        s.append_message(error_msg("context_length_exceeded"));
+
+        assert!(s.prune_orphan_user_message());
+        assert_eq!(s.get_leaf_id().as_deref(), Some(predecessor.as_str()));
+        assert!(s.get_entry(&failed).is_none());
+        assert!(s.get_entry(&unrelated).is_some(), "无关分支应保留");
+        let context = s.build_context().messages;
+        assert_eq!(context.len(), 2);
+        assert_eq!(crate::agent::types::message_text(&context[0]), "one");
+    }
+
+    /// 裁剪后条目变少，必须强制下一次 flush 全量重写而不是按旧偏移追加。
+    #[test]
+    fn prune_invalidates_persisted_state_for_full_rewrite() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("sessions");
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut s = Session::create(&cwd, &dir).unwrap();
+        s.append_message(user_msg("failed prompt"));
+        s.append_message(error_msg("context_length_exceeded"));
+        s.flush(Some(&dir)).unwrap();
+
+        assert!(s.prune_orphan_user_message());
+        assert!(s.persisted_meta.is_none());
+        s.append_message(user_msg("next prompt"));
+        s.flush(Some(&dir)).unwrap();
+        let body = fs::read_to_string(s.session_file().unwrap()).unwrap();
+        assert!(!body.contains("failed prompt"), "body={body}");
+        assert!(body.contains("next prompt"), "body={body}");
+    }
+
+    /// 重命名条目是 session/custom_message，不应阻止失败轮次裁剪。
+    #[test]
+    fn prune_skips_custom_message_metadata() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut s = Session::in_memory(tmp.path());
+        s.append_message(user_msg("failed"));
+        s.append_message(error_msg("context_length_exceeded"));
+        s.append_session_info("renamed session");
+
+        assert!(s.prune_orphan_user_message());
+        assert!(s.build_context().messages.is_empty());
     }
 
     /// 失败轮次上分叉出的子分支也一并移除，避免重写后出现未知 parent。
