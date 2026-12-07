@@ -314,6 +314,8 @@ pub fn show_help_overlay(app: &mut App, tui: &mut TUI) {
 /// extensions are enabled. Called by:
 /// - `/extensions` toggle (extension enablement changed)
 /// - `/reload` handler (files on disk may have changed)
+/// - `/new` (fresh session)
+/// - `switch_to_session` (session switch / import / fork / clone)
 pub fn refresh_agent_config(app: &mut App) {
     fn is_enabled(ext: &dyn Extension, settings: &crate::settings::Settings) -> bool {
         crate::extension::is_extension_enabled(ext, settings)

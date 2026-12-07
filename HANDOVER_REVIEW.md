@@ -18,7 +18,7 @@
 - `cargo fmt --all -- --check`：通过（2026-12-07，PASS6 复核）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 641（+1 ignored 基准）、tui 297、auth 9、cli_smoke 16、commands 13、compaction_archive 1、print_mode_overflow 1、print_mode_session 1、settings 21，全部通过；`bash scripts/check-eol.sh` 通过
+- `cargo test --workspace`：lib 656（+1 ignored 基准）、tui 297、auth 9、cli_smoke 17、commands 13、compaction_archive 1、print_mode_overflow 2、print_mode_session 1、settings 22，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-07 PASS7 复核）
 
 ---
 
@@ -192,7 +192,7 @@
 
 > 复核 `af15be8..f4b5bec` 的 17 个提交（召回冻结/预算、PrefixGuard 指纹化、prune-images 分支化、失败轮次裁剪、摘要成本入账、生命周期钩子、文件队列 mutex 化、会话级快照）。验证基线全过（见顶部）。下列问题为本轮新发现，均待修复后才可勾选。文档修正（2026-12-07）：AGENTS.md 与 `arch.md` 中“最坏上界 / 约 10% / `/reload` 重建快照”等不准确保证已按现状改写并标注对应条目号，`memory.rs`/`hooks.rs` 相关注释同步；代码修复时须删除这些 known-gap 标注。
 >
-> 全部解决（2026-12-07）：17 条均已解决并补回归测试（`prune_*`、`recall_overhead_is_a_strict_token_upper_bound`、`recall_max_chars_is_clamped`、`second_fold_counts_fixed_overhead_in_denominator`、`snapshot_views_share_one_expiry_clock`、`memory_recall_new_at_uses_the_caller_snapshot`、`follow_up_rejection_restores_full_command`、`lifecycle_hook_lifecycle`、`print_prompt_rejection_still_runs_session_end`、`partial_summary_cost_survives_second_segment_failure`、`prune_images_dry_run_uses_write_format_for_unpersisted_session`、`prune_anchor_keeps_branch_across_reopen`、`prune_linear_turn_needs_no_anchor`、`hidden_current_leaf_selects_nearest_visible_ancestor` 等）。P3-42 同时在 print 溢出恢复失败分支把已计费的 summary usage 并入 JSON；P3-38 的启动快照经 `AppConfig.memory_snapshot_at` 传入 TUI，print 则复用 `main` 的 `memory_now`。验证：WSL `/root/rab-target` 下 `cargo fmt/check/clippy/test --workspace --all-targets` 全过（lib 656，全部集成测试通过）。
+> 全部解决（2026-12-07）：初版修复 17 条并补回归测试；PASS7 复核（2026-12-07）确认其中 P3-36/38/40/41/42 仍有残余，已回收为 `[ ]` 并在各条追加残余行，其余 12 条保持 `[x]`。回归测试（`prune_*`、`recall_overhead_is_a_strict_token_upper_bound`、`recall_max_chars_is_clamped`、`second_fold_counts_fixed_overhead_in_denominator`、`snapshot_views_share_one_expiry_clock`、`memory_recall_new_at_uses_the_caller_snapshot`、`follow_up_rejection_restores_full_command`、`lifecycle_hook_lifecycle`、`print_prompt_rejection_still_runs_session_end`、`partial_summary_cost_survives_second_segment_failure`、`prune_images_dry_run_uses_write_format_for_unpersisted_session`、`prune_anchor_keeps_branch_across_reopen`、`prune_linear_turn_needs_no_anchor`、`hidden_current_leaf_selects_nearest_visible_ancestor` 等）。P3-42 同时在 print 溢出恢复失败分支把已计费的 summary usage 并入 JSON；P3-38 的启动快照经 `AppConfig.memory_snapshot_at` 传入 TUI，print 则复用 `main` 的 `memory_now`。验证：WSL `/root/rab-target` 下 `cargo fmt/check/clippy/test --workspace --all-targets` 全过（lib 656，全部集成测试通过）。
 
 ### P1（功能失效 / 数据正确性）
 
@@ -221,24 +221,62 @@
 
 - [x] **P3-35** 模型切换的召回开销按副本计算、写不回实际配置：`refresh_recall_overhead`（`app_impl.rs:675-688`）克隆 config、改窗口、算完丢弃，`App.memory_recall.config.context_window_tokens` 不变，重建 agent 仍克隆旧窗口。窗口不同且预算受窗口约束时（自维护 `models.json`），计数开销与实际注入上限分叉。随附目录两模型同为 1Mi 窗口故未触发。
   方案：同时把新窗口写回 `app.memory_recall.config`（条目/`snapshot_at` 不动）；补窗口变化后两者一致的测试。
-- [x] **P3-36** 压缩的二次折叠门与事后估算仍不计召回开销：阈值已计入，但 `second_fold_reclaims_enough` 的 `tokens_before`/回收量与 `estimated_tokens_after`（`agent_session.rs:758-767,950-960`）都只算持久化消息。纯由召回开销触发的自动压缩可能因“回收比不足”每轮被跳过；报告的压缩后大小低估后续请求 `kept_user × overhead`。`keep_recent_tokens` 切点同理。
+- [ ] **P3-36** 压缩的二次折叠门与事后估算仍不计召回开销：阈值已计入，但 `second_fold_reclaims_enough` 的 `tokens_before`/回收量与 `estimated_tokens_after`（`agent_session.rs:758-767,950-960`）都只算持久化消息。纯由召回开销触发的自动压缩可能因“回收比不足”每轮被跳过；报告的压缩后大小低估后续请求 `kept_user × overhead`。`keep_recent_tokens` 切点同理。
   方案：把 per-user 开销贯穿压缩准备的 token 估算；`estimated_tokens_after` 加上 prompt + 召回开销，与触发侧一致。
+  残余（PASS7 复核，2026-12-07，回收为 `[ ]`）：二次折叠分母与 `estimated_tokens_after` 已修；`keep_recent_tokens` 切点与回收量分子仍只算历史 token，纯召回开销触发时仍可能判收益不足而跳过（方向保守）。
 - [x] **P3-37** `saturating_mul` 被紧随的裸 `+` 抵消：`agent_session.rs:742-743` 乘法饱和后与 `history_tokens` 裸加，异常大配置（未钳制的 `memoryRecallMaxChars`）下 debug 构建 panic、release 回绕成小值使 `should_compact` 永假。`history_tokens` 的 `.sum()` 同形。
   方案：求和链改 `saturating_add`，并在设置层钳制 `memoryRecallMaxChars`。
-- [x] **P3-38** 仍有墙钟过期路径绕过冻结快照：核心召回路径已冻结，但 `render_pinned`/`render_index`（`memory.rs:940,984`）与 `active_entries`（`:607-611`）仍按 `is_expired()` 墙钟过滤；扩展开关走 `refresh_agent_config` 而不刷新快照，pinned/索引可能按墙钟丢条目、召回仍注入，同一会话内两个视图分叉。`MemoryRecall::new` 还在过滤（T1）与取 `snapshot_at`（T2）之间取了两个不同的 now（结果仍稳定，但快照时间并不描述条目快照）；公共 `recall()`/`recall_block()` 墙钟包装层仅供测试，是脚枪。
+- [ ] **P3-38** 仍有墙钟过期路径绕过冻结快照：核心召回路径已冻结，但 `render_pinned`/`render_index`（`memory.rs:940,984`）与 `active_entries`（`:607-611`）仍按 `is_expired()` 墙钟过滤；扩展开关走 `refresh_agent_config` 而不刷新快照，pinned/索引可能按墙钟丢条目、召回仍注入，同一会话内两个视图分叉。`MemoryRecall::new` 还在过滤（T1）与取 `snapshot_at`（T2）之间取了两个不同的 now（结果仍稳定，但快照时间并不描述条目快照）；公共 `recall()`/`recall_block()` 墙钟包装层仅供测试，是脚枪。
   方案：提供 `*_at` 版本（`active_entries_at`、`render_pinned_at`、`render_index_at`），`new` 中先取一次 now 再过滤，废弃或标注非 `_at` 包装层。
+  残余（PASS7 复核，2026-12-07，回收为 `[ ]`）：`*_at` 主路径与启动共享快照已修；`memoryRecallLimit=0` 时无快照时间，开关扩展重渲 pinned/索引回退墙钟，会话内前缀仍可漂移（召回已关，不影响双视图分叉原场景）。
 - [x] **P3-39** `/follow-up` 被拒后只恢复参数不恢复编辑器原文：`command_handlers.rs:793` 传 `&text`（参数）而非整行 `/follow-up <text>`，其他拒绝路径恢复的都是提交前编辑器原文。被拒后编辑器显示裸参数，按 Enter 会以普通 prompt 重新提交（再次触发钩子）而非恢复 follow-up 命令。
   方案：扩展 `CommandResult::FollowUp` 携带原始输入，或在该分支恢复 `format!("/follow-up {text}")`。
-- [x] **P3-40** Rhai user-prompt 钩子脚本错误 fail-open 且默认不可见：`rhai.rs:452-462` 出错时 warn 后放行；`RAB_LOG` 未设时无订阅者、warn 直接丢失。若钩子用于拦截敏感内容进 prompt，脚本运行时错误即静默放行。是否 fail-closed 需定契约（与 stop 钩子现行策略不同类）。
+- [ ] **P3-40** Rhai user-prompt 钩子脚本错误 fail-open 且默认不可见：`rhai.rs:452-462` 出错时 warn 后放行；`RAB_LOG` 未设时无订阅者、warn 直接丢失。若钩子用于拦截敏感内容进 prompt，脚本运行时错误即静默放行。是否 fail-closed 需定契约（与 stop 钩子现行策略不同类）。
   方案（二选一并写进 AGENTS）：错误返回 `Some("hook error: …")` fail-closed；或明确文档化 fail-open 并在 print 模式把错误写入 stderr。建议先决策再实现，必要时移 `HANDOVER_DISPUTES.md`。
-- [x] **P3-41** “SessionEnd 失败被隔离”的注释对 panic 不成立：`hooks.rs:108-122`（含 user-prompt 的 `:92-106`）直接调用钩子无 `catch_unwind`；Rhai 错误被隔离，但原生钩子 panic 会展开：跳过剩余钩子，在 TUI quit 处跳过 `finalize`/`term.stop`（仅靠 panic hook 恢复终端），在 print 处把成功结果变成已发射 JSON 后的 101 退出。
+  残余（PASS7 复核，2026-12-07，回收为 `[ ]`）：已选 fail-open 并文档化、错误写 stderr；TUI 路径无持久呈现（一行 eprintln 可被重绘覆盖），脚本返回不可识别类型时静默放行。
+- [ ] **P3-41** “SessionEnd 失败被隔离”的注释对 panic 不成立：`hooks.rs:108-122`（含 user-prompt 的 `:92-106`）直接调用钩子无 `catch_unwind`；Rhai 错误被隔离，但原生钩子 panic 会展开：跳过剩余钩子，在 TUI quit 处跳过 `finalize`/`term.stop`（仅靠 panic hook 恢复终端），在 print 处把成功结果变成已发射 JSON 后的 101 退出。
   方案：逐钩子 `catch_unwind` + warn 隔离 panic，或修正注释为“仅脚本错误被隔离”。
-- [x] **P3-42** 分段摘要中第二段失败时丢掉第一段已计费成本：`agent_session.rs:820-866` 先把 history 段 usage 累进局部量，prefix 段失败即在 `:860-863` 中止；聚合写入 `session/cost` 只发生在两段都成功后（`:943-947`）。第一段已向 provider 计费，报错退出后会话成本与 print `--json` usage 都少这部分。
+  残余（PASS7 复核，2026-12-07，回收为 `[ ]`）：生命周期钩子已 `catch_unwind`；工具 before/after 与 stop 钩子原生 panic 仍展开。AGENTS/arch 表述已于本次文档修正中收窄为仅生命周期钩子，代码补齐后同步恢复。
+- [ ] **P3-42** 分段摘要中第二段失败时丢掉第一段已计费成本：`agent_session.rs:820-866` 先把 history 段 usage 累进局部量，prefix 段失败即在 `:860-863` 中止；聚合写入 `session/cost` 只发生在两段都成功后（`:943-947`）。第一段已向 provider 计费，报错退出后会话成本与 print `--json` usage 都少这部分。
   方案：每段成功后增量入账，或在中止路径先 flush 已累计 usage/cost。
+  残余（PASS7 复核，2026-12-07，回收为 `[ ]`）：增量入账已修且无双计，print 溢出失败分支已并入 `--json`；主流程后自动压缩失败分支仍只打 stderr、未把第一段 usage 并入 `--json`（会话成本正确，仅 JSON 少报）。
 - [x] **P3-43** 裁剪成功后不失效持久化状态，叠加静默 flush 失败可致盘/内存分叉：`prune_orphan_user_message` 只替换 `inner`（`session.rs:937-943`），不更新 `persisted_entries`/`persisted_meta`。设计依赖下次 flush 因条目变少走全量重写，但 `ensure_flushed` 丢弃错误（`:612-614`）：若该次重写失败、后续追加又把条数补回旧值，`can_append`（`:567-572`）会按旧偏移切片追加，文件保留已裁剪行且缺新行，重载时未知 parent。
   方案：裁剪成功后置 `persisted_meta = None`（如 `recovered_session` 在 `:254-255` 的做法），强制下次 flush 全量重写。
 - [x] **P3-44** dry-run `bytes_before` 与 `bytes_after` 序列化口径不一致：未持久化会话的估算（`session.rs:111-116`）少算写盘格式的两个换行（`:198`），小 2 字节；已持久化时 `bytes_before` 取磁盘、`bytes_after` 取内存序列化构造，模型/思考等级等条目可未 flush（`agent_session.rs:441-445`）且 dry-run 故意不 flush（`session_cmd.rs:49-52`），而正式运行先 flush——dry-run 预测与正式结果基线不同。
   方案：`bytes_before` 与 `bytes_after` 用同一序列化口径（meta + 条目 JSON + 两端换行）从内存计算。
+
+---
+
+## 第六轮（2026-12-07，PASS7 复核）
+
+> 复核 `8bc32d1..ca3ccf8` 的 3 个提交（`4d03a5c` head_anchor 持久化、`8b3aa15` 树选择器可见祖先、`ca3ccf8` 文档对齐）。验证基线全过（lib 656，见顶部）。核心机制（锚点落盘重载恢复分支、树初始选择落到可见祖先）经场景追踪正确；下列为本轮新发现，另上轮 5 项残余本轮未触及相关文件、原样仍在，逐项复核结论一并附后。
+
+### P2（测试有效性）
+
+- [ ] **P2-36** `hidden_current_leaf_selects_nearest_visible_ancestor` 是空转回归测试：fixture 为 root(user) → anchor(leaf)，过滤后仅剩 root，修复前的回退（`selected_index` 保持 0）同样选中 root——把 `8b3aa15` 回退该测试仍会通过，却被 PASS6/HANDOVER 引为 P1-27 补充修复的覆盖。
+  方案：改用可区分的 fixture（祖先位于过滤后 index ≥1，如 root → 可见 A → settings/cost → anchor，期望选 A 而非 root）；或直接断言 `select_initial` 返回 id。
+
+### P3（健壮性 / 一致性）
+
+- [ ] **P3-45** head_anchor 在交错分支失败下仍会累加，与提交标题 “without accumulating anchors” 不符：`session.rs:935-948` 只要 `last_kept_id != predecessor` 就新写锚点，无任何去重/回收（`KIND_HEAD_ANCHOR` 仅创建点与测试）。线性会话 0 个锚点、不间断重试循环恰好 1 个（重试挂在锚点后，前驱即末行），但“裁剪→切到另一分支追加→切回再失败”每轮 +1（锚上锚或同前驱兄弟锚，行永久留在 JSONL 与隐藏树节点）。另：树选择器初始选中可见祖先时直接回车确认会 `set_leaf_id(ancestor)` 把 head 从锚点退回前驱（上下文不变），下一次追加成为锚点的兄弟——这是进入累加循环最易达的 UI 路径。
+  方案：裁剪重写时复用/迁移已有锚点（分支上已有 `head_anchor` 祖先时以其为限、或重写中剔除旧锚点后统一在末尾写新锚点）；补“重复裁剪→失败→裁剪锚点计数”与交错分支场景测试；或在 AGENTS/提交说明中把保证收窄为“线性与紧重试循环不累加”。
+- [ ] **P3-46** `select_initial` 祖先回溯无环路保护（潜在挂死）：`tree_selector.rs:138-148` 沿 `parent_id` 裸循环，同一文件 `flatten_tree` 有 active-path 防环而此处没有。手工构造的环形条目（X↔Y）会让 `TreeSelector::new` 死循环挂住 UI 线程。当前不可达：唯一生产调用方传 yoagent 条目，`from_jsonl` 拒绝重复 id 与未知/前向 parent（顺带排除环）。属一致性防御缺口。
+  方案：回溯带 `visited` 集合或步数上限，与 `flatten_tree` 对齐。
+- [ ] **P3-47** 树选择器过滤/搜索切换不保选择身份（既存，非本轮引入）：`apply_filter`（`tree_selector.rs:269-273`）只对 `selected_index` 做数值钳制。锚点叶初始选中祖先 A（index 10/50）后按 `f` 切到 UserOnly，选区落到第 11 条 user（可能是另一分支），回车即在该处分支；切回 `[全部]` 也不恢复叶选区；搜索打字/退格同理。靠 `render` 高亮可见性兜底。
+  方案：切换过滤模式时按条目 id 重定位（当前 id 不可见则落最近可见祖先，与 `select_initial` 同规则）。
+- [ ] **P3-48** 无可见祖先时回退 `selected_index = 0`（既存）：`select_initial` 回溯耗尽（如锚点挂在 settings 根下、可见条目仅在无关分支）时选第一条 DFS 可见条目，语义任意。无 panic，仅体验问题。
+  方案：无可见祖先时显式以根或空选区表示，并在状态栏提示当前叶不可见。
+- [ ] **P3-49** `overlays.rs:310-316` 调用方注释过时：仍写 `refresh_agent_config` “Called by: `/extensions` toggle, `/reload`”，遗漏 `/new` 与 `switch_to_session` 两个真实调用方，与 `ca3ccf8` 修正后的 AGENTS/arch 表述矛盾。
+  方案：注释补全调用方清单（或改为指向 `install_extension_hooks` 的共同重建点说明）。
+
+### 上轮残余复核（本轮未触及相关文件，仍存在）
+
+- **P1-27 多根残余**：失败 user 为分支根（`user_index == 0`）且另有根分支保留时不写锚点、head 落到他根末尾。行为与已文档化残余一致，但仍无测试钉住当前行为，建议补一条 characterization 测试防回归时静默改变。
+- **P3-36**：`keep_recent_tokens` 切点与二次折叠回收量分子仍只算历史 token（分母与事后估算已修）；纯召回开销触发时仍可能判收益不足而跳过，方向保守。已回收为 `[ ]` 并在条目内追加残余行。
+- **P3-38**：`memoryRecallLimit=0` 时 `memory_recall=None`，开关扩展重渲 pinned/索引回退墙钟（`overlays.rs:489`），会话内前缀仍可漂移；召回关闭故不影响双视图分叉原场景。
+- **P3-40**：TUI 路径脚本错误仅一行 eprintln（raw-mode 重绘可覆盖），无 `status_text` 呈现；不可识别返回类型静默放行。
+- **P3-41**：`catch_unwind` 只覆盖 user-prompt/session-end 生命周期钩子；工具 before/after（`run_before_hooks`/`run_after_hooks` 与 `types.rs` 包装器直调）与 stop 钩子的原生 panic 仍展开。AGENTS/arch 的 “Native hook panics are isolated per registration” 对这两类过宽，应收窄表述或补齐隔离。
+- **P3-42**：print 主流程后自动压缩失败分支只打 stderr，不把已落账第一段 summary usage 并入 `--json`（溢出恢复分支已修）；会话成本正确、仅 JSON 少报。
 
 ---
 
