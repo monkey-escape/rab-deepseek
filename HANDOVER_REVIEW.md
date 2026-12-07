@@ -264,7 +264,7 @@
 
 ### P3（健壮性 / 一致性）
 
-- [ ] **P3-45** head_anchor 在交错分支失败下仍会累加，与提交标题 “without accumulating anchors” 不符：`session.rs:935-948` 只要 `last_kept_id != predecessor` 就新写锚点，无任何去重/回收（`KIND_HEAD_ANCHOR` 仅创建点与测试）。线性会话 0 个锚点、不间断重试循环恰好 1 个（重试挂在锚点后，前驱即末行），但“裁剪→切到另一分支追加→切回再失败”每轮 +1（锚上锚或同前驱兄弟锚，行永久留在 JSONL 与隐藏树节点）。另：树选择器初始选中可见祖先时直接回车确认会 `set_leaf_id(ancestor)` 把 head 从锚点退回前驱（上下文不变），下一次追加成为锚点的兄弟——这是进入累加循环最易达的 UI 路径。
+- [x] **P3-45** head_anchor 在交错分支失败下仍会累加，与提交标题 “without accumulating anchors” 不符：`session.rs:935-948` 只要 `last_kept_id != predecessor` 就新写锚点，无任何去重/回收（`KIND_HEAD_ANCHOR` 仅创建点与测试）。线性会话 0 个锚点、不间断重试循环恰好 1 个（重试挂在锚点后，前驱即末行），但“裁剪→切到另一分支追加→切回再失败”每轮 +1（锚上锚或同前驱兄弟锚，行永久留在 JSONL 与隐藏树节点）。另：树选择器初始选中可见祖先时直接回车确认会 `set_leaf_id(ancestor)` 把 head 从锚点退回前驱（上下文不变），下一次追加成为锚点的兄弟——这是进入累加循环最易达的 UI 路径。
   方案：裁剪重写时复用/迁移已有锚点（分支上已有 `head_anchor` 祖先时以其为限、或重写中剔除旧锚点后统一在末尾写新锚点）；补“重复裁剪→失败→裁剪锚点计数”与交错分支场景测试；或在 AGENTS/提交说明中把保证收窄为“线性与紧重试循环不累加”。
   已解决（2026-12-07）：写新锚点前先收集当前分支上的旧锚点，用不动点回收“已无保留后代”的锚点（仍被其它分支引用的保留），新锚点挂到回收后最近的保留祖先；上下文不变、锚点数量随分支数而非失败次数增长。回归测试 `repeated_prune_reclaims_superseded_head_anchors`（3 轮交错分支后仍 1 个锚点）、`prune_keeps_anchor_referenced_by_other_branch`（被引用锚点保留、被取代锚点回收，数量保持 2）；原有 `prune_anchor_keeps_branch_across_reopen` / `prune_linear_turn_needs_no_anchor` 继续通过。AGENTS 锚点条目已同步。
 - [x] **P3-46** `select_initial` 祖先回溯无环路保护（潜在挂死）：`tree_selector.rs:138-148` 沿 `parent_id` 裸循环，同一文件 `flatten_tree` 有 active-path 防环而此处没有。手工构造的环形条目（X↔Y）会让 `TreeSelector::new` 死循环挂住 UI 线程。当前不可达：唯一生产调用方传 yoagent 条目，`from_jsonl` 拒绝重复 id 与未知/前向 parent（顺带排除环）。属一致性防御缺口。
@@ -306,17 +306,21 @@
 - [ ] **P2-38** 被 `catch_unwind` 隔离的钩子 panic 仍会触发 TUI 的 panic hook，终端被复位后主循环继续运行。
   证据：`main.rs` 无条件调用 `tui::terminal::install_panic_hook()`，其 hook 在任何 panic 时先执行 `restore_terminal_best_effort()`（关闭 kitty 协议 / bracketed paste、显示光标、`disable_raw_mode`）；而 `enable_raw_mode` 只在终端启动时调用一次。原生钩子 panic 虽被 P3-41 捕获，但终端已回到 cooked 模式，后续输入/渲染会退化；默认 hook 还会把 panic 信息写进 raw-mode 画面。
   方案（二选一）：① 在 `rab_tui` 增加线程局部“抑制 panic 输出/终端复位”守卫，钩子调用期间启用，捕获后把 panic payload 写入钩子告警队列；② 在 `ProcessTerminal` 记录“已被 panic hook 复位”标志，下次 draw 前重新启用 raw mode 并重发 kitty/paste 初始化。补一条 TUI 侧测试或至少手动回归说明。
+  二次复核（2026-12-07，PASS8）：**成立**。`restore_terminal_best_effort` 用 `TERMINAL_ACTIVE.swap(false)` 保证只复位一次，但 `ProcessTerminal::start`（唯一重新 `enable_raw_mode` 的地方）只在 TUI 启动（`app_impl.rs:912`）和外部编辑器恢复（`handlers.rs:570`）调用；普通回合中钩子 panic 被捕获后没有任何代码重新 `start`，输入线程仍在 cooked 模式下读取。默认 panic hook 还会在 raw-mode 画面上打印 panic。
 
 ### P3（健壮性 / 测试质量）
 
 - [ ] **P3-50** P3-48 的“当前叶不可见”提示在过滤/搜索后失效：`apply_filter` 与 `move_up`/`move_down` 无条件清 `hidden_leaf_without_ancestor`，而 `page_up`/`page_down` 不清；输入搜索字符或切过滤会隐藏提示，翻页又保留提示，状态不一致。
   方案：过滤结束后用不修改选区的 `has_visible_ancestor(leaf)` 重新计算该标志（与 `select_entry_or_ancestor` 共用回溯、带 visited），只在选区移动时清除。
+  二次复核（2026-12-07，PASS8）：**成立**。`apply_filter`、`move_up`、`move_down` 都清标志，`page_up`/`page_down` 不清；因此搜索/切过滤后提示消失（即使叶仍不可见且无可见祖先），而翻页后提示又保留，甚至仍显示“已选中第一条”。属提示状态与实际选区不一致的低优先体验问题。
 
-- [ ] **P3-51** P3-45 的锚点回收缺少两处防御：① 祖先/后代回溯没有 `visited`（与 P3-46 同类的环形条目防御缺口）；② 若所有祖先锚点都被回收（如导入的根锚点链），`effective` 仍停在将被删除的 id 上，`source.seek(effective)` 在完整克隆上仍成功，于是新锚点挂在待删父节点下，重写后 `from_jsonl` 因未知 parent 失败，`prune_orphan_user_message` 静默返回 false。正常 UI 流程不可达，但与 P3-46 同类。
+- [ ] **P3-51**（防御性，正常流程不可达）P3-45 的锚点回收缺少两处防御：① 祖先/后代回溯没有 `visited`（与 P3-46 同类的环形条目防御缺口）；② 若所有祖先锚点都被回收（如导入的根锚点链），`effective` 仍停在将被删除的 id 上，`source.seek(effective)` 在完整克隆上仍成功，于是新锚点挂在待删父节点下，重写后 `from_jsonl` 因未知 parent 失败，`prune_orphan_user_message` 静默返回 false。
   方案：回溯带 visited；回收后若 `remove_ids.contains(effective)`，放弃本轮回收（或直接返回 false 并保留原会话），避免生成孤儿锚点。
+  二次复核（2026-12-07，PASS8）：**部分成立/防御性**。① 环不可达：`yoagent::Session::from_jsonl` 要求 parent 已出现（前向引用即报错），`append`/`seek` 也不会造环；② 只有“根节点本身是 `head_anchor`”的导入/手写 JSONL 才能让整条祖先链都被回收——正常裁剪生成的锚点父节点必然是非锚点前驱。保留为低优先防御缺口，不阻塞功能。
 
-- [ ] **P3-52** P3-36 的两条回归测试硬编码 token 算术（400 字符≈100 token、4000 字符≈1000 token），依赖 `message_tokens = bytes/4`。估算器一旦调整（例如 CJK 感知）测试会误报。
+- [x] **P3-52** P3-36 的两条回归测试硬编码 token 算术（400 字符≈100 token、4000 字符≈1000 token），依赖 `message_tokens = bytes/4`。估算器一旦调整（例如 CJK 感知）测试会误报。
   方案：用 `estimate_entry_tokens` / `message_tokens` 从 fixture 反推 `keep_recent_tokens` 与 overhead 阈值，而不是写死 250/100 与 0.15。
+  二次复核（2026-12-07，PASS8）：**不成立（不作为缺陷）** → `D-17`。fixture 全是 ASCII、估算器确定性；`message_tokens` 实际为 bytes/4 + 4，阈值仍成立（104/208/312 与 1004/2004）；bytes/4 是 AGENTS 明确的历史估算口径，估算器变更属于契约变更，相关测试本就需要同步复核。若将来确实要降低耦合，可再从 `estimate_entry_tokens` 反推阈值，属可选重构。
 
 ---
 

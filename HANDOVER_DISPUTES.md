@@ -76,6 +76,11 @@
   决策（2026-12-07，fail-open + 可见告警）：脚本错误不阻断用户提示词，保持与工具/stop 钩子“脚本失败不拖垮主流程”的一致方向；但错误不再静默——`tracing::warn!` 之外直接写 stderr，`RAB_LOG` 未设时也能看到。需要 fail-closed 的钩子应显式返回拒绝原因，而不是依赖运行时错误。理由：fail-closed 会让一个有语法/运行时 bug 的扩展冻结所有输入，对个人 agent 代价过高；关键是让失败可见并写进 AGENTS 契约。
   未采用：错误统一转成 `Some("hook error: …")` 的 fail-closed（会放大脚本 bug 的破坏面），或仅在 `RAB_LOG` 下记录（默认不可见）。
 
+## 已核实（PASS8 补充）
+
+- [x] **D-17** `P3-52`“P3-36 测试硬编码 token 算术会成为误报源”不成立（不作为缺陷）。
+  证据：两条测试的 fixture 均为 ASCII，`yoagent::context::message_tokens` 对 user 文本按 `bytes/4 + 4` 计算，结果确定；实际阈值 104/208/312 与 1004/2004 仍满足断言。AGENTS 已把 `bytes/4` 写成历史估算的明确口径，估算器变更属于契约变更，相关测试需要同步复核而不是被视作误报。保留可选重构：用 `estimate_entry_tokens` 反推阈值，降低耦合，但不阻塞。
+
 ## 已决策（不采纳）
 
 - [x] **D-9** 全屏 / 鼠标 / 滚动条 / ratatui 替换。
