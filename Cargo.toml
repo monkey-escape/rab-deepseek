@@ -22,9 +22,6 @@ path = "src/lib.rs"
 name = "rab"
 path = "src/main.rs"
 
-[dev-dependencies]
-tempfile = "3"
-
 [features]
 default = ["tree-sitter"]
 tree-sitter = [
@@ -78,6 +75,7 @@ dom_smoothie = "0.20.0"
 encoding_rs = "0.8.44"
 htmd = "0.7.0"
 tokio-util = "0.7"
+tempfile = "3"
 yoagent = "0.14.0"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "stream", "rustls", "socks", "form", "blocking"] }
 reqwest-eventsource = { package = "kameleoon-reqwest-eventsource", version = "0.6" }

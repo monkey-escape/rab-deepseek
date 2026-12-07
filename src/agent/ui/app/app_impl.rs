@@ -204,6 +204,9 @@ pub struct App {
     /// Pending command result that needs TUI access (overlays etc.).
     pub pending_command_result: Option<CommandResult>,
 
+    /// 后台剪贴板读取结果；结果到达后在主循环中登记为待发送图片。
+    pub pending_image_paste: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+
     /// Overlay result signal — set by overlay callbacks, checked by main loop.
     pub overlay_result_signal: Rc<RefCell<Option<OverlayResult>>>,
 
@@ -598,6 +601,7 @@ impl App {
             } else {
                 None
             },
+            pending_image_paste: None,
             overlay_result_signal: Rc::new(RefCell::new(None)),
             pending_scoped_ids: Rc::new(RefCell::new(None)),
             pending_settings_change: Rc::new(RefCell::new(None)),
@@ -1407,6 +1411,23 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
         // Goal supervisor：所有其它续跑/压缩都处理完之后，验证或提交下一轮。
         if super::goal::handle_goal_step(&mut app) {
             dirty = true;
+        }
+
+        // 后台剪贴板读取结果（不阻塞主循环）。
+        if let Some(paste_result) = app.pending_image_paste.as_ref().map(|rx| rx.try_recv()) {
+            match paste_result {
+                Ok(result) => {
+                    app.pending_image_paste = None;
+                    super::command_handlers::finish_clipboard_paste(&mut app, result);
+                    dirty = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    app.pending_image_paste = None;
+                    show_status(&mut app, "剪贴板读取线程异常退出。".to_string());
+                    dirty = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
 
         // Handle pending command results that need TUI access

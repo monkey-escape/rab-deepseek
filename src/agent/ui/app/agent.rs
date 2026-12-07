@@ -404,6 +404,8 @@ pub async fn start_agent_loop(
                     show_status(app, msg);
                     return;
                 }
+                // 已加载进内存；剪贴板临时文件可以删除了。
+                crate::util::clipboard_image::cleanup_temp_images(&app.pending_images);
                 app.pending_images.clear();
                 for image in &loaded {
                     for hint in &image.hints {

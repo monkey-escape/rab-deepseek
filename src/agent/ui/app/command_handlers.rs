@@ -49,6 +49,7 @@ fn handle_image_command(app: &mut App, args: &str) {
     }
 
     if args.eq_ignore_ascii_case("clear") {
+        crate::util::clipboard_image::cleanup_temp_images(&app.pending_images);
         app.pending_images.clear();
         show_status(app, "已清空待发送图片。".to_string());
         return;
@@ -74,22 +75,21 @@ fn handle_image_command(app: &mut App, args: &str) {
     }
 
     if args.eq_ignore_ascii_case("paste") {
-        match crate::util::clipboard_image::read_clipboard_image().and_then(|image| {
-            crate::util::clipboard_image::write_temp_image(&image.bytes, image.mime)
-        }) {
-            Ok(path) => {
-                app.pending_images.push(path.clone());
-                show_status(
-                    app,
-                    format!(
-                        "已从剪贴板附加图片（{}）：{}",
-                        app.pending_images.len(),
-                        path.display()
-                    ),
-                );
-            }
-            Err(message) => show_status(app, message),
+        if app.pending_image_paste.is_some() {
+            show_status(app, "正在读取剪贴板图片，请稍候…".to_string());
+            return;
         }
+        // 剪贴板工具可能卡住数秒；放到后台线程读取，主循环只轮询结果，
+        // 避免阻塞渲染与键盘输入。
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = crate::util::clipboard_image::read_clipboard_image().and_then(|image| {
+                crate::util::clipboard_image::write_temp_image(&image.bytes, image.mime)
+            });
+            let _ = tx.send(result);
+        });
+        app.pending_image_paste = Some(rx);
+        show_status(app, "正在读取剪贴板图片…".to_string());
         return;
     }
 
@@ -181,6 +181,43 @@ pub fn handle_slash_command(app: &mut App, input: &str) {
         cmd_name,
         available.join(", ")
     ));
+}
+
+/// 处理后台剪贴板读取结果；模型/数量在读取期间可能已变化，需重新校验。
+pub(super) fn finish_clipboard_paste(app: &mut App, result: Result<PathBuf, String>) {
+    match result {
+        Ok(path) => {
+            if !app.model_supports_images() {
+                crate::util::clipboard_image::cleanup_temp_images(std::slice::from_ref(&path));
+                show_status(
+                    app,
+                    format!(
+                        "当前模型 {} 不支持图片输入，请先切换到支持图片的模型（如 deepseek-flash）。",
+                        app.model
+                    ),
+                );
+                return;
+            }
+            if app.pending_images.len() >= MAX_PENDING_IMAGES {
+                crate::util::clipboard_image::cleanup_temp_images(std::slice::from_ref(&path));
+                show_status(
+                    app,
+                    format!("单条消息最多附加 {MAX_PENDING_IMAGES} 张图片。"),
+                );
+                return;
+            }
+            app.pending_images.push(path.clone());
+            show_status(
+                app,
+                format!(
+                    "已从剪贴板附加图片（{}）：{}",
+                    app.pending_images.len(),
+                    path.display()
+                ),
+            );
+        }
+        Err(message) => show_status(app, message),
+    }
 }
 
 /// Handle a CommandResult from a slash command.
