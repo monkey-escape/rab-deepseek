@@ -49,18 +49,60 @@ struct PrefixObservation {
     tool_count: usize,
 }
 
+/// Compact per-message fingerprint kept between requests. Storing hashes,
+/// roles and byte counts (instead of cloned `serde_json::Value`s) keeps the
+/// cache diagnostic from retaining a full copy of an image-heavy context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrefixMessage {
+    hash: [u8; 32],
+    role: Option<String>,
+    bytes: usize,
+}
+
+/// Streams serialized JSON into SHA-256 while counting bytes, so prefix
+/// diagnostics never allocate a second copy of an 8 KiB message body.
+struct HashingWriter {
+    hasher: Sha256,
+    bytes: usize,
+}
+
+impl HashingWriter {
+    fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    fn finish(self) -> ([u8; 32], usize) {
+        (self.hasher.finalize().into(), self.bytes)
+    }
+}
+
+impl std::io::Write for HashingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(buf);
+        self.bytes += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Tracks request prefixes (`messages` + `tools`) across calls on one
 /// provider instance and classifies each new prefix. Comparison is
-/// structural (whole message values, in order) rather than string-prefix
-/// based: appending a message changes the serialized array's closing
-/// bracket, so a naive `starts_with` on JSON text would misfire on every
-/// tool-loop step. A changed earlier message, changed tools, or a shrunk
-/// never-seen history is a `Rewrite`. Seen-hash set is bounded (cleared
-/// wholesale at 64 entries) to cap memory.
+/// structural (per-message fingerprints, in order) rather than string-prefix
+/// based: appending a message changes the serialized array's closing bracket,
+/// so a naive `starts_with` on JSON text would misfire on every tool-loop
+/// step. A changed earlier message, changed tools, or a shrunk never-seen
+/// history is a `Rewrite`. Seen-hash set is bounded (cleared wholesale at 64
+/// entries) to cap memory.
 #[derive(Debug, Default)]
 struct PrefixGuard {
-    last_messages: Option<Vec<serde_json::Value>>,
-    last_tools: Option<String>,
+    last_messages: Option<Vec<PrefixMessage>>,
+    last_tools_hash: Option<[u8; 32]>,
     seen_hashes: HashSet<[u8; 32]>,
 }
 
@@ -79,23 +121,40 @@ impl PrefixGuard {
         messages: &[serde_json::Value],
         tools: &serde_json::Value,
     ) -> PrefixObservation {
-        let tools_canon = serde_json::to_string(tools).unwrap_or_default();
-        let messages_canon = serde_json::to_string(messages).unwrap_or_default();
+        let mut tools_writer = HashingWriter::new();
+        let _ = serde_json::to_writer(&mut tools_writer, tools);
+        let (tools_hash, _) = tools_writer.finish();
+
+        let mut fingerprints = Vec::with_capacity(messages.len());
+        let mut message_bytes = 0usize;
         let mut hasher = Sha256::new();
-        hasher.update(tools_canon.as_bytes());
-        hasher.update(b"\n");
-        hasher.update(messages_canon.as_bytes());
+        hasher.update(tools_hash);
+        for message in messages {
+            let mut writer = HashingWriter::new();
+            let _ = serde_json::to_writer(&mut writer, message);
+            let (hash, bytes) = writer.finish();
+            message_bytes += bytes;
+            hasher.update(hash);
+            fingerprints.push(PrefixMessage {
+                hash,
+                role: message
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+                bytes,
+            });
+        }
         let hash: [u8; 32] = hasher.finalize().into();
 
-        let tools_changed = self.last_tools.as_deref() != Some(tools_canon.as_str());
+        let tools_changed = self.last_tools_hash != Some(tools_hash);
         let tools_unchanged = !tools_changed;
         let outcome = match &self.last_messages {
             None => PrefixOutcome::First,
-            Some(last) if tools_unchanged && messages == last.as_slice() => PrefixOutcome::Same,
+            Some(last) if tools_unchanged && fingerprints == *last => PrefixOutcome::Same,
             Some(last)
                 if tools_unchanged
-                    && messages.len() > last.len()
-                    && messages[..last.len()] == last[..] =>
+                    && fingerprints.len() > last.len()
+                    && fingerprints[..last.len()] == last[..] =>
             {
                 PrefixOutcome::Append
             }
@@ -106,7 +165,7 @@ impl PrefixGuard {
             .then(|| {
                 self.last_messages
                     .as_ref()
-                    .and_then(|last| describe_prefix_change(last, messages, tools_changed))
+                    .and_then(|last| describe_prefix_change(last, &fingerprints, tools_changed))
             })
             .flatten();
         let observation = PrefixObservation {
@@ -114,7 +173,7 @@ impl PrefixGuard {
             change,
             hash_short: short_hash(&hash),
             message_count: messages.len(),
-            message_bytes: messages_canon.len(),
+            message_bytes,
             tool_count: tools.as_array().map(Vec::len).unwrap_or(0),
         };
 
@@ -122,31 +181,27 @@ impl PrefixGuard {
             self.seen_hashes.clear();
         }
         self.seen_hashes.insert(hash);
-        self.last_messages = Some(messages.to_vec());
-        self.last_tools = Some(tools_canon);
+        self.last_messages = Some(fingerprints);
+        self.last_tools_hash = Some(tools_hash);
         observation
     }
 }
 
 /// First changed element between the previous and current request prefix.
 fn describe_prefix_change(
-    previous: &[serde_json::Value],
-    current: &[serde_json::Value],
+    previous: &[PrefixMessage],
+    current: &[PrefixMessage],
     tools_changed: bool,
 ) -> Option<String> {
     if tools_changed {
         return Some("tools 变化".to_string());
     }
     for (index, (old, new)) in previous.iter().zip(current).enumerate() {
-        if old != new {
-            let role = new
-                .get("role")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("?");
-            let old_bytes = serde_json::to_string(old).map(|s| s.len()).unwrap_or(0);
-            let new_bytes = serde_json::to_string(new).map(|s| s.len()).unwrap_or(0);
+        if old.hash != new.hash {
+            let role = new.role.as_deref().unwrap_or("?");
             return Some(format!(
-                "message[{index}] role={role} 变化（{old_bytes}→{new_bytes} 字节）"
+                "message[{index}] role={role} 变化（{}→{} 字节）",
+                old.bytes, new.bytes
             ));
         }
     }
@@ -323,14 +378,20 @@ impl StreamProvider for RabOpenAiCompatProvider {
         // Prefix-cache diagnostics: warn only when an existing prefix is
         // rewritten in place; normal appends and returns to a previously
         // seen prefix (branch/compaction rollback) are expected.
-        let messages_arr = body["messages"].as_array().cloned().unwrap_or_default();
-        let tools_val = body
-            .get("tools")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!([]));
-        let cache_observation = {
+        // Prefix-cache diagnostics are opt-in (RAB_LOG=debug/info): hashing a
+        // large image context cost tens of milliseconds per request, so skip it
+        // entirely when no debug/warn subscriber is interested.
+        let cache_observation = if tracing::enabled!(tracing::Level::DEBUG)
+            || tracing::enabled!(tracing::Level::WARN)
+        {
+            let empty_tools = serde_json::json!([]);
+            let messages_arr = body["messages"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let tools_val = body.get("tools").unwrap_or(&empty_tools);
             let mut guard = self.prefix_guard.lock().unwrap_or_else(|e| e.into_inner());
-            let observation = guard.observe_detailed(&messages_arr, &tools_val);
+            let observation = guard.observe_detailed(messages_arr, tools_val);
             debug!(
                 hash = %observation.hash_short,
                 messages = observation.message_count,
@@ -349,7 +410,9 @@ impl StreamProvider for RabOpenAiCompatProvider {
                     "cache prefix rewritten in place; expect a prefix-cache miss this turn"
                 );
             }
-            observation
+            Some(observation)
+        } else {
+            None
         };
 
         let client = tls::reqwest_client();
@@ -568,12 +631,16 @@ impl StreamProvider for RabOpenAiCompatProvider {
             stop_reason = StopReason::ToolUse;
         }
 
+        let (prefix_hash, prefix_messages) = cache_observation
+            .as_ref()
+            .map(|observation| (observation.hash_short.as_str(), observation.message_count))
+            .unwrap_or(("-", 0));
         debug!(
             cache_hit = usage.cache_read,
             cache_miss = usage.input,
             cache_hit_ratio = format!("{:.1}%", cache_hit_ratio(usage.cache_read, usage.input)),
-            prefix = %cache_observation.hash_short,
-            messages = cache_observation.message_count,
+            prefix = %prefix_hash,
+            messages = prefix_messages,
             "cache usage"
         );
 
@@ -1501,5 +1568,40 @@ mod tests {
         // 快照时间在过期之前：注入。
         recall.snapshot_at = now;
         assert!(inject_memory_recall(&mut messages, &recall).is_some());
+    }
+
+    /// D-7 手动基准：模拟大上下文（200 条 × 8KiB）下 PrefixGuard 的每轮开销。
+    /// 运行：cargo test prefix_guard_large_context_benchmark -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual benchmark for PrefixGuard overhead"]
+    fn prefix_guard_large_context_benchmark() {
+        let text = "x".repeat(8 * 1024);
+        let messages: Vec<serde_json::Value> = (0..200)
+            .map(|index| {
+                serde_json::json!({
+                    "role": "user",
+                    "content": text,
+                    "timestamp": index,
+                })
+            })
+            .collect();
+        let tools = serde_json::json!([]);
+        let mut guard = PrefixGuard::default();
+        let iterations = 50;
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            let observation = std::hint::black_box(guard.observe_detailed(&messages, &tools));
+            std::hint::black_box(observation);
+        }
+        let elapsed = start.elapsed();
+        let retained = guard
+            .last_messages
+            .as_ref()
+            .map(|messages| messages.len() * std::mem::size_of::<PrefixMessage>())
+            .unwrap_or(0);
+        eprintln!(
+            "PrefixGuard benchmark: 200 msgs x 8KiB, {iterations} iters = {elapsed:?} ({:?}/op), retained fingerprints ~{retained} bytes",
+            elapsed / iterations
+        );
     }
 }
