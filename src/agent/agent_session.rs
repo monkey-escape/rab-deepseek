@@ -706,6 +706,17 @@ impl AgentSession {
         }
     }
 
+    /// 把已产生的摘要请求成本落盘。分段摘要中途失败时也要调用，保证已计费的
+    /// 第一段不会从会话成本与 print `--json` usage 中消失（P3-42）。
+    fn record_summary_cost(&mut self, usage: &yoagent::types::Usage, cost: MessageCost) {
+        if usage.total_tokens == 0 && cost.total == 0.0 {
+            return;
+        }
+        self.inner.append_summary_cost(usage, cost);
+        self.last_summary_usage = Some(usage.clone());
+        self.ensure_flushed();
+    }
+
     /// Internal: run compaction with the given reason, emitting lifecycle events.
     /// Returns the CompactionResult if compaction was performed, or None if skipped.
     async fn _run_compaction(
@@ -727,20 +738,22 @@ impl AgentSession {
 
         let entries = self.inner.get_entries();
 
+        // 召回块与系统提示不写入持久化消息，但占用请求预算；阈值、
+        // 二次折叠收益比和事后估算都必须使用同一口径。
+        let context_msgs = self.inner.build_context().messages;
+        let history_tokens = context_msgs.iter().fold(0u64, |total, message| {
+            total.saturating_add(yoagent::context::message_tokens(message) as u64)
+        });
+        let user_messages = context_msgs
+            .iter()
+            .filter(|message| matches!(message, AgentMessage::Llm(Message::User { .. })))
+            .count() as u64;
+        let recall_tokens = user_messages.saturating_mul(self.recall_overhead_per_user_tokens);
+        let fixed_overhead = self.prompt_overhead_tokens.saturating_add(recall_tokens);
+
         // Check threshold
         if reason == CompactionReason::Threshold {
-            let context_msgs = self.inner.build_context().messages;
-            let history_tokens: u64 = context_msgs
-                .iter()
-                .map(|m| yoagent::context::message_tokens(m) as u64)
-                .sum();
-            let user_messages = context_msgs
-                .iter()
-                .filter(|m| matches!(m, AgentMessage::Llm(Message::User { .. })))
-                .count() as u64;
-            // 召回块不写入历史消息，按每条 user 的上界计入预算。
-            let recall_tokens = user_messages.saturating_mul(self.recall_overhead_per_user_tokens);
-            let context_tokens = history_tokens + self.prompt_overhead_tokens + recall_tokens;
+            let context_tokens = history_tokens.saturating_add(fixed_overhead);
             if !compaction_mod::should_compact(
                 context_tokens,
                 self.context_window,
@@ -756,10 +769,12 @@ impl AgentSession {
         };
 
         // 二次压缩只在收益足够时执行，避免反复摘要/重写前缀。
+        // 分母必须包含系统提示与召回块，否则固定开销会让收益比被高估。
         if reason == CompactionReason::Threshold
             && !compaction_mod::second_fold_reclaims_enough(
                 &prep,
                 self.compaction_settings.min_reduction_ratio,
+                fixed_overhead,
             )
         {
             tracing::debug!("compaction skipped: reclaimed context below minimum ratio");
@@ -858,6 +873,8 @@ impl AgentSession {
             {
                 Ok(value) => value,
                 Err(err) => {
+                    // 第一段 history 摘要已成功并计费；第二段失败也必须先入账。
+                    self.record_summary_cost(&summary_usage, summary_cost);
                     self.emit_compaction_abort(&reason, will_retry, &err);
                     return Err(err);
                 }
@@ -941,18 +958,23 @@ impl AgentSession {
             result.details.clone(),
         );
         // 摘要请求的真实成本（0 成本的自定义模型只跳过条目，不丢数据）。
-        if summary_usage.total_tokens > 0 || summary_cost.total > 0.0 {
-            self.inner.append_summary_cost(&summary_usage, summary_cost);
-            self.last_summary_usage = Some(summary_usage);
-        }
-        self.ensure_flushed();
+        self.record_summary_cost(&summary_usage, summary_cost);
 
         // Compute estimated tokens after compaction
+        // 与压缩前的阈值口径保持一致：历史 + 系统提示 + 保留 user 的召回块。
         let context_after = self.inner.build_context().messages;
-        let estimated_tokens_after: u64 = context_after
+        let kept_user_messages = context_after
             .iter()
-            .map(|m| yoagent::context::message_tokens(m) as u64)
-            .sum();
+            .filter(|message| matches!(message, AgentMessage::Llm(Message::User { .. })))
+            .count() as u64;
+        let history_tokens_after = context_after.iter().fold(0u64, |total, message| {
+            total.saturating_add(yoagent::context::message_tokens(message) as u64)
+        });
+        let recall_tokens_after =
+            kept_user_messages.saturating_mul(self.recall_overhead_per_user_tokens);
+        let estimated_tokens_after = history_tokens_after
+            .saturating_add(self.prompt_overhead_tokens)
+            .saturating_add(recall_tokens_after);
 
         let final_result = CompactionResult {
             estimated_tokens_after: Some(estimated_tokens_after),

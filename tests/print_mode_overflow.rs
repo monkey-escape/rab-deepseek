@@ -283,3 +283,73 @@ async fn overflow_recovery_rebuilds_agent_and_keeps_one_user_copy() {
     assert!(info.contains("Input: 20"), "info={info}");
     assert!(info.contains("Output: 10"), "info={info}");
 }
+
+/// P3-42：分段摘要第二段失败时，第一段已计费的 usage/cost 仍要入账。
+#[tokio::test]
+async fn partial_summary_cost_survives_second_segment_failure() {
+    let server = spawn_scripted_server(vec![
+        // 首次请求：上下文溢出。
+        Reply::HttpError(413, r#"{"error":{"message":"context_length_exceeded"}}"#),
+        // 第一段（history）成功并报告 usage。
+        Reply::SseUsage("HISTORY-SUMMARY", 10, 5),
+        // 第二段（turn prefix）失败。
+        Reply::HttpError(500, r#"{"error":{"message":"mock prefix failure"}}"#),
+    ]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = AgentSession::in_memory(dir.path());
+    let mut mc = mock_model_config(server.port);
+    mc.cost = yoagent::provider::model::CostConfig {
+        input_per_million: 1.0,
+        output_per_million: 2.0,
+        cache_read_per_million: 0.0,
+        cache_write_per_million: 0.0,
+    };
+    session.set_compaction_config(
+        "test-key".to_string(),
+        "mock-model",
+        128_000,
+        Some(mc.clone()),
+        Some(RabOpenAiCompat::default()),
+        None,
+    );
+    session.apply_compaction_config(&rab::settings::CompactionConfig {
+        keep_recent_tokens: Some(1),
+        ..Default::default()
+    });
+
+    session.session_mut().append_message(user_msg("old-marker"));
+    session
+        .session_mut()
+        .append_message(assistant_msg("old answer"));
+    let messages = session.session().build_context().messages;
+
+    let result = rab::cli::print_mode::run_print_mode(
+        "hello".to_string(),
+        "test-key".to_string(),
+        mc,
+        RabOpenAiCompat::default(),
+        None,
+        "system".to_string(),
+        Vec::new(),
+        messages,
+        &mut session,
+        None,
+        true,
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert!(result.is_err(), "第二段摘要失败应向上返回错误");
+
+    let requests = server.join();
+    assert_eq!(requests.len(), 3, "首次请求 + 两段摘要请求");
+    let usage = session.session().summary_usage();
+    assert_eq!(usage.input, 10, "第一段已计费的输入 token 不能丢");
+    assert_eq!(usage.output, 5, "第一段已计费的输出 token 不能丢");
+    assert_eq!(usage.total_tokens, 15);
+    assert!(
+        session.session().total_cost() > 0.0,
+        "第一段成本必须写入会话"
+    );
+}

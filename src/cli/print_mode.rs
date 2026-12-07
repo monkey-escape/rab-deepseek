@@ -559,6 +559,11 @@ pub async fn run_print_mode(
                         colored::Colorize::red(msg.as_str())
                     );
                     report.error = Some(msg);
+                    // 分段摘要可能已有一段落账；失败退出也应把已计费的
+                    // usage 并入 JSON，而不是只留在会话记录里（P3-42）。
+                    if let Some(summary_usage) = agent_session.take_last_summary_usage() {
+                        report.add_usage(&summary_usage);
+                    }
                 }
             }
         } else if overflow_detected {

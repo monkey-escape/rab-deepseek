@@ -590,19 +590,26 @@ pub fn archive_pointer(
     )
 }
 
-/// 二次压缩收益检查：被压缩的消息至少占当前上下文 `min_ratio` 才值得再摘要。
-/// 首次压缩（没有 previous_summary）始终放行。
-pub fn second_fold_reclaims_enough(prep: &CompactionPreparation, min_ratio: f64) -> bool {
+/// 二次压缩收益检查：被压缩的消息至少占请求上下文 `min_ratio` 才值得再摘要。
+/// `extra_tokens` 是系统提示与召回块这类不进入历史、但计入请求预算的固定开销；
+/// 分母必须包含它们，否则固定开销会把收益比抬高。首次压缩（没有 previous_summary）始终放行。
+pub fn second_fold_reclaims_enough(
+    prep: &CompactionPreparation,
+    min_ratio: f64,
+    extra_tokens: u64,
+) -> bool {
     if prep.previous_summary.is_none() || min_ratio <= 0.0 || prep.tokens_before == 0 {
         return true;
     }
-    let reclaimed: u64 = prep
+    let reclaimed = prep
         .messages_to_summarize
         .iter()
         .chain(prep.turn_prefix_messages.iter())
-        .map(|message| message_tokens(message) as u64)
-        .sum();
-    (reclaimed as f64 / prep.tokens_before as f64) >= min_ratio
+        .fold(0u64, |total, message| {
+            total.saturating_add(message_tokens(message) as u64)
+        });
+    let context_tokens = prep.tokens_before.saturating_add(extra_tokens);
+    (reclaimed as f64 / context_tokens as f64) >= min_ratio
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1202,20 +1209,32 @@ mod tests {
     fn second_fold_requires_minimum_reduction() {
         let message = "x".repeat(4000); // ~1000 tokens
         assert!(
-            second_fold_reclaims_enough(&prep_for_ratio(&message, 2000, true), 0.10),
+            second_fold_reclaims_enough(&prep_for_ratio(&message, 2000, true), 0.10, 0),
             "50% reclaimed should pass"
         );
         assert!(
-            !second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, true), 0.10),
+            !second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, true), 0.10, 0),
             "5% reclaimed should be skipped"
         );
         assert!(
-            second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, false), 0.10),
+            second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, false), 0.10, 0),
             "first compaction always runs"
         );
         assert!(
-            second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, true), 0.0),
+            second_fold_reclaims_enough(&prep_for_ratio(&message, 20_000, true), 0.0, 0),
             "ratio 0 disables the check"
+        );
+    }
+
+    #[test]
+    fn second_fold_counts_fixed_overhead_in_denominator() {
+        let message = "x".repeat(4000); // ~1000 tokens
+        let prep = prep_for_ratio(&message, 10_000, true);
+        // 历史 10k + 固定开销 2k：1000/12000 ≈ 8.3%，低于 10%。
+        assert!(!second_fold_reclaims_enough(&prep, 0.10, 2000));
+        assert!(
+            second_fold_reclaims_enough(&prep, 0.08, 2000),
+            "固定开销计入分母后才应给出 8.3% 的收益比"
         );
     }
 
