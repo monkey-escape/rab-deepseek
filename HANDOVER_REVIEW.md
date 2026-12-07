@@ -18,7 +18,7 @@
 - `cargo fmt --all`：通过（2026-12-07，PASS7 残余修复）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 666（+1 ignored 基准）、tui 297、auth 9、cli_smoke 17、commands 13、compaction_archive 1、print_mode_overflow 2、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS8 复核）
+- `cargo test --workspace`：lib 668（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、print_mode_overflow 2、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS8 后续处理）
 
 ---
 
@@ -284,7 +284,7 @@
 
 > 下列描述是 PASS7 复核当时的状态；P3-36/38/40/41/42 已在 2026-12-07 的后续修复中关闭（见各条目“已解决”行），只剩 P1-27 多根残余仍存在。
 
-- **P1-27 多根残余**：失败 user 为分支根（`user_index == 0`）且另有根分支保留时不写锚点、head 落到他根末尾。行为与已文档化残余一致，但仍无测试钉住当前行为，建议补一条 characterization 测试防回归时静默改变。
+- **P1-27 多根残余**：失败 user 为分支根（`user_index == 0`）且另有根分支保留时不写锚点、head 落到他根末尾。行为与已文档化残余一致。补充（2026-12-07）：新增 characterization 测试 `prune_multi_root_residual_moves_head_to_the_other_root`（手工多根 JSONL → 裁剪 → head 落到其它根、无锚点、flush/reopen 保持），钉住当前行为，防止回归时静默改变；残余本身仍不支持。
 - **P3-36**：`keep_recent_tokens` 切点与二次折叠回收量分子仍只算历史 token（分母与事后估算已修）；纯召回开销触发时仍可能判收益不足而跳过，方向保守。已回收为 `[ ]` 并在条目内追加残余行。
 - **P3-38**：`memoryRecallLimit=0` 时 `memory_recall=None`，开关扩展重渲 pinned/索引回退墙钟（`overlays.rs:489`），会话内前缀仍可漂移；召回关闭故不影响双视图分叉原场景。
 - **P3-40**：TUI 路径脚本错误仅一行 eprintln（raw-mode 重绘可覆盖），无 `status_text` 呈现；不可识别返回类型静默放行。
@@ -296,6 +296,8 @@
 ## 第七轮（2026-12-07，PASS8 复核）
 
 > 复核范围：本轮未提交的 PASS7 残余修复（P2-36、P3-36/38/40/41/42/45/46/47/48/49）。核心修复方向正确，完整测试通过；复核中发现 1 条测试隔离缺陷（已当场修复）和 4 条残余问题。另确认 P3-49 已由 `055d8cc` 补全，无需再改。
+>
+> 后续处理（2026-12-07）：P2-38、P3-50 已修复；P3-51 关闭为 won't-fix（依赖树不变量，仅加代码注释）；P3-52 经 D-17 确认不成立。
 
 ### P2（测试可靠性 / 终端状态）
 
@@ -303,20 +305,23 @@
   证据：`hook_lifecycle` / `stop_hook_lifecycle` / `lifecycle_hook_lifecycle` 都操作 `EXTENSION_HOOKS` / `STOP_HOOKS`；`lifecycle_hook_lifecycle` 尾部注册 stop 钩子后调用 `install_extension_hooks(empty)`，并发时会清掉 `stop_hook_lifecycle` 刚注册的钩子，失败点见 `stop_hook_lifecycle` 的 `assert!(run_stop_hooks(&ctx).is_none())`。
   已解决（2026-12-07）：三个测试共用 `TEST_LOCK` 串行化；同时移除 `lifecycle_hook_lifecycle` 里对全局告警队列的精确断言（该队列由 `test_rhai_user_prompt_unrecognized_return_warns` 覆盖，避免跨模块竞争）。验证：`cargo test --workspace --lib` 连续 10 次全部通过；完整 `fmt/check/clippy/test --workspace` 通过。
 
-- [ ] **P2-38** 被 `catch_unwind` 隔离的钩子 panic 仍会触发 TUI 的 panic hook，终端被复位后主循环继续运行。
+- [x] **P2-38** 被 `catch_unwind` 隔离的钩子 panic 仍会触发 TUI 的 panic hook，终端被复位后主循环继续运行。
   证据：`main.rs` 无条件调用 `tui::terminal::install_panic_hook()`，其 hook 在任何 panic 时先执行 `restore_terminal_best_effort()`（关闭 kitty 协议 / bracketed paste、显示光标、`disable_raw_mode`）；而 `enable_raw_mode` 只在终端启动时调用一次。原生钩子 panic 虽被 P3-41 捕获，但终端已回到 cooked 模式，后续输入/渲染会退化；默认 hook 还会把 panic 信息写进 raw-mode 画面。
   方案（二选一）：① 在 `rab_tui` 增加线程局部“抑制 panic 输出/终端复位”守卫，钩子调用期间启用，捕获后把 panic payload 写入钩子告警队列；② 在 `ProcessTerminal` 记录“已被 panic hook 复位”标志，下次 draw 前重新启用 raw mode 并重发 kitty/paste 初始化。补一条 TUI 侧测试或至少手动回归说明。
   二次复核（2026-12-07，PASS8）：**成立**。`restore_terminal_best_effort` 用 `TERMINAL_ACTIVE.swap(false)` 保证只复位一次，但 `ProcessTerminal::start`（唯一重新 `enable_raw_mode` 的地方）只在 TUI 启动（`app_impl.rs:912`）和外部编辑器恢复（`handlers.rs:570`）调用；普通回合中钩子 panic 被捕获后没有任何代码重新 `start`，输入线程仍在 cooked 模式下读取。默认 panic hook 还会在 raw-mode 画面上打印 panic。
+  已解决（2026-12-07，采用方案 A）：`rab_tui` 增加线程局部 `PANIC_HOOK_OUTPUT` 与 `suppress_panic_hook_if_terminal_active()` 守卫（可嵌套、Drop 恢复），panic hook 在抑制期间直接返回；`catch_hook_panic()` 统一包裹所有工具/stop/生命周期钩子，在 TUI 占用终端时抑制复位与默认输出，并把 payload 写成单行告警进入钩子队列（print 模式终端未激活，保留默认 panic 报告）。回归测试 `panic_suppression_guard_restores_nested_state`、`terminal_inactive_does_not_suppress_panic_output`；完整 `fmt/check/clippy/test --workspace` 通过（lib 668、tui 299）。
 
 ### P3（健壮性 / 测试质量）
 
-- [ ] **P3-50** P3-48 的“当前叶不可见”提示在过滤/搜索后失效：`apply_filter` 与 `move_up`/`move_down` 无条件清 `hidden_leaf_without_ancestor`，而 `page_up`/`page_down` 不清；输入搜索字符或切过滤会隐藏提示，翻页又保留提示，状态不一致。
+- [x] **P3-50** P3-48 的“当前叶不可见”提示在过滤/搜索后失效：`apply_filter` 与 `move_up`/`move_down` 无条件清 `hidden_leaf_without_ancestor`，而 `page_up`/`page_down` 不清；输入搜索字符或切过滤会隐藏提示，翻页又保留提示，状态不一致。
   方案：过滤结束后用不修改选区的 `has_visible_ancestor(leaf)` 重新计算该标志（与 `select_entry_or_ancestor` 共用回溯、带 visited），只在选区移动时清除。
   二次复核（2026-12-07，PASS8）：**成立**。`apply_filter`、`move_up`、`move_down` 都清标志，`page_up`/`page_down` 不清；因此搜索/切过滤后提示消失（即使叶仍不可见且无可见祖先），而翻页后提示又保留，甚至仍显示“已选中第一条”。属提示状态与实际选区不一致的低优先体验问题。
+  已解决（2026-12-07，采用方案 A）：新增只读 `has_visible_ancestor()`（带 visited），`update_hidden_leaf_notice()` 在构造与每次 `apply_filter` 后按当前过滤结果重算；方向键/翻页不再清除提示，提示文案去掉“已选中第一条”。回归测试 `hidden_leaf_notice_is_recomputed_after_filter_changes`（搜索/清除/导航保留、切到 `[全部]` 后消失）；完整测试通过。
 
-- [ ] **P3-51**（防御性，正常流程不可达）P3-45 的锚点回收缺少两处防御：① 祖先/后代回溯没有 `visited`（与 P3-46 同类的环形条目防御缺口）；② 若所有祖先锚点都被回收（如导入的根锚点链），`effective` 仍停在将被删除的 id 上，`source.seek(effective)` 在完整克隆上仍成功，于是新锚点挂在待删父节点下，重写后 `from_jsonl` 因未知 parent 失败，`prune_orphan_user_message` 静默返回 false。
+- [x] **P3-51**（防御性，正常流程不可达）P3-45 的锚点回收缺少两处防御：① 祖先/后代回溯没有 `visited`（与 P3-46 同类的环形条目防御缺口）；② 若所有祖先锚点都被回收（如导入的根锚点链），`effective` 仍停在将被删除的 id 上，`source.seek(effective)` 在完整克隆上仍成功，于是新锚点挂在待删父节点下，重写后 `from_jsonl` 因未知 parent 失败，`prune_orphan_user_message` 静默返回 false。
   方案：回溯带 visited；回收后若 `remove_ids.contains(effective)`，放弃本轮回收（或直接返回 false 并保留原会话），避免生成孤儿锚点。
   二次复核（2026-12-07，PASS8）：**部分成立/防御性**。① 环不可达：`yoagent::Session::from_jsonl` 要求 parent 已出现（前向引用即报错），`append`/`seek` 也不会造环；② 只有“根节点本身是 `head_anchor`”的导入/手写 JSONL 才能让整条祖先链都被回收——正常裁剪生成的锚点父节点必然是非锚点前驱。保留为低优先防御缺口，不阻塞功能。
+  已关闭（2026-12-07，采用方案 B，不修复）：在 `prune_orphan_user_message` 的回收代码处写明所依赖的 `from_jsonl` 树不变量与“不设 visited/effective 守卫”的理由；不为不可达状态增加分支（与最小改动一致）。
 
 - [x] **P3-52** P3-36 的两条回归测试硬编码 token 算术（400 字符≈100 token、4000 字符≈1000 token），依赖 `message_tokens = bytes/4`。估算器一旦调整（例如 CJK 感知）测试会误报。
   方案：用 `estimate_entry_tokens` / `message_tokens` 从 fixture 反推 `keep_recent_tokens` 与 overhead 阈值，而不是写死 250/100 与 0.15。
