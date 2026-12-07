@@ -336,6 +336,9 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                 reload_parts.push("提示模板");
             }
 
+            // `/reload` 是显式的前缀重建点：按新设置重建召回快照与召回预算。
+            app.refresh_memory_recall();
+
             // 5. Reload context files and rebuild system prompt
             super::overlays::refresh_agent_config(app);
             reload_parts.push("技能");

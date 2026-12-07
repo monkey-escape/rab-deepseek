@@ -644,13 +644,7 @@ impl App {
         let recall_config = crate::memory::RecallConfig {
             limit: self.settings.memory_recall_limit(),
             max_chars: self.settings.memory_recall_max_chars(),
-            context_window_tokens: self
-                .registry
-                .resolve(&self.model, Some(&self.current_provider))
-                .map(|r| r.model_config.context_window as usize)
-                .unwrap_or_else(|_| {
-                    crate::agent::base_model_config(&self.model).context_window as usize
-                }),
+            context_window_tokens: self.current_context_window_tokens(),
         };
         if let Some(ref mut session) = self.session {
             session.set_recall_overhead_per_user_tokens(recall_config.overhead_tokens_per_user());
@@ -664,6 +658,33 @@ impl App {
                 recall_config,
             ))
         };
+    }
+
+    /// 当前模型上下文窗口（token）；解析失败时退回内置配置。
+    fn current_context_window_tokens(&self) -> usize {
+        self.registry
+            .resolve(&self.model, Some(&self.current_provider))
+            .map(|r| r.model_config.context_window as usize)
+            .unwrap_or_else(|_| {
+                crate::agent::base_model_config(&self.model).context_window as usize
+            })
+    }
+
+    /// 模型切换后刷新召回开销上界（只影响压缩阈值；快照条目/时间保持冻结，
+    /// 避免历史召回重放被改写）。
+    pub fn refresh_recall_overhead(&mut self) {
+        let overhead = self
+            .memory_recall
+            .as_ref()
+            .map(|recall| {
+                let mut config = recall.config.clone();
+                config.context_window_tokens = self.current_context_window_tokens();
+                config.overhead_tokens_per_user()
+            })
+            .unwrap_or(0);
+        if let Some(ref mut session) = self.session {
+            session.set_recall_overhead_per_user_tokens(overhead);
+        }
     }
 
     /// 通知 `SessionEnd` 扩展钩子（退出、新会话或切换会话时）。

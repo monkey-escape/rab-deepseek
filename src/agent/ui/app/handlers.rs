@@ -402,6 +402,9 @@ pub fn switch_model(app: &mut App, provider: &str, model_id: &str) -> Option<Str
             thinking_map,
         );
     }
+    // 新模型的上下文窗口可能不同：召回开销上界随压缩阈值更新，
+    // 但召回快照本身（条目/时间）保持冻结。
+    app.refresh_recall_overhead();
     app.footer
         .borrow_mut()
         .set_context_window(context_window as u64);

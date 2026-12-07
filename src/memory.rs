@@ -657,12 +657,16 @@ fn newer_updated_at(candidate: &MemoryEntry, current: &MemoryEntry) -> bool {
     }
 }
 
+/// `max_chars` 未设置且窗口未知时使用的默认召回预算。
+pub const DEFAULT_RECALL_MAX_CHARS: usize = 2400;
+
 /// 每轮召回的配置。
 #[derive(Debug, Clone)]
 pub struct RecallConfig {
     /// 最多注入的条目数；0 表示关闭召回。
     pub limit: usize,
-    /// 注入内容的最大字符数；0 表示不限制。
+    /// 注入内容的显式字符上限；0 表示不设显式上限，此时仍受上下文窗口
+    /// 约 10% 的动态预算约束（窗口未知时用 `DEFAULT_RECALL_MAX_CHARS`）。
     pub max_chars: usize,
     /// 当前模型上下文窗口（token）；0 表示未知。
     /// 用于把召回预算限制在上下文的约 10%。
@@ -673,26 +677,32 @@ impl Default for RecallConfig {
     fn default() -> Self {
         Self {
             limit: 4,
-            max_chars: 2400,
+            max_chars: DEFAULT_RECALL_MAX_CHARS,
             context_window_tokens: 0,
         }
     }
 }
 
 impl RecallConfig {
-    /// 动态预算：`max_chars` 与上下文窗口约 10% 取较小值。
+    /// 动态预算：显式 `max_chars` 与上下文窗口约 10% 取较小值。
     ///
     /// token 与字符按 1:2 粗略换算，并保证至少 256 字符，避免小窗口下召回失效。
-    /// `max_chars = 0` 仍表示显式不限制。
+    /// `max_chars = 0` 不再表示“无界”：显式上限关闭后，窗口的约 10%
+    /// （窗口未知时 `DEFAULT_RECALL_MAX_CHARS`）仍是硬预算，避免召回把请求
+    /// 推过窗口且让 compaction 阈值有确定上界。
     pub fn effective_max_chars(&self) -> usize {
+        let dynamic = if self.context_window_tokens == 0 {
+            DEFAULT_RECALL_MAX_CHARS
+        } else {
+            (self.context_window_tokens / 10).saturating_mul(2).max(256)
+        };
         if self.max_chars == 0 {
-            return 0;
+            dynamic
+        } else if self.context_window_tokens == 0 {
+            self.max_chars
+        } else {
+            self.max_chars.min(dynamic)
         }
-        if self.context_window_tokens == 0 {
-            return self.max_chars;
-        }
-        let dynamic = (self.context_window_tokens / 10).saturating_mul(2).max(256);
-        self.max_chars.min(dynamic)
     }
 
     pub fn with_context_tokens(mut self, tokens: usize) -> Self {
@@ -706,15 +716,8 @@ impl RecallConfig {
         if self.limit == 0 {
             return 0;
         }
-        let chars = if self.max_chars == 0 {
-            0
-        } else {
-            self.effective_max_chars().saturating_add(160)
-        };
-        // `max_chars = 0`（显式不限制）没有上界，按 0 计会让预算失真；
-        // 此时给一个保守的默认单块预算。
-        let chars = if chars == 0 { 1_600 } else { chars };
-        (chars.div_ceil(2)) as u64
+        let chars = self.effective_max_chars().saturating_add(160);
+        chars.div_ceil(2) as u64
     }
 }
 
@@ -1790,7 +1793,17 @@ mod tests {
                 context_window_tokens: 8_000,
             }
             .effective_max_chars(),
-            0
+            1_600
+        );
+        // 窗口未知时，关闭显式上限仍回退到默认预算而不是无界。
+        assert_eq!(
+            RecallConfig {
+                limit: 4,
+                max_chars: 0,
+                context_window_tokens: 0,
+            }
+            .effective_max_chars(),
+            DEFAULT_RECALL_MAX_CHARS
         );
     }
 
