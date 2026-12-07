@@ -95,6 +95,12 @@ fn classify_turn_start(
     }
 }
 
+/// 可见 steering 只在用户发起的普通回合运行；宿主续跑（stop gate、goal、
+/// 溢出重试、空答复恢复）不运行，避免扩展消息干扰自驱或恢复逻辑。
+fn should_run_steer_hooks(turn_start: TurnStartKind, recovery_submission: bool) -> bool {
+    turn_start == TurnStartKind::Fresh && !recovery_submission
+}
+
 /// Submit or queue a user message.
 /// When streaming, sets pending_submit which is deferred until the current
 /// turn finishes (the main loop skips start_agent_loop while is_streaming).
@@ -454,6 +460,7 @@ pub async fn start_agent_loop(
         .as_ref()
         .map(|s| s.session().build_context().messages)
         .unwrap_or_default();
+    let steer_message_count = msgs.len();
 
     // Record model/thinking changes in the session before borrowing agent
     let model = app.model.clone();
@@ -509,6 +516,14 @@ pub async fn start_agent_loop(
             _ => yoagent::agent::QueueMode::OneAtATime,
         };
         agent.set_follow_up_mode(mode);
+    }
+
+    // 可见 steering：用户回合开始的安全点运行扩展钩子，消息走普通 steer
+    // 队列，因此会像用户输入一样展示并持久化；宿主续跑不运行。
+    if should_run_steer_hooks(turn_start, recovery_submission) {
+        for steer in crate::extension::run_steer_hooks(&message, steer_message_count) {
+            agent.steer(super::user_agent_message(&steer.text));
+        }
     }
 
     // Start the turn.
@@ -758,7 +773,18 @@ pub async fn handle_auto_compact(app: &mut App) {
 mod tests {
     use super::{
         TurnStartKind, classify_turn_start, combine_turn_status, should_append_text_message,
+        should_run_steer_hooks,
     };
+
+    /// L-7：可见 steering 只跟用户回合走，不进入宿主续跑。
+    #[test]
+    fn steer_hooks_run_only_for_user_originated_turns() {
+        assert!(should_run_steer_hooks(TurnStartKind::Fresh, false));
+        assert!(!should_run_steer_hooks(TurnStartKind::Fresh, true));
+        assert!(!should_run_steer_hooks(TurnStartKind::Goal, false));
+        assert!(!should_run_steer_hooks(TurnStartKind::StopGate, false));
+        assert!(!should_run_steer_hooks(TurnStartKind::OverflowRetry, false));
+    }
 
     /// P3-33：Alt+P 收回溢出重试消息后重新提交，必须按普通回合处理，
     /// 从而重置 `overflow_recoveries`，而不是继续消耗恢复额度。

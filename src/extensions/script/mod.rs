@@ -302,6 +302,56 @@ mod tests {
         fs::remove_dir_all(&d).ok();
     }
 
+    /// L-7：Rhai 可以注册可见 steering 钩子，返回字符串或带 key 的 map。
+    #[test]
+    fn test_rhai_steer_hooks() {
+        use crate::extension::SteerContext;
+
+        let d = td("steer-hooks");
+        let p = d.join("steer.rhai");
+        fs::write(
+            &p,
+            r#"
+                fn steer_facts(ctx) {
+                    if ctx.prompt == "fix" {
+                        [#{ dedupe_key: "alpha", text: "first" }, "second"]
+                    } else {
+                        ()
+                    }
+                }
+
+                fn on_load() {
+                    let ext = Extension("steer-ext");
+                    ext.add_steer_hook(steer_facts);
+                    ext
+                }
+            "#,
+        )
+        .unwrap();
+
+        let ext = rhai::load_plugin(&p).unwrap();
+        let hooks = ext.steer_hooks();
+        assert_eq!(hooks.len(), 1);
+        let out = (hooks[0].hook)(&SteerContext {
+            prompt: "fix",
+            message_count: 3,
+        });
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].dedupe_key, "alpha");
+        assert_eq!(out[0].text, "first");
+        assert_eq!(out[1].text, "second");
+        assert!(
+            (hooks[0].hook)(&SteerContext {
+                prompt: "other",
+                message_count: 0,
+            })
+            .is_empty(),
+            "() 表示不注入"
+        );
+
+        fs::remove_dir_all(&d).ok();
+    }
+
     /// L-6：loop context 钩子返回无法识别的类型时 fail-open（不注入），
     /// 但必须写一次可见告警。
     #[test]

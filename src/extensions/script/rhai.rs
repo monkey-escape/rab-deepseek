@@ -48,6 +48,15 @@
 //!         if ctx.phase == "end" { debug(`stop: ${ctx.stop_reason}`); }
 //!     });
 //!
+//!     // 可见 steering：仅在用户回合开始注入一条会展示并持久化的 user 消息
+//!     ext.add_steer_hook(|ctx| {
+//!         if ctx.prompt.contains("修复") {
+//!             [#{ dedupe_key: "repair", text: "先跑测试再改代码。" }]
+//!         } else {
+//!             ()
+//!         }
+//!     });
+//!
 //!     // Skill (contributes to system prompt)
 //!     let skill = Skill("my-skill", "Does something useful");
 //!     ext.add_skill(skill);
@@ -65,9 +74,9 @@ use rhai::{AST, Dynamic, Engine, FnPtr, Scope};
 use crate::extension::{
     AfterHook, AfterToolCallResult, BeforeHook, BeforeToolCallResult, CommandHandler,
     CommandResult, Extension, ExtensionDefault, HookRegistration, LoopContext,
-    LoopContextHookRegistration, SessionEndContext, SessionEndHookRegistration, StopContext,
-    StopHookRegistration, ToolDefinition, TurnContext, TurnHookRegistration, UserPromptContext,
-    UserPromptHookRegistration,
+    LoopContextHookRegistration, SessionEndContext, SessionEndHookRegistration, SteerContext,
+    SteerHookRegistration, SteerMessage, StopContext, StopHookRegistration, ToolDefinition,
+    TurnContext, TurnHookRegistration, UserPromptContext, UserPromptHookRegistration,
 };
 use yoagent::types::{AgentTool, Content, ToolContext, ToolError, ToolResult};
 
@@ -122,6 +131,7 @@ pub struct RhaiPluginExtension {
     session_end_hooks_data: Vec<FnPtr>,
     loop_context_hooks_data: Vec<FnPtr>,
     turn_hooks_data: Vec<FnPtr>,
+    steer_hooks_data: Vec<FnPtr>,
     skills_data: Vec<SkillEntry>,
     inner: Option<Arc<EngineAst>>,
     /// Cached SkillSet built from skills_data during loading.
@@ -174,6 +184,7 @@ impl RhaiPluginExtension {
             session_end_hooks_data: Vec::new(),
             loop_context_hooks_data: Vec::new(),
             turn_hooks_data: Vec::new(),
+            steer_hooks_data: Vec::new(),
             skills_data: Vec::new(),
             inner: None,
             cached_skills: None,
@@ -228,6 +239,13 @@ impl RhaiPluginExtension {
     /// 注册一个只读的 turn 观察钩子（Start/End），返回值被忽略。
     pub fn add_turn_hook(&mut self, handler: FnPtr) {
         self.turn_hooks_data.push(handler);
+    }
+
+    /// 注册用户回合开始时的可见 steering 钩子。返回值可以是字符串、
+    /// 字符串数组、`#{ dedupe_key, text }` 或它们的数组；预算与去重
+    /// 由 native 层统一执行。
+    pub fn add_steer_hook(&mut self, handler: FnPtr) {
+        self.steer_hooks_data.push(handler);
     }
 
     pub fn add_skill(&mut self, skill: RhaiSkillDef) {
@@ -429,6 +447,21 @@ impl Extension for RhaiPluginExtension {
                 TurnHookRegistration {
                     name: Cow::Owned(name.clone()),
                     hook: make_turn_hook(Arc::new(fn_ptr.clone()), inner.clone(), name),
+                }
+            })
+            .collect()
+    }
+
+    fn steer_hooks(&self) -> Vec<SteerHookRegistration> {
+        let inner = self.inner.clone().expect("inner not set");
+        self.steer_hooks_data
+            .iter()
+            .enumerate()
+            .map(|(i, fn_ptr)| {
+                let name = format!("{}.steer[{}]", self.name, i);
+                SteerHookRegistration {
+                    name: Cow::Owned(name.clone()),
+                    hook: make_steer_hook(Arc::new(fn_ptr.clone()), inner.clone(), name),
                 }
             })
             .collect()
@@ -701,6 +734,102 @@ impl RhaiHookFn {
         }
     }
 
+    /// 调用可见 steering 钩子。返回契约：`()` = 无消息；字符串 = 单条；
+    /// 数组 = 字符串或 `#{ dedupe_key, text }` 混合；预算与去重由 native
+    /// `run_steer_hooks` 统一执行。
+    fn call_steer(&self, ctx: &SteerContext<'_>) -> Vec<SteerMessage> {
+        let ctx_dynamic = rhai::Dynamic::from_map(
+            std::iter::IntoIterator::into_iter([
+                ("prompt".into(), rhai::Dynamic::from(ctx.prompt.to_string())),
+                (
+                    "message_count".into(),
+                    rhai::Dynamic::from_int(ctx.message_count as i64),
+                ),
+            ])
+            .collect(),
+        );
+        let result: Dynamic =
+            match self
+                .0
+                .call::<Dynamic>(&self.1.engine, &self.1.ast, (ctx_dynamic,))
+            {
+                Ok(value) => value,
+                Err(err) => {
+                    warn_hook_once(
+                        &self.2,
+                        format!(
+                            "警告：扩展钩子「{}」执行失败，本回合不注入 steering：{err}",
+                            self.2
+                        ),
+                    );
+                    return Vec::new();
+                }
+            };
+        if result.is_unit() {
+            return Vec::new();
+        }
+        if let Ok(text) = result.clone().into_string() {
+            return vec![SteerMessage {
+                dedupe_key: String::new(),
+                text,
+            }];
+        }
+        if let Ok(map) = result.as_map_ref() {
+            let message = steer_message_from_map(&map);
+            if message.is_none() {
+                warn_hook_once(
+                    &self.2,
+                    format!(
+                        "警告：扩展钩子「{}」返回的 map 缺少非空 text，本回合不注入该条 steering",
+                        self.2
+                    ),
+                );
+            }
+            return message.into_iter().collect();
+        }
+        if let Ok(array) = result.as_array_ref() {
+            let mut messages = Vec::new();
+            for value in array.iter() {
+                if let Ok(text) = value.clone().into_string() {
+                    messages.push(SteerMessage {
+                        dedupe_key: String::new(),
+                        text,
+                    });
+                    continue;
+                }
+                if let Ok(map) = value.as_map_ref() {
+                    match steer_message_from_map(&map) {
+                        Some(message) => messages.push(message),
+                        None => warn_hook_once(
+                            &self.2,
+                            format!(
+                                "警告：扩展钩子「{}」返回的 map 缺少非空 text，已忽略该条 steering",
+                                self.2
+                            ),
+                        ),
+                    }
+                    continue;
+                }
+                warn_hook_once(
+                    &self.2,
+                    format!(
+                        "警告：扩展钩子「{}」返回数组中包含无法识别的元素（应为字符串或 #{{ dedupe_key, text }}），已忽略",
+                        self.2
+                    ),
+                );
+            }
+            return messages;
+        }
+        warn_hook_once(
+            &self.2,
+            format!(
+                "警告：扩展钩子「{}」返回值无法识别（应为字符串、数组、#{{ dedupe_key, text }} 或 ()），本回合不注入 steering",
+                self.2
+            ),
+        );
+        Vec::new()
+    }
+
     fn call_before(&self, args: &serde_json::Value) -> Option<BeforeToolCallResult> {
         let args_dynamic = match rhai::serde::to_dynamic(args) {
             Ok(value) => value,
@@ -786,6 +915,23 @@ impl RhaiHookFn {
     }
 }
 
+/// 把 Rhai 的 `#{ dedupe_key, text }` 转换成 `SteerMessage`。
+fn steer_message_from_map(map: &rhai::Map) -> Option<SteerMessage> {
+    let text = map
+        .get("text")
+        .and_then(|value| value.clone().into_string().ok())?
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let dedupe_key = map
+        .get("dedupe_key")
+        .and_then(|value| value.clone().into_string().ok())
+        .unwrap_or_default();
+    Some(SteerMessage { dedupe_key, text })
+}
+
 /// Create a `BeforeHook` from a Rhai `FnPtr` and engine.
 fn make_before_hook(fn_ptr: Arc<FnPtr>, inner: Arc<EngineAst>, label: String) -> BeforeHook {
     Arc::new(
@@ -850,6 +996,17 @@ fn make_turn_hook(
     Arc::new(move |ctx: &TurnContext| {
         let handler = RhaiHookFn(fn_ptr.clone(), inner.clone(), label.clone());
         handler.call_turn(ctx);
+    })
+}
+
+fn make_steer_hook(
+    fn_ptr: Arc<FnPtr>,
+    inner: Arc<EngineAst>,
+    label: String,
+) -> crate::extension::SteerHook {
+    Arc::new(move |ctx: &SteerContext<'_>| {
+        let handler = RhaiHookFn(fn_ptr.clone(), inner.clone(), label.clone());
+        handler.call_steer(ctx)
     })
 }
 
@@ -1026,6 +1183,7 @@ fn register_api(engine: &mut Engine) {
         RhaiPluginExtension::add_loop_context_hook,
     );
     engine.register_fn("add_turn_hook", RhaiPluginExtension::add_turn_hook);
+    engine.register_fn("add_steer_hook", RhaiPluginExtension::add_steer_hook);
     engine.register_fn("add_skill", RhaiPluginExtension::add_skill);
 
     // --- Tool ---

@@ -135,6 +135,39 @@ pub struct TurnHookRegistration {
     pub hook: TurnHook,
 }
 
+// ── Visible steering ───────────────────────────────────────────
+
+/// 一条由扩展提出的可见 steering 消息。
+///
+/// 宿主会把它作为普通 user 消息注入并持久化；`dedupe_key` 只在同一
+/// `(source, dedupe_key)` 内去重，空串时以文本本身作为键。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SteerMessage {
+    #[serde(default)]
+    pub dedupe_key: String,
+    pub text: String,
+}
+
+/// 用户回合开始时的只读上下文。
+#[derive(Debug, Clone, Copy)]
+pub struct SteerContext<'a> {
+    /// 本轮用户提示词（技能/模板已展开）。
+    pub prompt: &'a str,
+    /// 注入前的上下文消息数。
+    pub message_count: usize,
+}
+
+/// 可见 steering 钩子：只在用户发起的回合开始时运行，返回要展示并
+/// 持久化的消息。预算、去重与单回合上限由 native 层统一执行。
+pub type SteerHook = Arc<dyn for<'a> Fn(&SteerContext<'a>) -> Vec<SteerMessage> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct SteerHookRegistration {
+    /// 去重 source 与诊断标签；必须在同一扩展内保持稳定。
+    pub name: std::borrow::Cow<'static, str>,
+    pub hook: SteerHook,
+}
+
 // ── Tool definition ─────────────────────────────────────────────
 
 /// A tool bundled with its prompt metadata.

@@ -179,6 +179,8 @@ pub async fn run_print_mode(
 ) -> anyhow::Result<()> {
     use yoagent::provider::model::ApiProtocol;
 
+    let initial_message_count = messages.len();
+
     // Levels yoagent's enum cannot express (DeepSeek "max") travel as an
     // explicit effort override on the shared cell.
     let effort_override =
@@ -229,10 +231,30 @@ pub async fn run_print_mode(
         Some(supervisor) => supervisor.initial_prompt(),
         None => message,
     };
+    // L-7：只在用户发起的首轮运行可见 steering；goal 轮次不注入，避免扩展
+    // 消息干扰验证与续跑。消息随首轮 prompt 一起写入历史，并显式写 stderr
+    // 让非 JSON 输出也能看到（TUI 则由 MessageStart 正常展示）。
+    let steer_messages = if goal.is_none() {
+        crate::extension::run_steer_hooks(&message, initial_message_count)
+    } else {
+        Vec::new()
+    };
+    for steer in &steer_messages {
+        eprintln!("↪ 扩展引导：{}", steer.text);
+    }
     // One user message carrying text and any attached images; the same message
     // is persisted so later turns and resumed sessions can see the images.
     let user_message = crate::agent::types::user_message_with_images(&message, &images);
-    let agent_message = AgentMessage::Llm(user_message.clone());
+    let mut initial_prompts = vec![AgentMessage::Llm(user_message.clone())];
+    for steer in &steer_messages {
+        initial_prompts.push(AgentMessage::Llm(
+            crate::agent::types::user_message_with_images(&steer.text, &[]),
+        ));
+    }
+    // 本轮实际发送的完整 prompt 批次；溢出重试必须连同 steering 一起
+    // 修剪/重发，否则尾部的 steer user 消息会被 prune 逐个删除，而主
+    // user 消息被重发一次，造成会话里同一请求出现两份。
+    let mut current_prompts = initial_prompts.clone();
 
     // 驱动器持有 Agent：每次从 req_rx 取一条命令执行，这样 stop 闸门可以在同一
     // 进程内继续对话；压缩后也能把新上下文替换进正在运行的 Agent（Agent 不可
@@ -248,7 +270,7 @@ pub async fn run_print_mode(
             }
         }
     });
-    let _ = req_tx.send(DriverCommand::Prompt(vec![agent_message.clone()]));
+    let _ = req_tx.send(DriverCommand::Prompt(initial_prompts));
 
     // 用户消息由 `agent_session.on_agent_event` 在 `MessageEnd` 时持久化（与 TUI
     // 一致）。这里不能再 append 一次：Agent 会为每条 prompt 消息发出 MessageEnd，
@@ -505,6 +527,9 @@ pub async fn run_print_mode(
                             recovery.record(kind);
                             eprintln!("{} {}", colored::Colorize::dimmed("↻"), kind.status());
                             let msg = crate::agent::recovery::recovery_message(kind);
+                            // 合成恢复消息不入会话历史（on_agent_event 跳过
+                            // is_recovery_message），不能记为可裁剪/重发的 prompt
+                            // 批次；保留上一批已持久化的消息，溢出重试才能重发主请求。
                             let _ = req_tx.send(DriverCommand::Prompt(vec![msg]));
                             continuation_requested = true;
                         } else {
@@ -569,6 +594,7 @@ pub async fn run_print_mode(
                                 let msg = AgentMessage::Llm(
                                     crate::agent::types::user_message_with_images(&reason, &[]),
                                 );
+                                current_prompts = vec![msg.clone()];
                                 let _ = req_tx.send(DriverCommand::Prompt(vec![msg]));
                                 continuation_requested = true;
                             } else {
@@ -651,6 +677,7 @@ pub async fn run_print_mode(
                                                     &[],
                                                 ),
                                             );
+                                            current_prompts = vec![msg.clone()];
                                             let _ = req_tx.send(DriverCommand::Prompt(vec![msg]));
                                             continuation_requested = true;
                                         }
@@ -768,8 +795,13 @@ pub async fn run_print_mode(
         if overflow_detected && overflow_recovery && overflow_retries < overflow_retry_limit {
             // 失败的本轮 user 消息已经写入会话（user + 错误 assistant + 成本元
             // 数据）。必须在压缩追加 head 之前移除，否则压缩后的上下文仍包含
-            // 它，重发后会话/回放会出现两条相同请求。
-            if agent_session.session_mut().prune_orphan_user_message() {
+            // 它，重发后会话/回放会出现两条相同请求。可见 steering 会让一个
+            // 回合包含多条连续 user 消息，因此按本批次数量逐条裁剪；上限防止
+            // 误删更早的失败轮。
+            for _ in 0..current_prompts.len() {
+                if !agent_session.session_mut().prune_orphan_user_message() {
+                    break;
+                }
                 agent_session.ensure_flushed();
             }
             match agent_session.check_overflow_compact(true).await {
@@ -793,7 +825,7 @@ pub async fn run_print_mode(
                     //（含图片）。两条命令在同一通道内按序执行。
                     let context = agent_session.session().build_context().messages;
                     let _ = req_tx.send(DriverCommand::ReplaceMessages(context));
-                    let _ = req_tx.send(DriverCommand::Prompt(vec![agent_message.clone()]));
+                    let _ = req_tx.send(DriverCommand::Prompt(current_prompts.clone()));
                     continue 'turns;
                 }
                 Ok(false) => {

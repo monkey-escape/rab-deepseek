@@ -5,8 +5,8 @@ use std::borrow::Cow;
 
 use crate::extension::types::{
     HookRegistration, LoopContextHookRegistration, SessionEndHookRegistration, SlashCommand,
-    StopHookRegistration, ToolDefinition, ToolRenderContext, TurnHookRegistration,
-    UserPromptHookRegistration,
+    SteerHookRegistration, StopHookRegistration, ToolDefinition, ToolRenderContext,
+    TurnHookRegistration, UserPromptHookRegistration,
 };
 
 // ── Extension default state ────────────────────────────────────
@@ -83,6 +83,14 @@ pub trait Extension: Send + Sync + std::any::Any {
 
     /// 每个 LLM turn 开始/结束时运行的只读观察钩子。
     fn turn_hooks(&self) -> Vec<TurnHookRegistration> {
+        vec![]
+    }
+
+    /// 用户发起的回合开始时运行的可见 steering 钩子。返回的消息会作为
+    /// 普通 user 消息展示并持久化；同一回合最多 2 条、每条 1000 字符，
+    /// 按 `(source, dedupe_key)` 去重。goal/stop-gate/overflow/recovery
+    /// 等宿主续跑不运行这些钩子。
+    fn steer_hooks(&self) -> Vec<SteerHookRegistration> {
         vec![]
     }
 

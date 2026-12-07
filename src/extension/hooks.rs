@@ -10,8 +10,8 @@ use std::sync::{Mutex, RwLock};
 use crate::extension::types::{
     AfterHook, AfterToolCallResult, BeforeHook, BeforeToolCallResult, HookRegistration,
     LoopContext, LoopContextHookRegistration, SessionEndContext, SessionEndHookRegistration,
-    StopContext, StopHookRegistration, TurnContext, TurnHookRegistration, UserPromptContext,
-    UserPromptHookRegistration,
+    SteerContext, SteerHookRegistration, SteerMessage, StopContext, StopHookRegistration,
+    TurnContext, TurnHookRegistration, UserPromptContext, UserPromptHookRegistration,
 };
 use yoagent::types::{Message, ToolResult};
 
@@ -37,6 +37,9 @@ static LOOP_CONTEXT_HOOKS: RwLock<Option<Vec<LoopContextHookRegistration>>> = Rw
 
 /// Turn-level observation hooks (start/end).
 static TURN_HOOKS: RwLock<Option<Vec<TurnHookRegistration>>> = RwLock::new(None);
+
+/// Visible steering hooks: run once at the start of a user-originated turn.
+static STEER_HOOKS: RwLock<Option<Vec<SteerHookRegistration>>> = RwLock::new(None);
 
 /// 钩子执行失败的进程内告警队列：Rhai 脚本错误只写 stderr 时，TUI 的
 /// 重绘会把整行覆盖掉；TUI 在运行 user-prompt 钩子后取走并显示到状态栏（P3-40）。
@@ -137,6 +140,11 @@ pub fn install_extension_hooks<'a>(
     let turn_hooks: Vec<TurnHookRegistration> =
         extensions.iter().flat_map(|ext| ext.turn_hooks()).collect();
     register_turn_hooks(&turn_hooks);
+    let steer_hooks: Vec<SteerHookRegistration> = extensions
+        .iter()
+        .flat_map(|ext| ext.steer_hooks())
+        .collect();
+    register_steer_hooks(&steer_hooks);
 }
 
 /// Clear all registered extension hooks.
@@ -184,6 +192,7 @@ pub fn clear_lifecycle_hooks() {
     *SESSION_END_HOOKS.write().unwrap() = None;
     *LOOP_CONTEXT_HOOKS.write().unwrap() = None;
     *TURN_HOOKS.write().unwrap() = None;
+    *STEER_HOOKS.write().unwrap() = None;
 }
 
 pub fn register_user_prompt_hooks(registrations: &[UserPromptHookRegistration]) {
@@ -309,6 +318,91 @@ pub fn run_turn_hooks(ctx: &TurnContext) {
     for reg in &hooks {
         let _ = catch_hook_panic(reg.name.as_ref(), || (reg.hook)(ctx));
     }
+}
+
+pub fn clear_steer_hooks() {
+    *STEER_HOOKS.write().unwrap() = None;
+}
+
+pub fn register_steer_hooks(registrations: &[SteerHookRegistration]) {
+    let mut hooks = STEER_HOOKS.write().unwrap();
+    let list = hooks.get_or_insert_with(Vec::new);
+    list.extend(registrations.iter().cloned());
+}
+
+/// 可见 steering 的单回合预算：最多 2 条、每条 1000 字符。
+pub const MAX_STEER_MESSAGES_PER_TURN: usize = 2;
+pub const MAX_STEER_MESSAGE_CHARS: usize = 1000;
+/// 去重键上限；防止扩展用超长文本/键撑大单回合内存。
+const MAX_STEER_DEDUPE_KEY_CHARS: usize = 200;
+
+/// Run visible steering hooks once at the start of a user-originated turn.
+///
+/// Messages are deduplicated by `(source, dedupe_key)` within this call and
+/// bounded to 2 messages of at most 1000 chars each. Panics skip only that
+/// registration. The caller injects the result through the normal steering
+/// queue, so messages are displayed and persisted as ordinary user messages.
+pub fn run_steer_hooks(prompt: &str, message_count: usize) -> Vec<SteerMessage> {
+    let hooks: Vec<SteerHookRegistration> = {
+        let Ok(guard) = STEER_HOOKS.read() else {
+            return Vec::new();
+        };
+        let Some(hooks) = guard.as_ref() else {
+            return Vec::new();
+        };
+        hooks.clone()
+    };
+    let ctx = SteerContext {
+        prompt,
+        message_count,
+    };
+    let mut out: Vec<SteerMessage> = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for reg in &hooks {
+        let Ok(messages) = catch_hook_panic(reg.name.as_ref(), || (reg.hook)(&ctx)) else {
+            continue;
+        };
+        for message in messages {
+            let trimmed = message.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (mut text, truncated) =
+                crate::util::truncate::truncate_chars(trimmed, MAX_STEER_MESSAGE_CHARS);
+            if text.trim().is_empty() {
+                continue;
+            }
+            if truncated {
+                text.pop();
+                text.push('…');
+            }
+            // 空键回退到截断后的文本；显式键也有上限，避免超长字符串进入
+            // 去重表和返回值（文本本身已受 1000 字符约束）。
+            let key = {
+                let key = message.dedupe_key.trim();
+                if key.is_empty() {
+                    text.clone()
+                } else {
+                    crate::util::truncate::truncate_chars(key, MAX_STEER_DEDUPE_KEY_CHARS).0
+                }
+            };
+            if seen
+                .iter()
+                .any(|(source, existing)| source.as_str() == reg.name.as_ref() && existing == &key)
+            {
+                continue;
+            }
+            seen.push((reg.name.to_string(), key.clone()));
+            out.push(SteerMessage {
+                dedupe_key: key,
+                text,
+            });
+            if out.len() >= MAX_STEER_MESSAGES_PER_TURN {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 /// Run `UserPromptSubmit` hooks. The first rejection wins.
@@ -889,6 +983,110 @@ mod tests {
         clear_lifecycle_hooks();
         run_turn_hooks(&TurnContext::default());
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn steer_hooks_are_bounded_deduplicated_and_panic_isolated() {
+        let _guard = test_lock();
+        clear_lifecycle_hooks();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let first_seen = seen.clone();
+        let second_seen = Arc::new(Mutex::new(0usize));
+        let second_counter = second_seen.clone();
+        register_steer_hooks(&[
+            SteerHookRegistration {
+                name: std::borrow::Cow::Borrowed("panic"),
+                hook: Arc::new(|_: &SteerContext<'_>| -> Vec<SteerMessage> {
+                    panic!("steer boom");
+                }),
+            },
+            SteerHookRegistration {
+                name: std::borrow::Cow::Borrowed("first"),
+                hook: Arc::new(move |ctx: &SteerContext<'_>| {
+                    first_seen
+                        .lock()
+                        .unwrap()
+                        .push((ctx.prompt.to_string(), ctx.message_count));
+                    vec![
+                        SteerMessage {
+                            dedupe_key: "state".to_string(),
+                            text: "alpha".to_string(),
+                        },
+                        SteerMessage {
+                            dedupe_key: "state".to_string(),
+                            text: "duplicate".to_string(),
+                        },
+                        SteerMessage {
+                            dedupe_key: String::new(),
+                            text: "   ".to_string(),
+                        },
+                    ]
+                }),
+            },
+            SteerHookRegistration {
+                name: std::borrow::Cow::Borrowed("second"),
+                hook: Arc::new(move |_: &SteerContext<'_>| {
+                    *second_counter.lock().unwrap() += 1;
+                    vec![
+                        // 同一 key 但不同 source，应保留。
+                        SteerMessage {
+                            dedupe_key: "state".to_string(),
+                            text: "beta".to_string(),
+                        },
+                        SteerMessage {
+                            dedupe_key: "third".to_string(),
+                            text: "gamma".to_string(),
+                        },
+                    ]
+                }),
+            },
+        ]);
+
+        let out = run_steer_hooks("fix it", 7);
+        assert_eq!(*seen.lock().unwrap(), vec![("fix it".to_string(), 7)]);
+        assert_eq!(*second_seen.lock().unwrap(), 1);
+        assert_eq!(
+            out.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "beta"],
+            "同 source 去重、跨 source 保留、上限 2 条"
+        );
+
+        clear_lifecycle_hooks();
+        assert!(run_steer_hooks("fix it", 7).is_empty());
+    }
+
+    #[test]
+    fn steer_hook_truncates_long_text() {
+        let _guard = test_lock();
+        clear_lifecycle_hooks();
+        register_steer_hooks(&[SteerHookRegistration {
+            name: std::borrow::Cow::Borrowed("long"),
+            hook: Arc::new(|_: &SteerContext<'_>| {
+                vec![
+                    SteerMessage {
+                        dedupe_key: String::new(),
+                        text: "x".repeat(2000),
+                    },
+                    SteerMessage {
+                        dedupe_key: "k".repeat(2000),
+                        text: "second".to_string(),
+                    },
+                ]
+            }),
+        }]);
+
+        let out = run_steer_hooks("p", 0);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].text.chars().count(), MAX_STEER_MESSAGE_CHARS);
+        assert!(out[0].text.ends_with('…'));
+        assert_eq!(out[0].dedupe_key.chars().count(), MAX_STEER_MESSAGE_CHARS);
+        assert_eq!(
+            out[1].dedupe_key.chars().count(),
+            MAX_STEER_DEDUPE_KEY_CHARS
+        );
+        assert_eq!(out[1].text, "second");
+
+        clear_lifecycle_hooks();
     }
 
     #[test]
