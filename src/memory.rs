@@ -665,11 +665,12 @@ pub const DEFAULT_RECALL_MAX_CHARS: usize = 2400;
 pub struct RecallConfig {
     /// 最多注入的条目数；0 表示关闭召回。
     pub limit: usize,
-    /// 注入内容的显式字符上限；0 表示不设显式上限，此时仍受上下文窗口
-    /// 约 10% 的动态预算约束（窗口未知时用 `DEFAULT_RECALL_MAX_CHARS`）。
+    /// 注入内容的显式字符上限；0 表示不设显式上限，此时仍受窗口派生的
+    /// 动态字符预算约束（窗口/10 × 2 字符，窗口未知时用 `DEFAULT_RECALL_MAX_CHARS`）。
     pub max_chars: usize,
     /// 当前模型上下文窗口（token）；0 表示未知。
-    /// 用于把召回预算限制在上下文的约 10%。
+    /// 用于推导字符预算（窗口/10 × 2 字符）；按 history 的 bytes/4 估算器
+    /// 换算，纯 CJK 时实际 token 占比可达窗口的约 15%，并非严格的 10%（见 HANDOVER_REVIEW P2-31）。
     pub context_window_tokens: usize,
 }
 
@@ -684,12 +685,14 @@ impl Default for RecallConfig {
 }
 
 impl RecallConfig {
-    /// 动态预算：显式 `max_chars` 与上下文窗口约 10% 取较小值。
+    /// 动态预算：显式 `max_chars` 与窗口派生的字符预算取较小值。
     ///
-    /// token 与字符按 1:2 粗略换算，并保证至少 256 字符，避免小窗口下召回失效。
-    /// `max_chars = 0` 不再表示“无界”：显式上限关闭后，窗口的约 10%
-    /// （窗口未知时 `DEFAULT_RECALL_MAX_CHARS`）仍是硬预算，避免召回把请求
-    /// 推过窗口且让 compaction 阈值有确定上界。
+    /// 窗口预算按 1 token = 2 字符粗略换算（窗口/10 × 2 字符），并保证至少
+    /// 256 字符，避免小窗口下召回失效。
+    /// `max_chars = 0` 不再表示“无界”：显式上限关闭后，窗口派生的字符预算
+    /// （窗口未知时 `DEFAULT_RECALL_MAX_CHARS`）仍是硬性字符上限，注入块在
+    /// 字符数上有确定界。注意该换算与 history 的 bytes/4 估算器不一致：
+    /// 纯 CJK 块的实际估算 token 可达计数开销的约 1.5 倍（HANDOVER_REVIEW P2-31）。
     pub fn effective_max_chars(&self) -> usize {
         let dynamic = if self.context_window_tokens == 0 {
             DEFAULT_RECALL_MAX_CHARS
@@ -710,8 +713,10 @@ impl RecallConfig {
         self
     }
 
-    /// 单条 user 消息召回块的最坏 token 估算，用于 compaction/上下文预算。
+    /// 单条 user 消息召回块的 token 开销近似估算，用于 compaction/上下文预算。
     /// 字符与 token 按 2:1 粗算，加上标签与换行开销；`limit = 0` 时为 0。
+    /// 这不是严格上界：history 估算用 bytes/4，纯 CJK 块可达该值的约 1.5 倍
+    /// （HANDOVER_REVIEW P2-31）。
     pub fn overhead_tokens_per_user(&self) -> u64 {
         if self.limit == 0 {
             return 0;

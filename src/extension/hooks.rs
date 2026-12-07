@@ -105,7 +105,9 @@ pub fn run_user_prompt_hooks(prompt: &str) -> Option<(String, String)> {
     None
 }
 
-/// Notify every `SessionEnd` hook. Hook failures are isolated per registration.
+/// Notify every `SessionEnd` hook. Script (Rhai) hook errors are isolated
+/// per registration, but a panicking native hook is not caught and unwinds
+/// (known gap, HANDOVER_REVIEW.md P3-41).
 pub fn run_session_end_hooks(ctx: &SessionEndContext) {
     let hooks: Vec<SessionEndHookRegistration> = {
         let Ok(guard) = SESSION_END_HOOKS.read() else {

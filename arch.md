@@ -347,10 +347,16 @@ The project is a **Cargo workspace** with two crates:
   `after_tool_call` hooks (pi-compatible), and automatic JSON Schema argument
   coercion + validation.
 
-- **Global hook system** — `src/extension/hooks.rs` provides a global registry
-  for before/after tool hooks. Extensions register hooks at startup via
-  `Extension::tool_hooks()`, and they are invoked by `run_before_hooks()` /
-  `run_after_hooks()` during tool execution.
+- **Global hook system** — `src/extension/hooks.rs` provides global registries
+  for before/after tool hooks, the stop gate (`Extension::stop_hooks`), and
+  lifecycle hooks (`Extension::user_prompt_hooks` rejects a user turn;
+  `Extension::session_end_hooks` fires with `{reason, session_id}` on TUI
+  quit/new/switch and at the end of print mode). Extensions register hooks at
+  startup via `Extension::tool_hooks()` (etc.), `run_before_hooks()` /
+  `run_after_hooks()` invoke them during tool execution, and
+  `register_hooks()` rebuilds all registries on startup and `/reload` (the
+  `/extensions` toggle currently rebuilds tool hooks only — see
+  `HANDOVER_REVIEW.md` P2-33).
 
 - **Pluggable operations** — every built-in tool (read, write, edit, bash,
   grep, find, ls) delegates filesystem/shell operations through a trait
@@ -472,7 +478,8 @@ tools and slash commands.
 
 `build_tools_and_snippets()` collects tools, snippets, and guidelines from enabled extensions.
 
-`register_hooks()` calls `register_tool_hooks()` for each enabled extension.
+`register_hooks()` clears and re-registers, for each enabled extension, the
+tool hooks, stop hooks, and lifecycle (user-prompt / session-end) hooks.
 
 `load_skills()` loads skills from skill dirs + extensions.
 
