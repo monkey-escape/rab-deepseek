@@ -6,8 +6,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::agent::session::{
-    KIND_ACTIVE_TOOLS_CHANGE, KIND_BRANCH_SUMMARY, KIND_COMPACTION, KIND_LABEL, KIND_MODEL_CHANGE,
-    KIND_SESSION_COST, KIND_THINKING_LEVEL_CHANGE,
+    KIND_ACTIVE_TOOLS_CHANGE, KIND_BRANCH_SUMMARY, KIND_COMPACTION, KIND_HEAD_ANCHOR, KIND_LABEL,
+    KIND_MODEL_CHANGE, KIND_SESSION_COST, KIND_THINKING_LEVEL_CHANGE,
 };
 use crate::agent::ui::theme::{RabTheme, current_theme};
 use crate::tui::Component;
@@ -533,22 +533,24 @@ impl TreeSelector {
             "compaction" => "borderAccent",
             "settings" => "dim",
             "cost" => "muted",
+            "empty" => "muted",
             _ => "text",
         };
 
-        let role_tag = if node.is_settings_entry || node.role_label == "cost" {
-            String::new()
-        } else {
-            let r = match node.role_label {
-                "user" => "user",
-                "assistant" => "asst",
-                "tool" => "tool",
-                "label" => "label",
-                "compaction" => "cmpct",
-                _ => node.role_label,
+        let role_tag =
+            if node.is_settings_entry || node.role_label == "cost" || node.role_label == "empty" {
+                String::new()
+            } else {
+                let r = match node.role_label {
+                    "user" => "user",
+                    "assistant" => "asst",
+                    "tool" => "tool",
+                    "label" => "label",
+                    "compaction" => "cmpct",
+                    _ => node.role_label,
+                };
+                format!("{}: ", theme.fg(role_color, r))
             };
-            format!("{}: ", theme.fg(role_color, r))
-        };
 
         // ── User label ──
         let label_tag = node
@@ -802,6 +804,11 @@ fn entry_display_info(entry: &SessionEntry) -> (&'static str, bool, String) {
             Message::ToolResult { tool_name, .. } => ("tool", false, format!("[{}]", tool_name)),
         },
         AgentMessage::Extension(ext) => match ext.kind.as_str() {
+            // 根级锚点代表“空分支”（P1-27/P3-53）：可见、可选中，便于切回；
+            // 非根锚点只是裁剪 bookkeeping，继续隐藏。
+            KIND_HEAD_ANCHOR if entry.parent_id.is_none() => {
+                ("empty", false, "（空分支）".to_string())
+            }
             KIND_LABEL => {
                 let label_text = ext.data["label"]
                     .as_str()
@@ -1081,6 +1088,44 @@ mod tests {
         selector.filter_mode = FilterMode::All;
         selector.apply_filter();
         assert!(!selector.hidden_leaf_without_ancestor);
+    }
+
+    /// P3-53：根级 head_anchor 渲染为可见的“（空分支）”节点，切换后仍可选回。
+    #[test]
+    fn root_head_anchor_is_a_visible_empty_branch() {
+        let mut session = yoagent::Session::new();
+        let anchor = session.append(AgentMessage::Extension(ExtensionMessage::new(
+            KIND_HEAD_ANCHOR,
+            serde_json::json!({}),
+        )));
+        let other = session.append(AgentMessage::Llm(Message::user("other root")));
+        let mut entries = session.entries().to_vec();
+        // 两个条目都作为根，模拟“空分支 + 其它根”的树。
+        entries[1].parent_id = None;
+
+        let mut selector = TreeSelector::new(&entries, Some(anchor.clone()), 10);
+        assert_eq!(
+            selector.selected_entry_id().as_deref(),
+            Some(anchor.as_str()),
+            "根锚点应直接可见并被选中"
+        );
+        assert!(!selector.hidden_leaf_without_ancestor);
+        let rendered = selector.render(80).join("\n");
+        assert!(rendered.contains("（空分支）"), "rendered={rendered}");
+
+        // 切到另一根后，空分支节点仍在默认过滤列表中，可再次选中。
+        let selector = TreeSelector::new(&entries, Some(other.clone()), 10);
+        assert_eq!(
+            selector.selected_entry_id().as_deref(),
+            Some(other.as_str())
+        );
+        assert!(
+            selector
+                .filtered_indices
+                .iter()
+                .any(|&i| selector.flat_nodes[i].entry_id == anchor),
+            "空分支节点必须保留在过滤列表中"
+        );
     }
 
     /// 可见的当前 leaf 仍按原逻辑选中。

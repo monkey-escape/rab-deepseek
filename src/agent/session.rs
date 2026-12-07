@@ -30,7 +30,7 @@ pub const KIND_LABEL: &str = "session/label";
 const KIND_CUSTOM_MESSAGE: &str = "session/custom_message";
 /// 裁剪后锚定当前分支的元数据条目：不进入 LLM 上下文，只利用
 /// “append 推进 head、加载时 head=最后一行”的规则让分支选择持久化。
-const KIND_HEAD_ANCHOR: &str = "session/head_anchor";
+pub(crate) const KIND_HEAD_ANCHOR: &str = "session/head_anchor";
 
 /// Extension kind for storing per-message cost (pre-computed at creation time).
 pub const KIND_SESSION_COST: &str = "session/cost";
