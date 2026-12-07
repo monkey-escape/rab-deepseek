@@ -114,4 +114,4 @@
 - [x] **D-21** Loop 生命周期注入架构（对应 L-4/L-5）。
   决策（2026-12-07）：新增 `Extension::loop_context_hooks`，在每个 LLM 请求前把扩展返回的片段作为 `[loop-context]` 隐藏 user 消息追加到请求尾部；只修改本次请求，不写 session、不显示，最多 8 段/4000 字符，去重并 panic 隔离。`PrefixGuard` 忽略该瞬态尾部，避免把正常的尾部上下文误报为 Rewrite。另加只读 `turn_hooks`（TurnStart/TurnEnd）用于观察，不承担注入。
   借鉴：Reasonix `host_notice.go` 的 turn-tail/去重/上限，以及 grok-build `system_reminder` 与可见 interjection 分离；不采用其 actor/ACP、持久化 interjection 或 UI 广播。
-  未做：Rhai 暴露（L-6）与可见 steering API（L-7）；两者需先固定返回值和可见性/上限语义。
+  未做：L-7 可见 steering API；需先固定可见性、去重与每回合上限语义（L-6 Rhai 暴露已于 2026-12-07 完成）。

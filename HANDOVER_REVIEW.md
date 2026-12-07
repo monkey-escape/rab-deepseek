@@ -18,9 +18,9 @@
 - `cargo fmt --all`：通过（2026-12-07，PASS7 残余修复）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 699（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 5、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，PASS13 生命周期注入后）
+- `cargo test --workspace`：lib 701（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 5、print_mode_session 1、settings 22，全部通过；`lib` 连续 10 次通过（P2-37 修复后）；`bash scripts/check-eol.sh` 通过（2026-12-07，L-6 Rhai 暴露后）
 - PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
-- PASS13（2026-12-07）：L-4 loop context 注入与 L-5 turn 观察钩子完成；L-6 Rhai/L-7 可见 steering 待做。
+- PASS13（2026-12-07）：L-4 loop context 注入、L-5 turn 观察钩子与 L-6 Rhai 暴露完成；L-7 可见 steering 评估后暂缓。
 
 ---
 
@@ -533,9 +533,10 @@
 - [x] **L-5** Turn 观察钩子：新增 `Extension::turn_hooks` 与 `TurnContext { phase, last_assistant_text, stop_reason }`；TUI/print 在 `TurnStart`/`TurnEnd` 调用，只读、返回值忽略、panic 隔离。用于日志/telemetry/状态观察，不承担注入。
   验证：`turn_hooks_observe_start_and_end`。
 
-- [ ] **L-6** Rhai 暴露：`add_loop_context_hook` / `add_turn_hook`。需要先把返回值和字符串预算语义固定在 native API 上，再映射到 Rhai；暂不实现。
+- [x] **L-6** Rhai 暴露：`add_loop_context_hook` / `add_turn_hook`。返回值与预算语义已固定：loop context 处理函数收到 `#{ message_count }`，返回字符串、字符串数组或 `()`，其它类型 fail-open 且每个 hook 只告警一次；预算（8 段/4000 字符、trim、去重）仍由 native `run_loop_context_hooks` 统一执行。turn 处理函数收到 `#{ phase, last_assistant_text, stop_reason }`，返回值忽略；脚本错误同样 fail-open + 每 hook 一次告警。
+  验证：`test_rhai_loop_context_and_turn_hooks`（字符串数组返回、空 `()`、turn 观察）、`test_rhai_loop_context_unrecognized_return_warns`（非法返回告警）；`fmt/check/clippy/test --workspace` 全过（lib 701）。
 
-- [ ] **L-7** 可见 steering 注入：当前 loop context 只有隐藏尾部；扩展若要给用户显示“继续/先别改”的消息，还没有公开的 steer API。现有用户输入队列可复用，但需要定义可见性、去重和每回合上限；暂不实现。
+- [ ] **L-7** 可见 steering 注入：当前 loop context 只有隐藏尾部；扩展若要给用户显示“继续/先别改”的消息，还没有公开的 steer API。现有用户输入队列可复用，但需要定义可见性、去重和每回合上限；评估后暂缓，v1 契约建议：append-only 持久化为 user 消息、同 `(source, dedupe_key)` 去重、每回合最多 2 条 / 每条 1000 字符、只在 TurnStart 安全点注入、print 写 stderr。需要具体扩展用例再实现。
 
 ### 开源借鉴结论
 

@@ -369,7 +369,10 @@ The project is a **Cargo workspace** with two crates:
   fragments are appended as a hidden `[loop-context]` user message at the
   request tail (max 8 fragments/4000 chars, request-only, ignored by
   `PrefixGuard`), while `Extension::turn_hooks` observes `TurnStart`/`TurnEnd`
-  without injecting. Rhai exposure is still pending.
+  without injecting. Rhai exposes both through `add_loop_context_hook` /
+  `add_turn_hook`; loop context handlers return a string, a string array or
+  `()` and see only `message_count`, while turn handlers receive the turn
+  context and their return value is ignored.
 
 - **Pluggable operations** — every built-in tool (read, write, edit, bash,
   grep, find, ls) delegates filesystem/shell operations through a trait
