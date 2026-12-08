@@ -775,3 +775,56 @@
 - [x] **G-9** 生命周期钩子扩展（`UserPromptSubmit` 拒绝、`SessionEnd` 外部进程），对齐 grok 的 hook 覆盖面。
   方案：在现有 stop hook 注册表旁扩展事件枚举；属于可选增强，优先级低于 G-6～G-8。
   已实现（2026-12-07）：新增 `UserPromptContext` / `SessionEndContext` 与注册表；`Extension::user_prompt_hooks` 在用户回合前运行，`Some(reason)` 拒绝（TUI 恢复编辑器内容，print 走 `--json` 错误契约并非零退出）；`Extension::session_end_hooks` 在 TUI quit/new/switch 与 print 结束时运行。Rhai 增加 `add_user_prompt_hook` / `add_session_end_hook`；外部进程型 SessionEnd 钩子由原生扩展实现（Rhai 在进程内运行）。回归测试 `lifecycle_hook_lifecycle`、`test_rhai_lifecycle_hooks`。
+---
+
+## 第十八轮（2026-12-08，对照复审：grok-build + Reasonix）
+
+> 只读审查本地源码 `xai-org_grok-build` 与 `esengine_DeepSeek-Reasonix`，目标不是替换架构，而是判断哪些 loop 边界机制适合 rab 的技术栈地基（yoagent、DeepSeek 前缀缓存、Rust/Linux）与个人特化（单 agent、最小改动、中文）。结论：**只采纳四个小而独立的边界项；整体架构、控制面与多 agent 不搬。**
+
+### 适配矩阵
+
+| 候选 | 来源 | rab 现状 | 判定 |
+|---|---|---|---|
+| Steering 投递账本：记录 in-flight steer，未投递则重放 | grok `xai-grok-shell/.../interjection.rs` | TUI `agent.steer()` fire-and-forget，回合取消时可能丢消息 | **采纳 L-9** |
+| Goal 失败指纹：归一化验证明细，连续相同失败暂停 | grok `goal_classifier.rs` / `goal_tracker.go` | 无进展只看编辑/活动，可被注释修改或 `cargo fmt` 绕过 | **采纳 L-10** |
+| Host 归属前缀：明确“非用户直接输入” | Reasonix `steertext.go` | L-7 注入普通 user 消息，模型可能误认为用户发言 | **采纳 L-11** |
+| 前缀稳定性不变量测试 | grok `xai-chat-state/.../tests.rs` | 有 cache 诊断，但缺少请求 N 是 N+1 字节前缀的断言 | **采纳 L-12** |
+| 大工具输出 spill 到 session outputs + 指针 | Reasonix `tool_output_spill.go` | 直接截断，模型无法再读中间内容 | 暂缓 L-13 |
+| 压缩后保留旧图片路径 | grok `compaction_image_context.rs` | 只保留 `[图片 N 张]`，旧图片不可再读 | 暂缓 L-14 |
+| 回合级文件快照 / rewind | Reasonix `checkpoints` 设计 | 有对话 session tree，无代码回滚 | 暂缓 L-15（独立项目） |
+| Stationarity 扩展到最后写/bash、true noop | grok `turn.rs` | 只对只读工具做 3/5 拦截，设计如此 | 暂缓 L-16 |
+| 回合中 host notice 队列 | Reasonix `host_notice.go` | L-7 只在用户回合开始注入 | 暂缓 L-17 |
+| 预算 grace finalization / per-call cancel | Reasonix `run_budget.go` / `call_stop.go` | 需要 yoagent loop 内部注入点或每 call 取消令牌 | 暂缓 L-18 |
+| 每次请求 prune 旧 tool result | grok `request_builder.rs` | 会改写历史前缀 | **不采纳** |
+| actor/ACP/multi-agent / goal harness / todo gate / doom loop / circuit breaker | 两者 | 个人单 agent 定位 | **不采纳** |
+
+### 采纳项（待实现）
+
+- [ ] **L-9 Steering 投递账本**：TUI 为每条 `agent.steer()` 记录 in-flight 文本；`MessageStart/MessageEnd` 确认后移除；`AgentEnd` 仍未确认的消息重新排入下一回合（或恢复编辑器）。只改 TUI，不改 yoagent；必须避免重复投递。
+- [ ] **L-10 Goal 失败指纹**：对 `VerifyResult.output_tail` 做轻量归一化（去时间/临时路径/行号噪声），同 exit code + 同指纹连续 2 次即暂停/停止；即使本轮有编辑/副作用活动。接入 `GoalSupervisor`，TUI 暂停、print 停止并给出中文原因。
+- [ ] **L-11 Host 归属前缀**：L-7 注入文本前加固定的中文 host 前缀，明确“扩展/宿主引导，非用户直接输入”；仍可见、仍持久化，不改变 `SteerMessage` API。TUI/print 共用同一格式化函数。
+- [ ] **L-12 前缀稳定性测试**：在 provider 请求构造旁加测试：请求 N 的 messages 必须是请求 N+1 的字节前缀（包括 loop-context tail 被忽略/尾部追加的形态）；纯测试，无行为改动。
+
+### 暂缓项
+
+- **L-13 Tool-output spill**：适合在“新工具结果追加时”做一次 spill（append-only，不重写历史）；需要 session outputs 目录、read/grep 可追踪路径、防递归 spill。保留为 P2。
+- **L-14 旧图片路径**：在 compaction（既有缓存断点）把旧图片写入 session assets 并在摘要后附路径；需与 16 张图片预算、session 切换、图片清理一致。保留为 P2。
+- **L-15 Checkpoint/rewind**：write/edit 前快照首个触碰文件、session sidecar 存储、`/rewind` 恢复代码/对话/两者；价值高但属于独立项目，不与小修混合。
+- **L-16 Stationarity 扩展**：rab 的只读 3/5 规则是有意设计；serde_json 默认 BTreeMap 已使键序稳定。把 write/bash 纳入会带来合法重试误伤，先不扩大。
+- **L-17 回合中 host notice**：没有明确扩展用例；L-7 的回合开始注入已覆盖当前需求。
+- **L-18 预算 grace finalization / per-call cancel**：需要 yoagent 内部 finalization/cancel 注入点；本 fork 不修改 yoagent，暂缓。
+
+### 不采纳原因
+
+- **每次请求 prune 旧 tool result**：会改变历史消息前缀，导致 DeepSeek 前缀缓存 `Rewrite`；若做，只能在 compaction 这个既有断点做。
+- **actor/ACP/telemetry/multi-agent/goal harness/todo gate/doom loop/circuit breaker**：产品控制面或服务端能力，与个人单 agent CLI 定位冲突。
+- **Windows JobObject 子进程清理**：本 fork 仅 Linux + zsh；进程组清理已覆盖。
+- **整体替换 yoagent loop**：维持 D-19 结论。
+
+### 技术栈与特化复核
+
+- **yoagent 不可改**：L-9/L-10/L-11/L-12 都在 rab 侧完成；L-18、截断工具调用丢弃等需要 loop 内部注入，暂不做。
+- **DeepSeek 前缀缓存**：拒绝任何非 compaction 的历史重写；L-13 只能在追加新结果时做；L-14 只发生在 compaction 断点。
+- **Linux + zsh**：不引入 Windows 抽象；子进程继续用进程组，goal/clipboard runner 已做有界收尾。
+- **单 agent / 最小改动**：不引入 actor、ACP、多 agent、todo 面板；L-9～L-12 都不新增依赖。
+- **中文特化**：host 前缀、失败原因、TUI 状态全部中文；不重命名既有 API/字段。

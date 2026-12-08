@@ -123,3 +123,7 @@
 - [x] **D-23** 可见 steering（对应 L-7）。
   决策（2026-12-08）：采用声明式 `Extension::steer_hooks`（Rhai `add_steer_hook`），在用户发起的回合开始运行一次；返回消息通过现有 `agent.steer` 队列注入，TUI 正常展示、`MessageEnd` 持久化为 user 消息，print 随首轮 prompt 写入历史并输出到 stderr。同一回合按 `(source, dedupe_key)` 去重，最多 2 条、每条 1000 字符；空 `dedupe_key` 以文本为键。goal、stop gate、overflow retry、empty-final recovery 等宿主续跑不运行，避免扩展消息改变自驱/恢复语义；v1 不提供回合中途注入，也不新增隐藏注入或系统提示修改。
   未采用：全局可变 steer 队列/回合中途竞态注入、跨回合全局去重（会阻止状态提醒重复出现）、扩展消息写入系统提示。
+
+- [x] **D-24** grok-build / Reasonix 第二次对照复审。
+  决策（2026-12-08）：只采纳四个 rab 侧、不修改 yoagent 的边界项（待实现）——L-9 steering 投递账本、L-10 goal 失败指纹、L-11 host 归属前缀、L-12 前缀稳定性测试。L-13 工具输出 spill、L-14 压缩后图片路径、L-15 checkpoint/rewind 暂缓为 P2/独立项目；L-16 stationarity 扩展到写/bash、L-17 回合中 host notice、L-18 预算 grace/per-call cancel 暂缓，因为会扩大误伤或需要 yoagent loop 内部注入点。
+  不采纳：每次请求 prune 旧 tool result（破坏 DeepSeek 前缀缓存）、actor/ACP/telemetry/multi-agent/goal harness/todo gate/doom loop/circuit breaker（产品控制面）、Windows JobObject（仅 Linux）。
