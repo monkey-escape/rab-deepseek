@@ -352,6 +352,52 @@ mod tests {
         fs::remove_dir_all(&d).ok();
     }
 
+    /// PASS17：Rhai 侧按“有效条目”计数，空串/重复项不能挤掉后面的有效消息。
+    #[test]
+    fn test_rhai_steer_valid_entries_survive_empty_prefix() {
+        use crate::extension::SteerContext;
+
+        let d = td("steer-valid-count");
+        let p = d.join("steer_valid.rhai");
+        fs::write(
+            &p,
+            r#"
+                fn steer_items(_ctx) {
+                    let out = [];
+                    for i in 0..40 {
+                        out.push("");
+                    }
+                    out.push(#{ dedupe_key: "dup", text: "dup" });
+                    out.push(#{ dedupe_key: "dup", text: "dup" });
+                    out.push("valid");
+                    out
+                }
+
+                fn on_load() {
+                    let ext = Extension("steer-valid");
+                    ext.add_steer_hook(steer_items);
+                    ext
+                }
+            "#,
+        )
+        .unwrap();
+
+        let ext = rhai::load_plugin(&p).unwrap();
+        let hooks = ext.steer_hooks();
+        assert_eq!(hooks.len(), 1);
+        let out = (hooks[0].hook)(&SteerContext {
+            prompt: "fix",
+            message_count: 0,
+        });
+        assert_eq!(
+            out.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            vec!["dup", "valid"],
+            "空串应跳过，同 key 只保留一条"
+        );
+
+        fs::remove_dir_all(&d).ok();
+    }
+
     /// L-6：loop context 钩子返回无法识别的类型时 fail-open（不注入），
     /// 但必须写一次可见告警。
     #[test]

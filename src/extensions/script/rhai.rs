@@ -486,9 +486,10 @@ struct RhaiHookFn(Arc<FnPtr>, Arc<EngineAst>, String);
 /// 避免日志与状态栏被逐请求刷屏。按 hook label 去重，进程内共享。
 static HOOK_WARNED_ONCE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Rhai 数组返回值最多扫描的元素数；native 每回合只保留 2 条，留出过滤
-/// 空白/重复项的余量，同时避免为超大数组整体 clone。
-const MAX_RHAI_STEER_SCAN: usize = 16;
+/// Rhai steering 数组最多扫描的元素数与有效消息数；native 每回合只保留
+/// 2 条，这里的上限用于避免超大数组整体 clone，同时给空项/重复项留余量。
+const MAX_RHAI_STEER_ELEMENTS: usize = 64;
+const MAX_RHAI_STEER_MESSAGES: usize = 16;
 
 fn warn_hook_once(label: &str, message: String) {
     let first = {
@@ -793,45 +794,68 @@ impl RhaiHookFn {
         }
         if let Ok(array) = result.as_array_ref() {
             let mut messages = Vec::new();
-            if array.len() > MAX_RHAI_STEER_SCAN {
+            let mut keys: Vec<String> = Vec::new();
+            if array.len() > MAX_RHAI_STEER_ELEMENTS {
                 warn_hook_once(
                     &self.2,
                     format!(
                         "警告：扩展钩子「{}」返回数组包含 {} 个元素，仅扫描前 {} 个",
                         self.2,
                         array.len(),
-                        MAX_RHAI_STEER_SCAN
+                        MAX_RHAI_STEER_ELEMENTS
                     ),
                 );
             }
-            for value in array.iter().take(MAX_RHAI_STEER_SCAN) {
-                if let Ok(text) = value.clone().into_string() {
-                    messages.push(SteerMessage {
-                        dedupe_key: String::new(),
-                        text,
-                    });
-                    continue;
-                }
-                if let Ok(map) = value.as_map_ref() {
-                    match steer_message_from_map(&map) {
-                        Some(message) => messages.push(message),
-                        None => warn_hook_once(
-                            &self.2,
-                            format!(
-                                "警告：扩展钩子「{}」返回的 map 缺少非空 text，已忽略该条 steering",
-                                self.2
-                            ),
-                        ),
+            for value in array.iter().take(MAX_RHAI_STEER_ELEMENTS) {
+                let message = if let Ok(text) = value.clone().into_string() {
+                    let text = text.trim();
+                    if text.is_empty() {
+                        continue;
                     }
+                    SteerMessage {
+                        dedupe_key: String::new(),
+                        text: text.to_string(),
+                    }
+                } else if let Ok(map) = value.as_map_ref() {
+                    match steer_message_from_map(&map) {
+                        Some(message) => message,
+                        None => {
+                            warn_hook_once(
+                                &self.2,
+                                format!(
+                                    "警告：扩展钩子「{}」返回的 map 缺少非空 text，已忽略该条 steering",
+                                    self.2
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    warn_hook_once(
+                        &self.2,
+                        format!(
+                            "警告：扩展钩子「{}」返回数组中包含无法识别的元素（应为字符串或 #{{ dedupe_key, text }}），已忽略",
+                            self.2
+                        ),
+                    );
+                    continue;
+                };
+                let key = {
+                    let key = message.dedupe_key.trim();
+                    if key.is_empty() {
+                        message.text.clone()
+                    } else {
+                        key.to_string()
+                    }
+                };
+                if keys.iter().any(|existing| existing == &key) {
                     continue;
                 }
-                warn_hook_once(
-                    &self.2,
-                    format!(
-                        "警告：扩展钩子「{}」返回数组中包含无法识别的元素（应为字符串或 #{{ dedupe_key, text }}），已忽略",
-                        self.2
-                    ),
-                );
+                keys.push(key);
+                messages.push(message);
+                if messages.len() >= MAX_RHAI_STEER_MESSAGES {
+                    break;
+                }
             }
             return messages;
         }
