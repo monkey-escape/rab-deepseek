@@ -18,7 +18,7 @@
 - `cargo fmt --all`：通过（2026-12-07，PASS7 残余修复）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 754（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-08，PASS16 OCR 修复后）
+- `cargo test --workspace`：lib 757（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-08，PASS17 补审修复后）
 - PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
 - PASS13（2026-12-07）：L-4 loop context 注入、L-5 turn 观察钩子与 L-6 Rhai 暴露完成；L-7 可见 steering 评估后暂缓。
 
@@ -732,6 +732,23 @@
   已解决（2026-12-08）：Rhai 侧最多扫描 16 个元素，超出时单次告警；native 仍执行 2 条/1000 字符预算。
 - [x] **P3-89** 剪贴板 runner 在子进程已回收后仍对裸 pid 调 `killpg`：若后代已离开进程组，pgid 可能被复用，既可能误杀无关组，也无法解除读取线程阻塞。
   已解决（2026-12-08）：读取端改为非阻塞 + stop 标志，子进程退出后线程自行退出；`killpg` 只在子进程未回收的超时/等待错误路径调用。
+
+### PASS17 修复 diff 补审
+
+> 对 `2840b6b^..HEAD` 的修复 diff 再做一轮完整 OCR：6 文件、0 失败、10 条意见（session `288abbda`）。以下为重审新增项，全部修复。
+
+- [x] **P2-72** 非阻塞读取只重试 `WouldBlock`；`EINTR` 会让信号打断的 `read` 直接报“读取失败”。
+  已解决（2026-12-08）：`Interrupted` 直接继续下一轮读取。
+- [x] **P2-73** 副作用分类仍有缺口：`find -fprintf`、`sort -no`/`tree -ao` 合并短选项、`sort --out=`/`-T`/`--compress-program`、sed 脚本中的 `w/W/e` 与 `-f` 都会写文件/执行命令，却可能被判只读。
+  已解决（2026-12-08）：扩展识别规则并在整条 sed 命令上检查脚本写动作；测试覆盖这些形式。
+- [x] **P2-74** channel 缓冲竞态：后台线程已成功发送 `Ok(path)` 后接收端被丢弃，路径随消息一起丢失，临时文件泄漏。
+  已解决（2026-12-08）：新增 `TempImageFile` Drop guard，channel/接收端任何时机丢弃都会清理；转交时 `into_path` 解除 guard。
+- [x] **P3-90** `fcntl` 设置非阻塞失败时用 `?` 直接返回，已 spawn 的子进程无人回收。
+  已解决（2026-12-08）：失败路径先 `killpg` 并 `wait()` 回收，再返回错误。
+- [x] **P3-91** 读取线程 5ms 忙轮询造成空转与额外延迟。
+  已解决（2026-12-08）：Unix 下用 `poll(2)` 等待可读（50ms 上限），非 Unix 保留 sleep 回退。
+- [x] **P3-92** Rhai steering 按原始元素数截断，前 16 个空串/重复项会挤掉后续有效消息。
+  已解决（2026-12-08）：扫描最多 64 个元素但只对有效、去重后的消息计数（上限 16），并补测试。
 
 ---
 
