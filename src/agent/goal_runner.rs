@@ -56,7 +56,6 @@ pub async fn run_verification(
 
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
-            group_guard.disarm();
             let stdout_stuck = stdout_task.finish().await;
             let stderr_stuck = stderr_task.finish().await;
             if stdout_stuck || stderr_stuck {
@@ -64,6 +63,9 @@ pub async fn run_verification(
                 // 留下的后台进程继续改动工作区。
                 kill_process_group(pid);
             }
+            // guard 要等读取任务收尾后再解除：若 future 在 500ms 宽限期内
+            // 被取消，仍应由 guard 杀掉进程组。
+            group_guard.disarm();
             let text = combine_output(&stdout_buf, &stderr_buf);
             VerifyResult {
                 success: status.success(),

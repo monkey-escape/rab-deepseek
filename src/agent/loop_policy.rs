@@ -367,15 +367,32 @@ fn is_read_only_bash_command(command: &str) -> bool {
     let mut rest = tokens.peekable();
     match program {
         "cat" | "grep" | "rg" | "ls" | "head" | "tail" | "wc" | "pwd" | "which" | "whereis"
-        | "stat" | "file" | "du" | "tree" | "jq" | "sort" | "uniq" | "cut" | "basename"
-        | "dirname" | "realpath" | "echo" | "printf" | "test" | "true" | "false" | "sleep"
-        | "date" => true,
-        "find" => {
-            !rest.any(|token| matches!(token, "-exec" | "-execdir" | "-delete" | "-ok" | "-okdir"))
-        }
-        "sed" => {
-            !rest.any(|token| token == "-i" || token.starts_with("-i") || token == "--in-place")
-        }
+        | "stat" | "file" | "du" | "jq" | "cut" | "basename" | "dirname" | "realpath" | "echo"
+        | "printf" | "test" | "true" | "false" | "sleep" | "date" => true,
+        "find" => !rest.any(|token| {
+            matches!(
+                token,
+                "-exec"
+                    | "-execdir"
+                    | "-delete"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fls"
+            )
+        }),
+        "sed" => !rest.any(|token| {
+            if token.starts_with("--") {
+                token == "--in-place" || token.starts_with("--in-place=")
+            } else {
+                // 短选项可能合并（-ni、-Ei）：只要包含 i 就是原位修改。
+                token.starts_with('-') && token[1..].contains('i')
+            }
+        }),
+        "sort" => !rest.any(|token| token.starts_with("-o") || token.starts_with("--output")),
+        "uniq" => rest.filter(|token| !token.starts_with('-')).count() < 2,
+        "tree" => !rest.any(|token| token.starts_with("-o") || token.starts_with("--output")),
         "git" => {
             let subcommand = rest.next().unwrap_or_default();
             let writes_output = rest.any(|token| token.starts_with("--output"));
@@ -656,6 +673,9 @@ mod tests {
             "find src -name '*.rs'",
             "sed 's/a/b/' src/lib.rs",
             "cargo tree",
+            "sort src/lib.rs",
+            "uniq src/lib.rs",
+            "tree src",
         ] {
             assert!(
                 is_read_only_bash_command(command),
@@ -664,7 +684,15 @@ mod tests {
         }
         for command in [
             "sed -i s/a/b/ src/lib.rs",
-            "sed --in-place s/a/b/ src/lib.rs",
+            "sed -ni 's/a/b/p' src/lib.rs",
+            "sed -Ei 's/a/b/' src/lib.rs",
+            "sed --in-place=.bak s/a/b/ src/lib.rs",
+            "sort -o out.txt src/lib.rs",
+            "sort --output=out.txt src/lib.rs",
+            "uniq src/lib.rs out.txt",
+            "tree -o out.txt src",
+            "find src -fprint out.txt",
+            "find src -fls out.txt",
             "git apply fix.patch",
             "git diff --output=diff.txt",
             "find src -delete",
