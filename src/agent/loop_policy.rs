@@ -378,21 +378,46 @@ fn is_read_only_bash_command(command: &str) -> bool {
                     | "-ok"
                     | "-okdir"
                     | "-fprint"
+                    | "-fprintf"
                     | "-fprint0"
                     | "-fls"
             )
         }),
-        "sed" => !rest.any(|token| {
+        "sed" => {
+            // 脚本可能带空格（`'s/a/b/w out.txt'`），split_whitespace 会
+            // 打散，因此在整条命令上额外检查写文件/执行命令动作。
+            let script_writes = trimmed.contains("w ")
+                || trimmed.contains("w/")
+                || trimmed.contains("W ")
+                || trimmed.contains("W/")
+                || trimmed.contains("e ");
+            !script_writes
+                && !rest.any(|token| {
+                    if token.starts_with("--") {
+                        token == "--in-place"
+                            || token.starts_with("--in-place=")
+                            || token.starts_with("--file")
+                    } else if token.starts_with('-') {
+                        // 短选项可能合并（-ni、-Ei、-f script）。
+                        token[1..].contains('i') || token[1..].contains('f')
+                    } else {
+                        false
+                    }
+                })
+        }
+        "uniq" => rest.filter(|token| !token.starts_with('-')).count() < 2,
+        "sort" | "tree" => !rest.any(|token| {
             if token.starts_with("--") {
-                token == "--in-place" || token.starts_with("--in-place=")
+                // 长选项支持无歧义缩写：--out=、--output=；sort 的
+                // compress-program 会执行外部程序，临时目录也会写盘。
+                token.starts_with("--out")
+                    || token.starts_with("--compress-program")
+                    || token.starts_with("--temporary-directory")
             } else {
-                // 短选项可能合并（-ni、-Ei）：只要包含 i 就是原位修改。
-                token.starts_with('-') && token[1..].contains('i')
+                // 短选项可能合并（sort -no、tree -ao）；-T 指定临时目录。
+                token.starts_with('-') && (token[1..].contains('o') || token[1..].contains('T'))
             }
         }),
-        "sort" => !rest.any(|token| token.starts_with("-o") || token.starts_with("--output")),
-        "uniq" => rest.filter(|token| !token.starts_with('-')).count() < 2,
-        "tree" => !rest.any(|token| token.starts_with("-o") || token.starts_with("--output")),
         "git" => {
             let subcommand = rest.next().unwrap_or_default();
             let writes_output = rest.any(|token| token.starts_with("--output"));
@@ -689,9 +714,18 @@ mod tests {
             "sed --in-place=.bak s/a/b/ src/lib.rs",
             "sort -o out.txt src/lib.rs",
             "sort --output=out.txt src/lib.rs",
+            "sort -no out.txt src/lib.rs",
+            "sort --out=out.txt src/lib.rs",
+            "sort -T /tmp src/lib.rs",
+            "sort --compress-program=./helper src/lib.rs",
             "uniq src/lib.rs out.txt",
             "tree -o out.txt src",
+            "tree -ao out.txt src",
+            "sed -n 's/a/b/w out.txt' src/lib.rs",
+            "sed 'e touch x' src/lib.rs",
+            "sed -f script.sed src/lib.rs",
             "find src -fprint out.txt",
+            "find src -fprintf out.txt '%p\\n'",
             "find src -fls out.txt",
             "git apply fix.patch",
             "git diff --output=diff.txt",
