@@ -125,6 +125,6 @@
   未采用：全局可变 steer 队列/回合中途竞态注入、跨回合全局去重（会阻止状态提醒重复出现）、扩展消息写入系统提示。
 
 - [x] **D-24** grok-build / Reasonix 第二次对照复审。
-  决策（2026-12-08）：只采纳四个 rab 侧、不修改 yoagent 的边界项（已实现）——L-9 steering 投递账本、L-10 goal 失败指纹、L-11 host 归属前缀、L-12 前缀稳定性测试。L-13 工具输出 spill、L-14 压缩后图片路径、L-15 checkpoint/rewind 暂缓为 P2/独立项目；L-16 stationarity 扩展到写/bash、L-17 回合中 host notice、L-18 预算 grace/per-call cancel 暂缓，因为会扩大误伤或需要 yoagent loop 内部注入点。
+  决策（2026-12-08）：只采纳四个 rab 侧、不修改 yoagent 的边界项（已实现）——L-9 steering 投递账本、L-10 goal 失败指纹、L-11 host 归属前缀、L-12 前缀稳定性测试。其余候选（L-13 工具输出 spill、L-14 压缩后图片路径、L-15 checkpoint/rewind、L-16 stationarity 扩展到写/bash、L-17 回合中 host notice、L-18 预算 grace/per-call cancel）保留在审查记录中，标记为“排除（不符合项目方向）”，不进入 backlog、不再跟踪：它们需要新增资产层/控制面、会误伤合法重试或必须修改 yoagent。
   实现口径（2026-12-08）：L-9 仅覆盖 TUI 用户 steer，确认事件为非恢复 user `MessageEnd`，`AgentEnd`/停止/重建时未确认项转入下一回合预加载消息并提示，扩展 host steer 不进入账本；L-10 连续相同指纹即停止（不依赖编辑数），默认 checkpoint 先暂停、用户 `/goal continue` 重置指纹给两次新机会，print 与 `--checkpoint-every 0` 直接停止；L-11 使用固定前缀 `[扩展引导，非用户直接输入]`，TUI/print 共用；L-12 在 `openai_compat` 断言请求 N 的 messages 是 N+1 的字节前缀。全部测试与全量验证见 `HANDOVER_REVIEW.md` 第十八轮。
   不采纳：每次请求 prune 旧 tool result（破坏 DeepSeek 前缀缓存）、actor/ACP/telemetry/multi-agent/goal harness/todo gate/doom loop/circuit breaker（产品控制面）、Windows JobObject（仅 Linux）。
