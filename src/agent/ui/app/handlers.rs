@@ -155,6 +155,97 @@ pub fn user_agent_message(text: &str) -> yoagent::types::AgentMessage {
     })
 }
 
+/// TUI 用户 steer 的投递账本。
+///
+/// `agent.steer()` 是 fire-and-forget：回合在 yoagent 取走队列前报错/取消时，
+/// 消息不会产生 `MessageEnd`，也就不会持久化。账本按文本 FIFO 记录在途
+/// steer，收到对应 user `MessageEnd` 后确认；回合结束时仍未确认的重新排入
+/// 下一回合，避免静默丢失。
+#[derive(Debug, Default)]
+pub struct SteerLedger {
+    pending: Vec<String>,
+}
+
+impl SteerLedger {
+    pub fn queue(&mut self, text: String) {
+        self.pending.push(text);
+    }
+
+    /// 确认最早的一条同文本 steer 已投递；返回是否命中。
+    pub fn confirm(&mut self, text: &str) -> bool {
+        if let Some(index) = self.pending.iter().position(|pending| pending == text) {
+            self.pending.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn drain(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+/// 回合结束时核对 steer 投递：把仍在 agent 队列或账本中的文本转成
+/// `saved_queued_msgs`，下一回合作为 preloaded user 消息发送。
+///
+/// 未匹配账本的队列消息（例如扩展在回合开始注入的 steering）留在 agent
+/// 队列中，不改变现有语义。
+pub(super) fn reconcile_pending_steers(app: &mut App) -> usize {
+    let queued = app
+        .agent
+        .as_ref()
+        .map(|agent| agent.take_steering_queue())
+        .unwrap_or_default();
+    let mut keep = Vec::new();
+    let mut undelivered = Vec::new();
+    for message in queued {
+        let text = crate::agent::types::message_text(&message);
+        if app.pending_steers.confirm(&text) {
+            undelivered.push(text);
+        } else {
+            keep.push(message);
+        }
+    }
+    if let Some(agent) = app.agent.as_ref()
+        && !keep.is_empty()
+    {
+        agent.steer_all(keep);
+    }
+    undelivered.extend(app.pending_steers.drain());
+    let count = undelivered.len();
+    if count > 0 {
+        for text in undelivered {
+            app.saved_queued_msgs.push(user_agent_message(&text));
+        }
+        show_status(app, format!("{count} 条引导消息未送达，已排入下一回合。"));
+    }
+    count
+}
+
+#[cfg(test)]
+mod steer_ledger_tests {
+    use super::SteerLedger;
+
+    #[test]
+    fn ledger_confirms_fifo_and_drains_remaining() {
+        let mut ledger = SteerLedger::default();
+        ledger.queue("same".to_string());
+        ledger.queue("same".to_string());
+        ledger.queue("other".to_string());
+        assert!(ledger.confirm("same"));
+        assert!(ledger.confirm("same"));
+        assert!(!ledger.confirm("same"));
+        assert!(!ledger.confirm("missing"));
+        assert_eq!(ledger.drain(), vec!["other".to_string()]);
+        assert!(ledger.is_empty());
+    }
+}
+
 /// Handle keyboard input. Mirrors pi's InteractiveMode key dispatch.
 pub fn handle_input(app: &mut App, tui: &mut TUI, term: &mut ProcessTerminal, key: &KeyEvent) {
     // ── Session picker input handling ──

@@ -19,6 +19,11 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
         let ev = &event;
         if let E::MessageEnd { message } = ev {
             let recovery = crate::agent::recovery::is_recovery_message(message);
+            if crate::agent::types::message_is_user(message) && !recovery {
+                // L-9：确认 TUI steer 已由 yoagent 消费并持久化。
+                app.pending_steers
+                    .confirm(&crate::agent::types::message_text(message));
+            }
             if crate::agent::types::message_is_user(message)
                 && !recovery
                 && let Some(ref mut s) = app.session
@@ -260,6 +265,9 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
                 .stop_requested
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
+                // 先把账本中未投递的 steer 转成下一回合预加载消息，
+                // 再保存扩展/其它队列，避免重复。
+                super::handlers::reconcile_pending_steers(app);
                 if let Some(ref agent) = app.agent {
                     app.saved_queued_msgs
                         .append(&mut agent.take_steering_queue());
@@ -283,6 +291,8 @@ pub fn handle_agent_event(app: &mut App, event: yoagent::types::AgentEvent) {
             }
             // Pi-compatible: schedule auto-compaction check after agent ends.
             app.pending_auto_compact = app.auto_compact;
+            // L-9：回合真正结束时，仍未确认投递的 steer 排入下一回合。
+            super::handlers::reconcile_pending_steers(app);
             let mut recovery_requested = false;
             let mut terminal_error = false;
             let mut overflow_detected = false;

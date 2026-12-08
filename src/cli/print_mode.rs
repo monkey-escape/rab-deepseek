@@ -247,8 +247,9 @@ pub async fn run_print_mode(
     let user_message = crate::agent::types::user_message_with_images(&message, &images);
     let mut initial_prompts = vec![AgentMessage::Llm(user_message.clone())];
     for steer in &steer_messages {
+        let text = crate::extension::host_steer_text(&steer.text);
         initial_prompts.push(AgentMessage::Llm(
-            crate::agent::types::user_message_with_images(&steer.text, &[]),
+            crate::agent::types::user_message_with_images(&text, &[]),
         ));
     }
     // 本轮实际发送的完整 prompt 批次；溢出重试必须连同 steering 一起

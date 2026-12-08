@@ -27,6 +27,14 @@ pub use types::{
 
 use crate::settings::Settings;
 
+/// L-7 可见 steering 的 host 归属前缀：模型能区分扩展/宿主引导与用户原话。
+pub const HOST_STEER_PREFIX: &str = "[扩展引导，非用户直接输入]";
+
+/// 给 L-7 steering 文本加 host 归属前缀；仍作为普通 user 消息持久化。
+pub fn host_steer_text(text: &str) -> String {
+    format!("{HOST_STEER_PREFIX} {text}")
+}
+
 /// Check whether an extension is currently enabled.
 /// Builtin extensions are always enabled. Otherwise, check the settings overrides,
 /// falling back to the extension's `default_state()`.

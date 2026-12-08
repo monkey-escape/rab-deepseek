@@ -112,8 +112,11 @@ async fn print_mode_persists_visible_steer_messages() {
         .collect();
     assert_eq!(
         user_texts,
-        vec!["hello".to_string(), "先跑测试再改代码".to_string()],
-        "用户消息 + steering 消息都应按顺序持久化"
+        vec![
+            "hello".to_string(),
+            rab::extension::host_steer_text("先跑测试再改代码")
+        ],
+        "用户消息 + host 归属的 steering 消息都应按顺序持久化"
     );
 
     clear_steer_hooks();

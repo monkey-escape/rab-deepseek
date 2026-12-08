@@ -210,6 +210,9 @@ pub struct App {
         std::sync::mpsc::Receiver<Result<crate::util::clipboard_image::TempImageFile, String>>,
     >,
 
+    /// TUI 在途 steer 的投递账本（L-9）。
+    pub pending_steers: super::handlers::SteerLedger,
+
     /// Overlay result signal — set by overlay callbacks, checked by main loop.
     pub overlay_result_signal: Rc<RefCell<Option<OverlayResult>>>,
 
@@ -605,6 +608,7 @@ impl App {
                 None
             },
             pending_image_paste: None,
+            pending_steers: super::handlers::SteerLedger::default(),
             overlay_result_signal: Rc::new(RefCell::new(None)),
             pending_scoped_ids: Rc::new(RefCell::new(None)),
             pending_settings_change: Rc::new(RefCell::new(None)),
@@ -789,6 +793,8 @@ impl App {
         self.pending_preloaded_msgs = None;
         // 丢弃后台剪贴板读取；channel 缓冲中的 TempImageFile 会自行清理。
         self.pending_image_paste = None;
+        // 跨会话不保留未投递的 steer。
+        self.pending_steers.drain();
         self.recovery = crate::agent::recovery::RecoveryState::default();
         self.recovery_submission = false;
         self.saved_queued_msgs.clear();
@@ -1367,6 +1373,7 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
         // 下一次提交会按当前配置重建。
         if should_rebuild_agent(app.pending_agent_rebuild, app.is_streaming) {
             // 丢弃旧 Agent 前保留已入队的 steer/follow-up 消息，下一回合重发。
+            super::handlers::reconcile_pending_steers(&mut app);
             if let Some(ref agent) = app.agent {
                 app.saved_queued_msgs.extend(agent.take_steering_queue());
                 app.saved_queued_msgs.extend(agent.take_follow_up_queue());

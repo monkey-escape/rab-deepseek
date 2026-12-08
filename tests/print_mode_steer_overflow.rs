@@ -261,8 +261,13 @@ async fn overflow_retry_prunes_and_resends_the_whole_steer_batch() {
     }
 
     for text in ["hello", "steer-one", "steer-two"] {
+        let expected = if text == "hello" {
+            text.to_string()
+        } else {
+            rab::extension::host_steer_text(text)
+        };
         assert_eq!(
-            count_user_messages(&session, text),
+            count_user_messages(&session, &expected),
             1,
             "会话上下文里 {text} 只能保留一份"
         );
@@ -369,8 +374,13 @@ async fn recovery_turn_overflow_keeps_the_persisted_prompt_batch() {
     );
 
     for text in ["hello", "steer-one", "steer-two"] {
+        let expected = if text == "hello" {
+            text.to_string()
+        } else {
+            rab::extension::host_steer_text(text)
+        };
         assert_eq!(
-            count_user_messages(&session, text),
+            count_user_messages(&session, &expected),
             1,
             "会话上下文里 {text} 只能保留一份"
         );

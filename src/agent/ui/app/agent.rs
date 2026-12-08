@@ -146,6 +146,7 @@ pub fn submit_message(app: &mut App, message: String) {
             let steer_msg = super::user_agent_message(&expanded);
             if let Some(ref agent) = app.agent {
                 agent.steer(steer_msg);
+                app.pending_steers.queue(expanded.clone());
                 app.status_text = Some("技能/模板引导消息已发送".into());
             }
             return;
@@ -185,6 +186,7 @@ pub fn submit_message(app: &mut App, message: String) {
         let steer_msg = super::user_agent_message(&trimmed);
         if let Some(ref agent) = app.agent {
             agent.steer(steer_msg);
+            app.pending_steers.queue(trimmed.clone());
             app.status_text = Some("引导消息已发送——将在下一步处理".into());
         }
         // Reset overflow recovery for the steer'd message
@@ -522,7 +524,9 @@ pub async fn start_agent_loop(
     // 队列，因此会像用户输入一样展示并持久化；宿主续跑不运行。
     if should_run_steer_hooks(turn_start, recovery_submission) {
         for steer in crate::extension::run_steer_hooks(&message, steer_message_count) {
-            agent.steer(super::user_agent_message(&steer.text));
+            agent.steer(super::user_agent_message(
+                &crate::extension::host_steer_text(&steer.text),
+            ));
         }
     }
 
