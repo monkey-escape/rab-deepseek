@@ -784,6 +784,8 @@ impl App {
         self.tool_call_start_times.clear();
         self.pending_submit = None;
         self.pending_preloaded_msgs = None;
+        // 丢弃后台剪贴板读取；线程发送失败时会自行清理临时文件。
+        self.pending_image_paste = None;
         self.recovery = crate::agent::recovery::RecoveryState::default();
         self.recovery_submission = false;
         self.saved_queued_msgs.clear();

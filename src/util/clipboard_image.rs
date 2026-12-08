@@ -8,7 +8,8 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// 支持的图片 MIME；顺序即选择优先级（PNG 截图最常用）。
@@ -212,13 +213,26 @@ fn run_bounded(
         .stderr
         .take()
         .ok_or_else(|| format!("无法读取 {program} 的 stderr"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        set_nonblocking(stdout.as_raw_fd())
+            .map_err(|err| format!("设置 {program} stdout 非阻塞失败：{err}"))?;
+        set_nonblocking(stderr.as_raw_fd())
+            .map_err(|err| format!("设置 {program} stderr 非阻塞失败：{err}"))?;
+    }
     let (stdout_tx, stdout_rx) = mpsc::channel();
     let (stderr_tx, stderr_rx) = mpsc::channel();
+    // 子进程退出后置位：读取线程用非阻塞 read 轮询，不再阻塞在不属于
+    // 本进程的后代所持有的管道上（也避免对已回收 pid 再做 killpg）。
+    let stop = Arc::new(AtomicBool::new(false));
+    let stdout_stop = Arc::clone(&stop);
     std::thread::spawn(move || {
-        let _ = stdout_tx.send(read_bounded(stdout, stdout_limit));
+        let _ = stdout_tx.send(read_bounded(stdout, stdout_limit, &stdout_stop));
     });
+    let stderr_stop = Arc::clone(&stop);
     std::thread::spawn(move || {
-        let _ = stderr_tx.send(read_bounded(stderr, MAX_METADATA_BYTES));
+        let _ = stderr_tx.send(read_bounded(stderr, MAX_METADATA_BYTES, &stderr_stop));
     });
 
     let started = Instant::now();
@@ -227,6 +241,7 @@ fn run_bounded(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if started.elapsed() >= timeout {
+                    stop.store(true, Ordering::Relaxed);
                     kill_process_group(pid);
                     let _ = child.wait();
                     return Err(format!(
@@ -237,6 +252,7 @@ fn run_bounded(
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(err) => {
+                stop.store(true, Ordering::Relaxed);
                 kill_process_group(pid);
                 let _ = child.wait();
                 return Err(format!("等待 {program} 失败：{err}"));
@@ -244,8 +260,9 @@ fn run_bounded(
         }
     };
 
-    let stdout = wait_reader(stdout_rx, program, pid)?;
-    let stderr = wait_reader(stderr_rx, program, pid)?;
+    stop.store(true, Ordering::Relaxed);
+    let stdout = wait_reader(stdout_rx, program)?;
+    let stderr = wait_reader(stderr_rx, program)?;
     Ok(CommandOutput {
         status,
         stdout,
@@ -283,21 +300,13 @@ fn spawn_command(program: &str, args: &[&str]) -> Result<std::process::Child, St
 fn wait_reader(
     rx: mpsc::Receiver<std::io::Result<Vec<u8>>>,
     program: &str,
-    pid: Option<u32>,
 ) -> Result<Vec<u8>, String> {
     match rx.recv_timeout(READER_GRACE) {
         Ok(result) => result.map_err(|err| format!("读取 {program} 输出失败：{err}")),
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             Err(format!("{program} 输出读取线程异常退出。"))
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            // 子进程已退出但后代仍持有管道：杀进程组让 EOF 到达。
-            kill_process_group(pid);
-            match rx.recv_timeout(READER_GRACE) {
-                Ok(result) => result.map_err(|err| format!("读取 {program} 输出失败：{err}")),
-                Err(_) => Err(format!("{program} 输出读取超时。")),
-            }
-        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!("{program} 输出读取超时。")),
     }
 }
 
@@ -307,8 +316,8 @@ fn kill_process_group(pid: Option<u32>) {
         unsafe {
             // SAFETY: killpg 只发送信号，不涉及内存安全。pid 来自本模块
             // spawn 的子进程，且 pre_exec 已 setpgid(0,0) 建立独立进程组；
-            // 调用发生在子进程超时仍存活、或刚退出而后代可能仍持有管道的
-            // 短窗口内，属于 best-effort 清理（组已消失时返回 ESRCH）。
+            // 这里只在子进程尚未回收（超时/try_wait 错误）时调用，组要么
+            // 仍属于该子进程，要么已消失（ESRCH），不会针对已回收的裸 pid。
             libc::killpg(pid as libc::pid_t, libc::SIGKILL);
         }
     }
@@ -316,10 +325,43 @@ fn kill_process_group(pid: Option<u32>) {
     let _ = pid;
 }
 
-fn read_bounded(reader: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
+fn read_bounded(
+    mut reader: impl Read,
+    limit: usize,
+    stop: &AtomicBool,
+) -> std::io::Result<Vec<u8>> {
+    let target = limit.saturating_add(1);
     let mut bytes = Vec::new();
-    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    let mut chunk = [0u8; 8192];
+    while bytes.len() < target {
+        let want = (target - bytes.len()).min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Err(err),
+        }
+    }
     Ok(bytes)
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

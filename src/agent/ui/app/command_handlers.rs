@@ -49,6 +49,7 @@ fn handle_image_command(app: &mut App, args: &str) {
     }
 
     if args.eq_ignore_ascii_case("clear") {
+        app.pending_image_paste = None;
         crate::util::clipboard_image::cleanup_temp_images(&app.pending_images);
         app.pending_images.clear();
         show_status(app, "已清空待发送图片。".to_string());
@@ -86,7 +87,12 @@ fn handle_image_command(app: &mut App, args: &str) {
             let result = crate::util::clipboard_image::read_clipboard_image().and_then(|image| {
                 crate::util::clipboard_image::write_temp_image(&image.bytes, image.mime)
             });
-            let _ = tx.send(result);
+            if let Err(err) = tx.send(result)
+                && let Ok(path) = err.0
+            {
+                // 接收端已被 /image clear 或会话切换丢弃：删除刚写出的临时文件。
+                crate::util::clipboard_image::cleanup_temp_images(std::slice::from_ref(&path));
+            }
         });
         app.pending_image_paste = Some(rx);
         show_status(app, "正在读取剪贴板图片…".to_string());
