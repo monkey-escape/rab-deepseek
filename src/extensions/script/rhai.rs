@@ -486,6 +486,10 @@ struct RhaiHookFn(Arc<FnPtr>, Arc<EngineAst>, String);
 /// 避免日志与状态栏被逐请求刷屏。按 hook label 去重，进程内共享。
 static HOOK_WARNED_ONCE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Rhai 数组返回值最多扫描的元素数；native 每回合只保留 2 条，留出过滤
+/// 空白/重复项的余量，同时避免为超大数组整体 clone。
+const MAX_RHAI_STEER_SCAN: usize = 16;
+
 fn warn_hook_once(label: &str, message: String) {
     let first = {
         let Ok(mut warned) = HOOK_WARNED_ONCE.lock() else {
@@ -789,7 +793,18 @@ impl RhaiHookFn {
         }
         if let Ok(array) = result.as_array_ref() {
             let mut messages = Vec::new();
-            for value in array.iter() {
+            if array.len() > MAX_RHAI_STEER_SCAN {
+                warn_hook_once(
+                    &self.2,
+                    format!(
+                        "警告：扩展钩子「{}」返回数组包含 {} 个元素，仅扫描前 {} 个",
+                        self.2,
+                        array.len(),
+                        MAX_RHAI_STEER_SCAN
+                    ),
+                );
+            }
+            for value in array.iter().take(MAX_RHAI_STEER_SCAN) {
                 if let Ok(text) = value.clone().into_string() {
                     messages.push(SteerMessage {
                         dedupe_key: String::new(),
