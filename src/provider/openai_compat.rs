@@ -1303,6 +1303,38 @@ mod tests {
     }
 
     #[test]
+    fn request_body_extends_existing_messages_without_rewriting_prefix() {
+        let (mut config, mc) = test_config();
+        config.messages = replay_messages();
+        let first = build_request_body(&config, &mc, &deepseek_compat(), None, None);
+        let first_messages = first["messages"].as_array().expect("messages");
+
+        config.messages.push(Message::ToolResult {
+            tool_call_id: "call_1".into(),
+            tool_name: "read".into(),
+            content: vec![Content::Text {
+                text: "file contents".into(),
+            }],
+            is_error: false,
+            timestamp: 0,
+        });
+        config.messages.push(Message::User {
+            content: vec![Content::Text {
+                text: "next".into(),
+            }],
+            timestamp: 0,
+        });
+        let second = build_request_body(&config, &mc, &deepseek_compat(), None, None);
+        let second_messages = second["messages"].as_array().expect("messages");
+        assert!(second_messages.len() > first_messages.len());
+        assert_eq!(
+            serde_json::to_vec(first_messages).unwrap(),
+            serde_json::to_vec(&second_messages[..first_messages.len()]).unwrap(),
+            "请求 N 的消息数组必须是请求 N+1 的字节前缀"
+        );
+    }
+
+    #[test]
     fn replay_without_reasoning_flag_turns_thinking_into_text() {
         let (mut config, mc) = test_config();
         config.messages = replay_messages();
