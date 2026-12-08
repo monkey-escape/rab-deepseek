@@ -377,12 +377,18 @@ The project is a **Cargo workspace** with two crates:
   Visible steering (`Extension::steer_hooks`, Rhai `add_steer_hook`) runs once
   at the start of a user-originated turn and injects returned messages through
   the normal steering queue, so they are displayed and persisted as user
-  messages (append-only). Host continuations (goal, stop gate, overflow retry,
-  empty-final recovery) skip these hooks. Per turn the registry deduplicates by
-  `(source, dedupe_key)` and caps output at 2 messages of 1000 chars; Rhai
-  handlers see `#{ prompt, message_count }` and return strings,
+  messages (append-only). Every injected text carries the fixed host prefix
+  `[扩展引导，非用户直接输入]`, making the extension origin explicit without
+  changing the `SteerMessage` API. Host continuations (goal, stop gate, overflow
+  retry, empty-final recovery) skip these hooks. Per turn the registry
+  deduplicates by `(source, dedupe_key)` and caps output at 2 messages of 1000
+  chars; Rhai handlers see `#{ prompt, message_count }` and return strings,
   `#{ dedupe_key, text }` maps, arrays of either, or `()`. Print mode writes
   steer text to stderr before the first prompt.
+  The TUI also keeps a FIFO delivery ledger for its own in-flight user steers:
+  a non-recovery user `MessageEnd` confirms an entry, while `AgentEnd`, a
+  requested stop or an agent rebuild requeue unconfirmed text as
+  `saved_queued_msgs` for the next turn instead of dropping it silently.
 
 - **Pluggable operations** — every built-in tool (read, write, edit, bash,
   grep, find, ls) delegates filesystem/shell operations through a trait
@@ -425,8 +431,12 @@ The project is a **Cargo workspace** with two crates:
   (cap 50), 1-hour goal budget, 900-second verification timeout, TUI pauses
   for `/goal continue` after every failed verification (`--checkpoint-every 0`
   disables). Hard brakes include iteration/time/cost limits, two consecutive
-  failed rounds without edits or side-effecting tool activity, provider errors,
-  context overflow, stationarity stops and user interrupts. TUI uses
+  failed rounds without edits or side-effecting tool activity, two consecutive
+  failures with the same normalized fingerprint (exit code plus output tail
+  with runtime noise erased), provider errors, context overflow, stationarity
+  stops and user interrupts. The fingerprint survives edits because it compares
+  the failure surface, not the activity; an explicit `/goal continue` clears it
+  so the user grants two fresh attempts. TUI uses
   `/goal start|status|continue|stop`; print mode uses `--goal/--goal-verify`
   and ignores interactive checkpoints. Continuations are visible, persisted
   user messages (never hidden loop context); goal state is in-memory only and

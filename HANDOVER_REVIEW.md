@@ -2,7 +2,7 @@
 
 > 用途：跨会话交接的唯一审查记录。所有审查发现都在这里登记、跟踪、关闭；不再保留一次性审查报告。
 > 关联文档：需要产品决策或结论有分歧的条目见 [`HANDOVER_DISPUTES.md`](HANDOVER_DISPUTES.md)。
-> 基线：`7e54181`（master）+ 当前工作区改动。
+> 基线：`ae7ac07`（master）+ L-9～L-12 工作区改动。
 
 ## 状态约定
 
@@ -15,12 +15,13 @@
 
 ## 验证基线（最近一次）
 
-- `cargo fmt --all`：通过（2026-12-07，PASS7 残余修复）
+- `cargo fmt --all`：通过（2026-12-08，L-9～L-12 实现后）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 757（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-08，PASS17 补审修复后）
+- `cargo test --workspace`：lib 762（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-08，L-9～L-12 实现后）
 - PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
 - PASS13（2026-12-07）：L-4 loop context 注入、L-5 turn 观察钩子与 L-6 Rhai 暴露完成；L-7 可见 steering 评估后暂缓。
+- PASS18（2026-12-08）：grok-build / Reasonix 对照复审的 L-9～L-12 全部实现并验证（见第十八轮）。
 
 ---
 
@@ -798,12 +799,16 @@
 | 每次请求 prune 旧 tool result | grok `request_builder.rs` | 会改写历史前缀 | **不采纳** |
 | actor/ACP/multi-agent / goal harness / todo gate / doom loop / circuit breaker | 两者 | 个人单 agent 定位 | **不采纳** |
 
-### 采纳项（待实现）
+### 采纳项（已实现）
 
-- [ ] **L-9 Steering 投递账本**：TUI 为每条 `agent.steer()` 记录 in-flight 文本；`MessageStart/MessageEnd` 确认后移除；`AgentEnd` 仍未确认的消息重新排入下一回合（或恢复编辑器）。只改 TUI，不改 yoagent；必须避免重复投递。
-- [ ] **L-10 Goal 失败指纹**：对 `VerifyResult.output_tail` 做轻量归一化（去时间/临时路径/行号噪声），同 exit code + 同指纹连续 2 次即暂停/停止；即使本轮有编辑/副作用活动。接入 `GoalSupervisor`，TUI 暂停、print 停止并给出中文原因。
-- [ ] **L-11 Host 归属前缀**：L-7 注入文本前加固定的中文 host 前缀，明确“扩展/宿主引导，非用户直接输入”；仍可见、仍持久化，不改变 `SteerMessage` API。TUI/print 共用同一格式化函数。
-- [ ] **L-12 前缀稳定性测试**：在 provider 请求构造旁加测试：请求 N 的 messages 必须是请求 N+1 的字节前缀（包括 loop-context tail 被忽略/尾部追加的形态）；纯测试，无行为改动。
+- [x] **L-9 Steering 投递账本**：TUI 为每条 `agent.steer()` 记录 in-flight 文本；`MessageStart/MessageEnd` 确认后移除；`AgentEnd` 仍未确认的消息重新排入下一回合（或恢复编辑器）。只改 TUI，不改 yoagent；必须避免重复投递。
+  已解决（2026-12-08；`src/agent/ui/app/handlers.rs` 新增 `SteerLedger` 与 `reconcile_pending_steers`，`agent.rs` 两条 TUI steer 路径入账，非恢复 user `MessageEnd` 确认，`AgentEnd`/停止/agent 重建核对；未确认项进入 `saved_queued_msgs` 并显示中文状态，扩展 host steer 原样留队；会话重置清空账本。测试 `steer_ledger_tests::ledger_confirms_fifo_and_drains_remaining`；全量验证见顶部）。
+- [x] **L-10 Goal 失败指纹**：对 `VerifyResult.output_tail` 做轻量归一化（去时间/临时路径/行号噪声），同 exit code + 同指纹连续 2 次即暂停/停止；即使本轮有编辑/副作用活动。接入 `GoalSupervisor`，TUI 暂停、print 停止并给出中文原因。
+  已解决（2026-12-08；`goal.rs` 新增 `normalize_failure_output`/`failure_fingerprint`，连续相同指纹在无进展检查之后、预算检查之前停止，原因为“连续 2 轮验证失败且输出完全相同”；成功与 `/goal continue` 清空指纹。默认 checkpoint 仍先暂停，用户继续即重置指纹；print 与 `--checkpoint-every 0` 直接触发停止。测试 `identical_failures_stop_even_when_edits_happened`、`different_failure_output_keeps_goal_running`、`failure_fingerprint_ignores_runtime_noise`；全量验证见顶部）。
+- [x] **L-11 Host 归属前缀**：L-7 注入文本前加固定的中文 host 前缀，明确“扩展/宿主引导，非用户直接输入”；仍可见、仍持久化，不改变 `SteerMessage` API。TUI/print 共用同一格式化函数。
+  已解决（2026-12-08；`extension::HOST_STEER_PREFIX` 与 `host_steer_text` 统一格式化，TUI 注入与 print 首批 prompt 共用；`tests/print_mode_steer.rs` 与 `print_mode_steer_overflow.rs` 断言持久化文本带前缀，原始文本仍只出现一次；全量验证见顶部）。
+- [x] **L-12 前缀稳定性测试**：在 provider 请求构造旁加测试：请求 N 的 messages 必须是请求 N+1 的字节前缀（包括 loop-context tail 被忽略/尾部追加的形态）；纯测试，无行为改动。
+  已解决（2026-12-08；`openai_compat.rs` 新增 `request_body_extends_existing_messages_without_rewriting_prefix`，先构造请求 N，再追加 ToolResult 与 User 构造请求 N+1，逐字节断言 N 的 `messages` 是 N+1 的前缀；纯测试无行为改动；全量验证见顶部）。
 
 ### 暂缓项
 
