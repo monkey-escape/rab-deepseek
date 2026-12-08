@@ -6,7 +6,10 @@
 //! - 续跑提示由调用方作为**可见、持久化**的 user 消息提交，不使用隐藏注入；
 //! - 所有刹车（轮数/时长/费用/无进展/人工 checkpoint）都在本模块内判定。
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+use regex::Regex;
 
 pub const DEFAULT_MAX_ITERATIONS: u32 = 28;
 pub const MAX_ITERATIONS_CAP: u32 = 50;
@@ -242,6 +245,9 @@ pub struct GoalSupervisor {
     no_progress_rounds: u32,
     last_edited_files: usize,
     last_activity: usize,
+    /// 上一轮失败验证的归一化指纹；连续相同失败视为卡死。
+    last_failure_fingerprint: Option<String>,
+    same_failure_rounds: u32,
 }
 
 impl GoalSupervisor {
@@ -256,6 +262,8 @@ impl GoalSupervisor {
             no_progress_rounds: 0,
             last_edited_files: 0,
             last_activity: 0,
+            last_failure_fingerprint: None,
+            same_failure_rounds: 0,
         }
     }
 
@@ -333,6 +341,8 @@ impl GoalSupervisor {
         self.last_verify = Some(result.clone());
         if result.success {
             self.phase = GoalPhase::Completed;
+            self.last_failure_fingerprint = None;
+            self.same_failure_rounds = 0;
             return GoalAction::Complete {
                 notice: format!(
                     "目标完成：验证命令通过（{}/{} 轮，耗时 {}）。",
@@ -356,6 +366,19 @@ impl GoalSupervisor {
                 "连续 {} 轮既未修改文件也未执行命令且验证失败，目标已停止。",
                 self.no_progress_rounds
             ));
+        }
+
+        // 同一个验证失败在连续两轮中完全复现，即使本轮有编辑/命令活动，
+        // 也说明当前修改没有改变失败面；停止空转。
+        let fingerprint = failure_fingerprint(&result);
+        if self.last_failure_fingerprint.as_deref() == Some(fingerprint.as_str()) {
+            self.same_failure_rounds = self.same_failure_rounds.saturating_add(1);
+        } else {
+            self.last_failure_fingerprint = Some(fingerprint);
+            self.same_failure_rounds = 1;
+        }
+        if self.same_failure_rounds >= 2 {
+            return self.stop("连续 2 轮验证失败且输出完全相同，目标已停止。");
         }
 
         if let Some(reason) = self.budget_stop_reason(cost_now_usd) {
@@ -407,6 +430,9 @@ impl GoalSupervisor {
             };
         }
         self.phase = GoalPhase::Running;
+        // 用户显式继续后重新给两次相同的失败机会。
+        self.last_failure_fingerprint = None;
+        self.same_failure_rounds = 0;
         let prompt = match self.last_verify.as_ref() {
             Some(result) => self.continue_prompt(result),
             None => format!(
@@ -591,6 +617,50 @@ fn format_duration(duration: Duration) -> String {
     }
 }
 
+/// 归一化验证输出中的时间/临时路径/地址/行号噪声，用于判断两轮失败是否
+/// 是同一个卡点。保留错误码与测试名等实质内容。
+fn normalize_failure_output(text: &str) -> String {
+    static DURATION: OnceLock<Regex> = OnceLock::new();
+    static ADDRESS: OnceLock<Regex> = OnceLock::new();
+    static TIMESTAMP: OnceLock<Regex> = OnceLock::new();
+    static LOCATION: OnceLock<Regex> = OnceLock::new();
+    let duration = DURATION.get_or_init(|| {
+        Regex::new(r"\b\d+(?:\.\d+)?\s*(?:ms|msec|millis|s|sec|secs|seconds)\b")
+            .expect("valid duration regex")
+    });
+    let address =
+        ADDRESS.get_or_init(|| Regex::new(r"\b0x[0-9a-fA-F]+\b").expect("valid address regex"));
+    let timestamp = TIMESTAMP.get_or_init(|| {
+        Regex::new(r"\b\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+\b").expect("valid timestamp regex")
+    });
+    let location =
+        LOCATION.get_or_init(|| Regex::new(r"(?P<path>[^\s:]+):\d+:\d+").expect("valid loc regex"));
+    let temp_dir = std::env::temp_dir().to_string_lossy().to_string();
+    let mut out = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let line = line.replace(&temp_dir, "<tmp>");
+        let line = duration.replace_all(&line, "<dur>");
+        let line = address.replace_all(&line, "<addr>");
+        let line = timestamp.replace_all(&line, "<ts>");
+        let line = location.replace_all(&line, "${path}:<loc>");
+        out.push_str(&line.to_ascii_lowercase());
+        out.push('\n');
+    }
+    out
+}
+
+fn failure_fingerprint(result: &VerifyResult) -> String {
+    format!(
+        "exit={:?}\n{}",
+        result.exit_code,
+        normalize_failure_output(&result.output_tail)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +686,13 @@ mod tests {
             output_tail: "test failed".to_string(),
             duration: Duration::from_millis(120),
             timed_out: false,
+        }
+    }
+
+    fn failure_with(output: impl Into<String>) -> VerifyResult {
+        VerifyResult {
+            output_tail: output.into(),
+            ..failure()
         }
     }
 
@@ -680,7 +757,7 @@ mod tests {
     #[test]
     fn stops_at_max_iterations() {
         let mut goal = GoalSupervisor::new(spec(2, 0), 0.0);
-        for _ in 0..2 {
+        for round in 0..2 {
             assert_eq!(
                 goal.on_turn_finished(
                     TurnOutcome {
@@ -691,7 +768,7 @@ mod tests {
                 ),
                 Some(GoalAction::Verify)
             );
-            let action = goal.on_verification(failure(), 0.0);
+            let action = goal.on_verification(failure_with(format!("failure-{round}")), 0.0);
             if goal.iterations_done() == 2 {
                 assert!(
                     matches!(&action, GoalAction::Stop { reason } if reason.contains("最大轮数")),
@@ -741,7 +818,7 @@ mod tests {
     #[test]
     fn edits_reset_the_no_progress_counter() {
         let mut goal = GoalSupervisor::new(spec(5, 0), 0.0);
-        for edited in [0, 1, 0] {
+        for (round, edited) in [0, 1, 0].into_iter().enumerate() {
             assert_eq!(
                 goal.on_turn_finished(
                     TurnOutcome {
@@ -752,7 +829,7 @@ mod tests {
                 ),
                 Some(GoalAction::Verify)
             );
-            let action = goal.on_verification(failure(), 0.0);
+            let action = goal.on_verification(failure_with(format!("failure-{round}")), 0.0);
             if goal.iterations_done() < 3 {
                 assert!(
                     matches!(action, GoalAction::Continue { .. }),
@@ -773,10 +850,9 @@ mod tests {
             Some(GoalAction::Verify)
         );
         assert!(matches!(
-            goal.on_verification(failure(), 0.0),
+            goal.on_verification(failure_with("failure-1"), 0.0),
             GoalAction::Continue { .. }
         ));
-
         // 第 2 轮只执行了非验证命令（如 sed -i），即使没有 write/edit
         // 也必须重置无进展计数。
         assert_eq!(
@@ -791,17 +867,17 @@ mod tests {
             Some(GoalAction::Verify)
         );
         assert!(matches!(
-            goal.on_verification(failure(), 0.0),
+            goal.on_verification(failure_with("failure-2"), 0.0),
             GoalAction::Continue { .. }
         ));
 
         // 第 3、4 轮再次无进展；第 4 轮才是连续第 2 轮，应停止。
-        for _ in 0..2 {
+        for round in 0..2 {
             assert_eq!(
                 goal.on_turn_finished(TurnOutcome::default(), 0.0),
                 Some(GoalAction::Verify)
             );
-            let action = goal.on_verification(failure(), 0.0);
+            let action = goal.on_verification(failure_with(format!("failure-{}", round + 3)), 0.0);
             if goal.iterations_done() < 4 {
                 assert!(
                     matches!(action, GoalAction::Continue { .. }),
@@ -841,6 +917,74 @@ mod tests {
         assert!(
             !goal.status_text().contains("最近验证"),
             "超预算时不应启动验证命令"
+        );
+    }
+
+    #[test]
+    fn identical_failures_stop_even_when_edits_happened() {
+        let mut goal = GoalSupervisor::new(spec(5, 0), 0.0);
+        for round in 0..2 {
+            assert_eq!(
+                goal.on_turn_finished(
+                    TurnOutcome {
+                        edited_files: 1,
+                        activity: 1,
+                        ..Default::default()
+                    },
+                    0.0
+                ),
+                Some(GoalAction::Verify)
+            );
+            let action = goal.on_verification(failure_with("same failure"), 0.0);
+            if round == 0 {
+                assert!(matches!(action, GoalAction::Continue { .. }));
+            } else {
+                assert!(
+                    matches!(&action, GoalAction::Stop { reason } if reason.contains("输出完全相同")),
+                    "expected identical-failure stop, got {action:?}"
+                );
+            }
+        }
+        assert!(matches!(goal.phase(), GoalPhase::Stopped(_)));
+    }
+
+    #[test]
+    fn different_failure_output_keeps_goal_running() {
+        let mut goal = GoalSupervisor::new(spec(5, 0), 0.0);
+        for output in ["failure-one", "failure-two"] {
+            assert_eq!(
+                goal.on_turn_finished(
+                    TurnOutcome {
+                        edited_files: 1,
+                        ..Default::default()
+                    },
+                    0.0
+                ),
+                Some(GoalAction::Verify)
+            );
+            assert!(matches!(
+                goal.on_verification(failure_with(output), 0.0),
+                GoalAction::Continue { .. }
+            ));
+        }
+        assert_eq!(*goal.phase(), GoalPhase::Running);
+    }
+
+    #[test]
+    fn failure_fingerprint_ignores_runtime_noise() {
+        let path = std::env::temp_dir().join("fingerprint.rs");
+        let first = format!(
+            "error at {}:12:3 after 120ms addr 0xdeadbeef",
+            path.display()
+        );
+        let second = format!("error at {}:99:8 after 3s addr 0x1234", path.display());
+        assert_eq!(
+            normalize_failure_output(&first),
+            normalize_failure_output(&second)
+        );
+        assert_ne!(
+            normalize_failure_output("E0308: mismatched types"),
+            normalize_failure_output("E0309: other error")
         );
     }
 
