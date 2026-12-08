@@ -33,6 +33,36 @@ pub struct ClipboardImage {
     pub mime: &'static str,
 }
 
+/// 临时图片路径守卫：尚未转交给 UI 时被丢弃会自动删除文件。
+///
+/// 后台读取线程把结果放进 channel 后，接收端可能因会话切换/`/image clear`
+/// 直接丢弃；Drop guard 保证 channel 缓冲里的路径也不会泄漏。
+#[derive(Debug)]
+pub struct TempImageFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempImageFile {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    /// 转交所有权；调用方负责后续清理或加入待发送图片。
+    pub fn into_path(mut self) -> PathBuf {
+        self.armed = false;
+        std::mem::take(&mut self.path)
+    }
+}
+
+impl Drop for TempImageFile {
+    fn drop(&mut self) {
+        if self.armed {
+            cleanup_temp_images(std::slice::from_ref(&self.path));
+        }
+    }
+}
+
 /// 从剪贴板读取第一张受支持图片。
 ///
 /// 优先尝试 `wl-paste`（Wayland），失败且存在 `xclip` 时回退到 X11；
@@ -216,11 +246,31 @@ fn run_bounded(
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        set_nonblocking(stdout.as_raw_fd())
-            .map_err(|err| format!("设置 {program} stdout 非阻塞失败：{err}"))?;
-        set_nonblocking(stderr.as_raw_fd())
-            .map_err(|err| format!("设置 {program} stderr 非阻塞失败：{err}"))?;
+        if let Err(err) = set_nonblocking(stdout.as_raw_fd()) {
+            kill_process_group(pid);
+            let _ = child.wait();
+            return Err(format!("设置 {program} stdout 非阻塞失败：{err}"));
+        }
+        if let Err(err) = set_nonblocking(stderr.as_raw_fd()) {
+            kill_process_group(pid);
+            let _ = child.wait();
+            return Err(format!("设置 {program} stderr 非阻塞失败：{err}"));
+        }
     }
+    #[cfg(unix)]
+    let stdout_fd = {
+        use std::os::unix::io::AsRawFd;
+        Some(stdout.as_raw_fd())
+    };
+    #[cfg(unix)]
+    let stderr_fd = {
+        use std::os::unix::io::AsRawFd;
+        Some(stderr.as_raw_fd())
+    };
+    #[cfg(not(unix))]
+    let stdout_fd: Option<i32> = None;
+    #[cfg(not(unix))]
+    let stderr_fd: Option<i32> = None;
     let (stdout_tx, stdout_rx) = mpsc::channel();
     let (stderr_tx, stderr_rx) = mpsc::channel();
     // 子进程退出后置位：读取线程用非阻塞 read 轮询，不再阻塞在不属于
@@ -228,11 +278,16 @@ fn run_bounded(
     let stop = Arc::new(AtomicBool::new(false));
     let stdout_stop = Arc::clone(&stop);
     std::thread::spawn(move || {
-        let _ = stdout_tx.send(read_bounded(stdout, stdout_limit, &stdout_stop));
+        let _ = stdout_tx.send(read_bounded(stdout, stdout_limit, &stdout_stop, stdout_fd));
     });
     let stderr_stop = Arc::clone(&stop);
     std::thread::spawn(move || {
-        let _ = stderr_tx.send(read_bounded(stderr, MAX_METADATA_BYTES, &stderr_stop));
+        let _ = stderr_tx.send(read_bounded(
+            stderr,
+            MAX_METADATA_BYTES,
+            &stderr_stop,
+            stderr_fd,
+        ));
     });
 
     let started = Instant::now();
@@ -329,6 +384,7 @@ fn read_bounded(
     mut reader: impl Read,
     limit: usize,
     stop: &AtomicBool,
+    fd: Option<i32>,
 ) -> std::io::Result<Vec<u8>> {
     let target = limit.saturating_add(1);
     let mut bytes = Vec::new();
@@ -338,16 +394,41 @@ fn read_bounded(
         match reader.read(&mut chunk[..want]) {
             Ok(0) => break,
             Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            // 信号（如 SIGCHLD）会打断 read；输出本身仍然有效。
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                wait_readable(fd, Duration::from_millis(50));
             }
             Err(err) => return Err(err),
         }
     }
     Ok(bytes)
+}
+
+#[cfg(unix)]
+fn wait_readable(fd: Option<i32>, timeout: Duration) {
+    if let Some(fd) = fd {
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe {
+            // SAFETY: pollfd 指向本栈上的单个有效结构，poll 只读写该结构；
+            // 超时保证调用有界返回，EINTR 时直接进入下一轮 read 重试。
+            libc::poll(&mut pollfd, 1, timeout.as_millis() as i32);
+        }
+    } else {
+        std::thread::sleep(timeout);
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_readable(_fd: Option<i32>, timeout: Duration) {
+    std::thread::sleep(timeout);
 }
 
 #[cfg(unix)]
@@ -409,6 +490,24 @@ mod tests {
         }
         cleanup_temp_images(std::slice::from_ref(&path));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn temp_image_guard_cleans_when_dropped() {
+        let path = write_temp_image(b"x", "image/png").unwrap();
+        let file = TempImageFile::new(path.clone());
+        drop(file);
+        assert!(!path.exists(), "Drop guard 应清理临时图片");
+    }
+
+    #[test]
+    fn temp_image_guard_disarms_on_into_path() {
+        let path = write_temp_image(b"x", "image/png").unwrap();
+        let file = TempImageFile::new(path.clone());
+        let handed_off = file.into_path();
+        assert_eq!(handed_off, path);
+        assert!(path.exists(), "转交所有权后 guard 不应删除文件");
+        cleanup_temp_images(std::slice::from_ref(&path));
     }
 
     #[test]

@@ -205,7 +205,10 @@ pub struct App {
     pub pending_command_result: Option<CommandResult>,
 
     /// 后台剪贴板读取结果；结果到达后在主循环中登记为待发送图片。
-    pub pending_image_paste: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    /// `TempImageFile` 的 Drop guard 负责丢弃 channel 缓冲时清理临时文件。
+    pub pending_image_paste: Option<
+        std::sync::mpsc::Receiver<Result<crate::util::clipboard_image::TempImageFile, String>>,
+    >,
 
     /// Overlay result signal — set by overlay callbacks, checked by main loop.
     pub overlay_result_signal: Rc<RefCell<Option<OverlayResult>>>,
@@ -784,7 +787,7 @@ impl App {
         self.tool_call_start_times.clear();
         self.pending_submit = None;
         self.pending_preloaded_msgs = None;
-        // 丢弃后台剪贴板读取；线程发送失败时会自行清理临时文件。
+        // 丢弃后台剪贴板读取；channel 缓冲中的 TempImageFile 会自行清理。
         self.pending_image_paste = None;
         self.recovery = crate::agent::recovery::RecoveryState::default();
         self.recovery_submission = false;
