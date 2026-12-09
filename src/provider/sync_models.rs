@@ -194,15 +194,13 @@ fn api_key_for(
     provider: &Map<String, Value>,
     auth: &crate::provider::auth::AuthStorage,
 ) -> Option<String> {
-    auth.api_key(provider_id)
-        .filter(|k| !k.is_empty())
-        .or_else(|| {
-            let env_var = provider
-                .get("env")
-                .and_then(|e| e.get("apiKey"))
-                .and_then(Value::as_str)?;
-            std::env::var(env_var).ok().filter(|k| !k.is_empty())
-        })
+    auth.api_key(provider_id).or_else(|| {
+        let env_var = provider
+            .get("env")
+            .and_then(|e| e.get("apiKey"))
+            .and_then(Value::as_str)?;
+        crate::provider::auth::normalize_api_key(std::env::var(env_var).ok())
+    })
 }
 
 /// Merge the endpoint's model metadata into a provider definition.

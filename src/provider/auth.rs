@@ -289,14 +289,15 @@ impl AuthStorage {
 
     // ── Read operations (from cache) ───────────────────────────
 
-    /// Get the API key for a provider. Returns None if not configured.
+    /// Get the normalized API key for a provider. Returns None if not configured
+    /// or the stored value is empty/whitespace-only.
     pub fn api_key(&self, provider: &str) -> Option<String> {
         self.cache
             .lock()
             .unwrap()
             .get(provider)
-            .map(|cred| match cred {
-                AuthCredential::ApiKey { key } => key.clone(),
+            .and_then(|cred| match cred {
+                AuthCredential::ApiKey { key } => normalize_api_key(Some(key.clone())),
             })
     }
 
@@ -319,8 +320,9 @@ impl AuthStorage {
 
     /// Set an API key credential for a provider.
     pub fn set_api_key(&self, provider: &str, api_key: &str) -> anyhow::Result<()> {
+        let k = normalize_api_key(Some(api_key.to_string()))
+            .ok_or_else(|| anyhow::anyhow!("API key 不能为空"))?;
         let p = provider.to_string();
-        let k = api_key.to_string();
         self.modify_all(move |auth| {
             let mut map = auth;
             map.insert(p, AuthCredential::ApiKey { key: k });
@@ -490,9 +492,69 @@ pub fn modify_credential(
     default_storage().modify(provider, f)
 }
 
+/// Normalize an API key candidate: trim whitespace and treat empty as absent.
+pub(crate) fn normalize_api_key(value: Option<String>) -> Option<String> {
+    value
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+}
+
+/// 启动预检：DeepSeek key 缺失或只有空白时返回可操作的中文错误。
+///
+/// 这里只做本地检查，不访问网络；非空但无效的 key 仍由首次请求的 401 暴露。
+pub fn require_deepseek_api_key(api_key: &str) -> anyhow::Result<()> {
+    if !api_key.trim().is_empty() {
+        return Ok(());
+    }
+    let auth_path = FileAuthStorageBackend::default_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "~/.rab/agent/auth.json".to_string());
+    anyhow::bail!(
+        "未配置 DeepSeek API key，已阻止启动。\n\
+         请设置环境变量 DEEPSEEK_API_KEY，或写入 {auth_path}：\n\
+         export DEEPSEEK_API_KEY=sk-...\n\
+         {{\"deepseek\": {{\"type\": \"api_key\", \"key\": \"sk-...\"}}}}\n\
+         配置后重新运行 rab。"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_deepseek_api_key_rejects_empty_or_whitespace() {
+        for key in ["", "   ", "\n\t"] {
+            let err = require_deepseek_api_key(key).unwrap_err().to_string();
+            assert!(err.contains("DEEPSEEK_API_KEY"), "err={err}");
+            assert!(err.contains("auth.json"), "err={err}");
+            assert!(err.contains("\"deepseek\""), "err={err}");
+        }
+    }
+
+    #[test]
+    fn require_deepseek_api_key_accepts_nonempty() {
+        require_deepseek_api_key("sk-test").unwrap();
+    }
+
+    #[test]
+    fn api_key_is_trimmed_and_blank_is_missing() {
+        let storage = AuthStorage::in_memory_with(
+            r#"{"deepseek":{"type":"api_key","key":"  sk-test  \r\n"}}"#,
+        );
+        assert_eq!(storage.api_key("deepseek").as_deref(), Some("sk-test"));
+
+        let blank =
+            AuthStorage::in_memory_with(r#"{"deepseek":{"type":"api_key","key":"   \r\n"}}"#);
+        assert!(blank.api_key("deepseek").is_none());
+    }
+
+    #[test]
+    fn set_api_key_rejects_blank_input() {
+        let storage = AuthStorage::in_memory();
+        assert!(storage.set_api_key("deepseek", "   \r\n").is_err());
+        assert!(storage.api_key("deepseek").is_none());
+    }
 
     /// 打开/加锁失败时返回错误与空缓存，不得 panic。
     #[test]

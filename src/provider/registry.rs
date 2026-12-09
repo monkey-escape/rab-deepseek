@@ -11,6 +11,7 @@ use anyhow::bail;
 use yoagent::provider::model::{CostConfig, ModelConfig};
 use yoagent::types::Usage;
 
+use crate::provider::auth::normalize_api_key;
 use crate::provider::compat::RabOpenAiCompat;
 use crate::provider::models;
 
@@ -42,6 +43,13 @@ pub struct ProviderRegistry {
     entries: Vec<models::ProviderEntry>,
     /// Auth storage for API key lookups.
     auth_storage: crate::provider::auth::AuthStorage,
+}
+
+/// Prefer a stored (already normalized by `AuthStorage::api_key`) key over an
+/// environment value. This helper only normalizes the env side. Kept pure so
+/// fallback behavior is testable without mutating the process environment.
+fn choose_api_key(stored: Option<String>, env: Option<String>) -> Option<String> {
+    stored.or_else(|| normalize_api_key(env))
 }
 
 impl ProviderRegistry {
@@ -137,11 +145,13 @@ impl ProviderRegistry {
     ) -> Option<ResolvedModel> {
         let model_config = entry.models.iter().find(|m| m.id == model_id)?.clone();
         let env_var = entry.env_var_name();
-        let api_key = self
-            .auth_storage
-            .api_key(&entry.id)
-            .or_else(|| std::env::var(env_var).ok())
-            .unwrap_or_default();
+        // 空白 key 视同缺失，并允许它继续回退到环境变量；所有消费者共享
+        // 同一个规范化结果，避免预检通过但实际请求仍发送未 trim 的 key。
+        let api_key = choose_api_key(
+            self.auth_storage.api_key(&entry.id),
+            std::env::var(env_var).ok(),
+        )
+        .unwrap_or_default();
 
         Some(ResolvedModel {
             model_config,
@@ -245,13 +255,7 @@ impl ProviderRegistry {
     pub fn configured_providers(&self) -> Vec<String> {
         self.entries
             .iter()
-            .filter_map(|e| {
-                if self.auth_storage.api_key(&e.id).is_some() {
-                    Some(e.id.clone())
-                } else {
-                    None
-                }
-            })
+            .filter_map(|e| self.auth_storage.api_key(&e.id).map(|_| e.id.clone()))
             .collect()
     }
 
@@ -264,14 +268,7 @@ impl ProviderRegistry {
         self.entries
             .iter()
             .find(|e| e.id == provider_id)
-            .and_then(|e| {
-                let env_name = e.env_var_name();
-                if std::env::var(env_name).is_ok() {
-                    Some(())
-                } else {
-                    None
-                }
-            })
+            .and_then(|e| normalize_api_key(std::env::var(e.env_var_name()).ok()))
             .is_some()
     }
 
@@ -286,11 +283,7 @@ impl ProviderRegistry {
             .find(|e| e.id == provider_id)
             .and_then(|e| {
                 let env_name = e.env_var_name();
-                if std::env::var(env_name).is_ok() {
-                    Some(env_name.to_string())
-                } else {
-                    None
-                }
+                normalize_api_key(std::env::var(env_name).ok()).map(|_| env_name.to_string())
             });
 
         let configured = has_stored || env_var.is_some();
@@ -352,6 +345,29 @@ mod tests {
         ProviderRegistry::load(&dir).expect("load builtin models")
     }
 
+    /// A one-provider registry with an isolated auth backend and env var.
+    fn test_registry(env_var: &str, auth_json: &str) -> ProviderRegistry {
+        let mut r = registry();
+        let mc = ModelConfig::custom(
+            yoagent::provider::model::ApiProtocol::OpenAiCompletions,
+            "test-provider".to_string(),
+            "https://test.invalid/v1".to_string(),
+            "test-model".to_string(),
+            "Test Model".to_string(),
+        );
+        r.entries = vec![crate::provider::models::ProviderEntry {
+            id: "test-provider".into(),
+            name: "Test".into(),
+            models: vec![mc],
+            compats: Default::default(),
+            thinking_maps: Default::default(),
+            input_modalities: Default::default(),
+            env_var_hint: Some(env_var.into()),
+        }];
+        r.auth_storage = crate::provider::auth::AuthStorage::in_memory_with(auth_json);
+        r
+    }
+
     #[test]
     fn resolve_bare_model_id() {
         let r = registry();
@@ -393,6 +409,41 @@ mod tests {
         let resolved = r.resolve("vendor/model-x", None).unwrap();
         assert_eq!(resolved.model_config.id, "vendor/model-x");
         assert_eq!(resolved.model_config.provider, "test-provider");
+    }
+
+    #[test]
+    fn resolved_api_key_is_trimmed() {
+        let r = test_registry(
+            "RAB_TEST_UNSET_KEY",
+            r#"{"test-provider":{"type":"api_key","key":"  sk-test  \r\n"}}"#,
+        );
+        let resolved = r.resolve("test-model", None).unwrap();
+        assert_eq!(resolved.api_key, "sk-test");
+        assert!(r.provider_has_auth("test-provider"));
+        assert_eq!(r.configured_providers(), vec!["test-provider".to_string()]);
+    }
+
+    #[test]
+    fn choose_api_key_prefers_stored_and_normalizes_env() {
+        assert_eq!(
+            choose_api_key(Some("stored".into()), Some("  env  \n".into())).as_deref(),
+            Some("stored")
+        );
+        assert_eq!(
+            choose_api_key(None, Some("  env  \n".into())).as_deref(),
+            Some("env")
+        );
+        assert_eq!(choose_api_key(None, Some("  ".into())), None);
+    }
+
+    #[test]
+    fn blank_stored_key_is_not_configured() {
+        let r = test_registry(
+            "RAB_TEST_UNSET_KEY",
+            r#"{"test-provider":{"type":"api_key","key":"   \r\n"}}"#,
+        );
+        assert!(r.api_key_for_provider("test-provider").is_none());
+        assert!(r.configured_providers().is_empty());
     }
 
     #[test]
