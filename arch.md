@@ -1115,6 +1115,16 @@ Pi-compatible credential store using the `AuthStorageBackend` pattern
 (File / InMemory variants) with file locking.
 Moved from the old `src/auth.rs` to `src/provider/auth.rs`.
 
+Startup preflight is local-only: the effective `deepseek` key is resolved from
+`ResolvedModel`, `~/.rab/agent/auth.json`, or `DEEPSEEK_API_KEY`, trimmed, and
+rejected when empty. Only the `deepseek` provider is gated (and the unresolved
+default endpoint); a custom provider keeps its own key handling and never falls
+back to the DeepSeek credential. TUI startup stops before terminal raw mode, and
+print mode checks after its local commands (so `/doctor`, `/session`,
+`/cache-stats`, `/history` and `/memory` work without a key). The preflight makes
+no network request and does not write the session or prompt; a non-empty invalid
+key still surfaces as the provider's first-request 401.
+
 ---
 
 ## Prompt templates (`src/agent/prompt_templates.rs`) — ~612 lines

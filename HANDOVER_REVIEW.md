@@ -15,10 +15,10 @@
 
 ## 验证基线（最近一次）
 
-- `cargo fmt --all`：通过（2026-12-08，L-9～L-12 实现后）
+- `cargo fmt --all`：通过（2026-12-09，启动 key 预检后）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 762（+1 ignored 基准）、tui 299、auth 9、cli_smoke 17、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-08，L-9～L-12 实现后）
+- `cargo test --workspace`：lib 773（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-09，OCR 启动预检审查修复后）
 - PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
 - PASS13（2026-12-07）：L-4 loop context 注入、L-5 turn 观察钩子与 L-6 Rhai 暴露完成；L-7 可见 steering 评估后暂缓。
 - PASS18（2026-12-08）：grok-build / Reasonix 对照复审的 L-9～L-12 全部实现并验证（见第十八轮）。
@@ -835,3 +835,18 @@
 - **Linux + zsh**：不引入 Windows 抽象；子进程继续用进程组，goal/clipboard runner 已做有界收尾。
 - **单 agent / 最小改动**：不引入 actor、ACP、多 agent、todo 面板；L-9～L-12 都不新增依赖。
 - **中文特化**：host 前缀、失败原因、TUI 状态全部中文；不重命名既有 API/字段。
+
+## 第十九轮（2026-12-09，OCR 启动 API key 预检审查）
+
+> 对启动预检工作区改动执行多轮 OCR（v1.14.9，排除文档与测试默认路径）。各轮先后报告 1、4、3、4、1、3、1 条；合并去重后如下，均在同一工作区修复。OCR 最后两轮受 TLS/网络错误影响未完整覆盖全部文件，但已报告项与人工复核项均已处理。
+
+- [x] **P0-93** 跨 provider key 泄漏：预检回退和非 DeepSeek provider 的空 key 回退可能把 DeepSeek key 发给其它 base_url；TUI `/model` 切换、`build_fresh_agent`、session compaction 三处均可能复用启动 key。
+  已解决（2026-12-09；`effective_api_key` 仅在 DeepSeek/未解析默认端点时使用 DeepSeek 回退；TUI 增加 `api_key_provider`，`scoped_fallback_api_key` 只允许 key 所属 provider 回退；`build_fresh_agent`/`switch_model` 按实际 `mc.provider` 判断。测试 `non_deepseek_provider_never_receives_deepseek_key`、`fallback_key_is_scoped_to_its_provider`）。
+- [x] **P1-94** key 规范化在预检、registry、sync-models 之间存在 trim/空白差异，预检通过后运行期仍可能发送未 trim 的 key。
+  已解决（2026-12-09；`AuthStorage::api_key`/`set_api_key` 统一 trim 并拒绝空白；`provider::auth::normalize_api_key` 供 env 侧复用；`sync_models` 与 `effective_api_key` 使用同一规则。测试 `api_key_is_trimmed_and_blank_is_missing`、`set_api_key_rejects_blank_input`、`resolved_api_key_is_trimmed`）。
+- [x] **P2-95** `configured_providers` 仍把空白 key 当已配置，和 `provider_has_auth`/`auth_status_for_provider` 不一致。
+  已解决（2026-12-09；统一读取 `AuthStorage::api_key` 的规范化结果；测试 `blank_stored_key_is_not_configured`）。
+- [x] **P3-96** 预检/回退测试缺失：环境变量测试使用 `set_var` 会与并行测试产生进程级数据竞争，且未覆盖 provider 归属回退。
+  已解决（2026-12-09；删除 `set_var` 测试，改为纯函数 `choose_api_key`/`scoped_fallback_api_key` 测试；`missing_api_key_blocks_tui`、`missing_api_key_blocks_print_with_json_error` 覆盖启动路径）。
+- [x] **P3-97** 文档与默认 provider 硬编码：`effective_api_key` 注释未说明非 DeepSeek 分支；`App::new` 用字面量 `"deepseek"` 推导 key 所属 provider。
+  已解决（2026-12-09；注释补充分支语义；`api_key_provider` 改为 `model_config.provider.clone()`，跟随实际解析结果；AGENTS/arch 同步）。

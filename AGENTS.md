@@ -17,6 +17,7 @@
 - Chinese specialization: translate prompt/summary-visible text only. Never rename or translate existing code identifiers, API paths, JSON/config fields, or database fields.
 - Keep changes minimal and targeted; no unrelated refactors or drive-by reformatting.
 - Authentication is API-key only (`auth.json` `api_key` entries, currently the `deepseek` provider). There is no OAuth/login flow in this fork; do not re-add one unless explicitly asked.
+- Startup auth preflight is local-only: resolve `deepseek` key from `ResolvedModel`, `~/.rab/agent/auth.json`, then `DEEPSEEK_API_KEY`; trim whitespace and treat empty as missing. Missing keys block TUI startup and print model turns with a Chinese setup message, while local print commands (`/doctor`, `/session`, `/cache-stats`, `/history`, `/memory`) still run. Only the `deepseek` provider is gated (and the unresolved-model default endpoint); a custom provider never receives the DeepSeek credential as a fallback. Never call `/models` or another endpoint from this preflight; a non-empty but invalid key remains a first-request 401. The preflight must not write the session or mutate the prompt prefix.
 - A non-official endpoint, if ever needed, is a later, config-only change: point `baseUrl` at the same-format OpenAI-compatible endpoint via user `models.json` (same provider id or a new one with `defaultProvider` set). No code change unless explicitly asked.
 
 ## Platform: Linux + zsh only
