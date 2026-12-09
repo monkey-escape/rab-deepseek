@@ -146,6 +146,7 @@ Key settings:
 | `transport` | string | `"sse"` | MCP transport preference |
 | `memoryStaleAfterDays` | number | `90` | Days before a memory entry counts as stale (`0` disables) |
 | `memoryIndexBudgetChars` | number | `1200` | Prefix budget for the non-pinned memory index (`0` disables) |
+| `glossaryBudgetChars` | number | `4000` | Prefix budget for the `<terminology>` block (`0` disables it) |
 | `compaction.mode` | string | `"summary"` | `"summary"` (LLM) or `"archive"` (verbatim fold + pointer) |
 | `compaction.minReductionRatio` | number | `0.10` | Minimum context reclaimed before a repeat compaction runs |
 | `steeringMode` | string | `"one-at-a-time"` | Turn steering mode |
@@ -153,6 +154,10 @@ Key settings:
 | `extensions` | string[] | `[]` | User extension paths |
 | `skills` | string[] | `[]` | Additional skill paths |
 | `prompts` | string[] | `[]` | Additional prompt paths |
+
+### Memory content gate
+
+`remember` and `/memory add` reject personal-life, health, relationship, finance, secret and generic-encyclopedia content locally, while allowing coding, architecture, design and technical-idea notes. For gray-zone semantic classification, set `RAB_CONTENT_GATE_URL` (and optional `RAB_CONTENT_GATE_TOKEN`) to a JSON endpoint such as a Cloudflare Worker; secrets are never sent, and timeout/network/protocol failures fail closed. The request/response contract is documented in `AGENTS.md`.
 
 ### Keybindings
 
