@@ -15,10 +15,10 @@
 
 ## 验证基线（最近一次）
 
-- `cargo fmt --all`：通过（2026-12-10，settings 修复后）
+- `cargo fmt --all`：通过（2026-12-10，第二十一轮修复后）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 774（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-10，settings 修复后）
+- `cargo test --workspace`：lib 822（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，doctests rab_tui 1，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-10，第二十一轮修复后）
 - PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
 - PASS13（2026-12-07）：L-4 loop context 注入、L-5 turn 观察钩子与 L-6 Rhai 暴露完成；L-7 可见 steering 评估后暂缓。
 - PASS18（2026-12-08）：grok-build / Reasonix 对照复审的 L-9～L-12 全部实现并验证（见第十八轮）。
@@ -866,3 +866,45 @@
 - [x] **P3-102** 设置菜单只有 `thinking_level_values` 的单元测试，缺少“每个交互项都有 handler/runtime consumer”的契约测试；上述无消费者选项因此长期未被发现。
   已解决（2026-12-10；新增 `settings_menu_only_lists_wired_options`，固定菜单只包含已接线项；Menu 收缩后由该测试防止 dead item 回归）。
 - [ ] **P3-103** `Settings::merge` 中 `verbose` 使用 `project.verbose || global.verbose`，项目级 `verbose=false` 无法覆盖全局 true，与“项目设置优先”的合并约定不一致；该字段已从 `/settings` 隐藏，属于配置兼容遗留问题，未在本次扩大 schema 改动。
+
+---
+
+## 第二十一轮（2026-12-10，特化审查：术语表 + 编码记忆门禁）
+
+> 范围 `b0647c3..HEAD`（`d3d3010` clippy 清理、`4bdacae` 术语表 + 编码记忆门禁、`9b1eb24` 文档），21 文件 +2686/−103。审查目标是“是否符合 rab-deepseek 特化”，不是通用缺陷扫描；结论是方向一致、无阻断项。
+>
+> **验证**：本机自建工具链（rustup 1.100.1 + 系统 libc6-dev + 手动解压的 gcc-13/binutils）跑完了 `cargo fmt --all`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets`、`cargo test --workspace`，全部通过，详见顶部“验证基线”。P2-104 ～ P2-107 与 P3-109 ～ P3-112 均已勾选。
+>
+> 已核实符合特化的部分（不登记为问题）：术语块插在 skills 之后、pinned memory 之前、会话时间戳之前；只在启动/`/new`/会话切换/`/reload` 重建，扩展开关复用旧块；排序与预算均为确定性字符计算；全部用户可见文本为中文；category 值使用 kebab-case 标识符未翻译；未新增依赖（复用已有 `reqwest`/`sha2`）；`scripts/check-eol.sh` 通过。
+
+### P2（门禁 / 契约 / 一致性）
+
+- [x] **P2-104** 记忆门禁有后门：`MemoryStore::upsert`/`upsert_with_meta` 对新条目自动补 `project-knowledge` 且不跑内容门禁，任何内部或未来调用点都能绕过“category 必填 + 内容门禁”，写入未校验内容并直接进入 active/注入。改造前生产路径无调用点（仅测试 fixture），所以属于 API 面风险而非线上缺陷。
+  方案：`upsert_inner` 在“无 category 且条目不存在”时 `bail!`，更新既有条目仍沿用原 category；测试 fixture 改用 `#[cfg(test)]` 的 `upsert_legacy_for_test`/`upsert_with_meta_legacy_for_test`（行为等同改造前），保持参数不变以免批量改写引入编译错误。
+  已解决（2026-12-10）：`src/memory.rs` 新增两个 `#[cfg(test)]` 辅助，44 处测试调用改名，生产代码零调用；`AGENTS.md` Memory 章节补该约束。唯一需要保留兼容 `upsert` 的用例 `compat_upsert_does_not_promote_legacy_entries` 仍走真实入口，验证“更新旧条目不会补类别”。
+- [x] **P2-105** 门禁误伤合法编码描述：`NON_CODING_PATTERNS` 中的 `("百科", "通用百科")` 是裸子串，`实现百科搜索接口的缓存层` 这类真实编码记忆会被拒绝，与同表中刻意豁免的 `健康检查`/`关系数据库` 不一致。
+  方案：收窄为 `百科知识`，并补放行/拒绝双向用例。
+  已解决（2026-12-10）：`src/memory_gate.rs` 改 pattern，测试新增 `实现百科搜索接口的缓存层`（放行）与 `百科知识：历史事件合集`（拒绝）。
+- [x] **P2-106** 门禁同一语义结果不一致：`password is hashed with argon2` 放行，而 `my password is hashed with argon2`、`我的密码是由 Vault 注入` 直接拒绝；放行白名单只覆盖不带主语的形式，用户会认为门禁不稳定。
+  方案：把 `我的密码`/`my password` 纳入上下文放行集合，`followed_by_coding_context` 先跳过系动词（`是`/`为`/`is `）再匹配工程动词，保证“换类别/换主语不改变判定”。
+  已解决（2026-12-10）：`src/memory_gate.rs`；用例 `我的密码是由 Vault 注入`、`my password is hashed with argon2` 放行，`my password is hunter2` 拒绝（`我的密码是 hunter2` 原有用例保持拒绝）；`AGENTS.md` 记录“带主语与不带主语同判”。
+- [x] **P2-107** `/memory add --category=foo` 静默失效：等号形式不会被识别，整段落入 description，最后报“必须用 --category”，错误指向错误的位置。
+  方案：显式识别 `--category=`/`-c=` 并提示只接受空格分隔形式（与其它 CLI 选项风格一致），而不是新增等号解析。
+  已解决（2026-12-10）：`src/builtin/memory_cmd.rs` 新增 guard 分支与测试 `category_equals_form_is_rejected`。
+- [ ] **P2-108** 远端内容门禁缺端到端覆盖：`gate_endpoint()` 在 `cfg!(test)` 下恒为 `None`，`validate_memory_content_with_timeout` 的远端分支在单元测试与 `tests/` 下都不可达；目前只有模块内对 `classify_remote_inner` 的协议级直测，fail-closed（超时/非 2xx/无效 JSON → 拒绝写入）没有经过完整入口验证。
+  方案（本轮不做）：在 `#[cfg(not(test))]` 下保留默认读取，另加测试注入点 + mock server 覆盖完整入口；因需要为测试改生产分支，与“最小改动”冲突，先记录不实现。若今后改动门禁的失败语义，必须先补这层覆盖。
+
+### P3（整洁 / 测试质量）
+
+- [x] **P3-109** `Glossary::insert_entry` 的 `*previous_rank > rank` 分支不可达（注释自认“按优先级升序加载时不应发生”），是死代码，容易让人误以为支持乱序加载。
+  方案：删除该分支，或在按 rank 降序加载时才保留；另加一条注释说明加载顺序约定。
+  已解决（2026-12-10）：`src/glossary.rs` 删除不可达分支，改为 let-chain 只处理同层重复，并注释“按 rank 升序加载”的前提。
+- [x] **P3-110** `settings.rs` 测试名 `test_glossary_budget_default_zero_and_clamp` 与语义不符：默认值是 4000，`0` 只是“关闭”取值，断言里也是先测 4000。
+  方案：改名为 `test_glossary_budget_default_clamp_and_disable`。
+  已解决（2026-12-10）：`src/settings.rs` 已改名。
+- [x] **P3-111** `MemoryStore::find` 两处名称匹配规则不一致：active 分支用 `eq_ignore_ascii_case`，raw 回退分支用 `to_lowercase()` 比较；对非 ASCII 名称（如带重音字母）结果不同，可能出现“active 命中/回退不命中”的分叉。
+  方案：统一成一个比较函数（建议 `to_lowercase()`，与 raw 分支一致），并补非 ASCII 名称用例。
+  已解决（2026-12-10）：`src/memory.rs` 新增 `matches_target` 供 active 与 raw 回退共用；新增测试 `find_matches_non_ascii_subject_key_case_insensitively`。
+- [x] **P3-112** `tests/print_mode_steer_overflow.rs` 用 `#![allow(clippy::await_holding_lock)]` 压掉跨 `await` 持有 `std::sync::Mutex` 的告警；当前串行 runtime 下安全，但切到多线程 runtime 会死锁，而 allow 让这类问题不会在 CI 暴露。
+  方案：改用 `tokio::sync::Mutex` 或显式单线程 runtime + `block_on` 串行化，再删除 allow。
+  已解决（2026-12-10）：`tests/print_mode_steer_overflow.rs` 改为 `tokio::sync::Mutex::const_new(())` + `.lock().await`，删除 `#![allow(clippy::await_holding_lock)]`，clippy 在无 allow 下零告警。
