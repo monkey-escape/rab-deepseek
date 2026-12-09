@@ -64,7 +64,7 @@ fn help_and_version_work() {
 
 #[test]
 fn local_commands_preserve_json_contract() {
-    for command in ["/session", "/cache-stats", "/memory"] {
+    for command in ["/session", "/cache-stats", "/memory", "/doctor"] {
         let home = tempfile::tempdir().unwrap();
         let output = rab(home.path(), &["--json", "--no-session", command]);
         let json = parse_single_json(&output);
@@ -77,6 +77,39 @@ fn local_commands_preserve_json_contract() {
         assert!(json.get("stopReason").is_some());
         assert!(json.get("error").is_some());
     }
+}
+
+#[test]
+fn missing_api_key_blocks_tui() {
+    let home = tempfile::tempdir().unwrap();
+    let output = rab(home.path(), &["--no-session"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("DeepSeek API key"), "stderr={stderr}");
+    assert!(stderr.contains("DEEPSEEK_API_KEY"), "stderr={stderr}");
+    assert!(stderr.contains("auth.json"), "stderr={stderr}");
+}
+
+#[test]
+fn missing_api_key_blocks_print_with_json_error() {
+    let home = tempfile::tempdir().unwrap();
+    let output = rab(home.path(), &["--json", "--no-session", "hi"]);
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.lines().count(),
+        1,
+        "stdout 必须恰好一行 JSON：{stdout}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout 不是有效 JSON");
+    assert_eq!(json["ok"], false, "json={json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("DeepSeek API key")),
+        "json={json}"
+    );
 }
 
 #[test]

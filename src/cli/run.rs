@@ -382,6 +382,35 @@ pub fn load_prompt_templates(
 
 // ── Interactive mode dispatch ──────────────────────────────────
 
+/// 只有 DeepSeek provider（或 resolved 缺失时的默认 DeepSeek 端点）才能
+/// 使用 DeepSeek 凭据；不能把 DeepSeek key 发给其它 provider 的 base_url。
+fn uses_deepseek_key(resolved: Option<&crate::provider::ResolvedModel>) -> bool {
+    resolved.is_none_or(|resolved| resolved.model_config.provider == "deepseek")
+}
+
+/// 统一解析 DeepSeek key：ResolvedModel → auth.json → 环境变量。
+///
+/// 完整兜底仅在 DeepSeek provider（或 resolved 缺失时的默认端点）下生效；
+/// 其它 provider 只返回 `ResolvedModel` 里的 key，不做 auth/env 回退。
+/// `ResolvedModel` 通常已经包含 auth/env 合并结果；这里再兜底一次，
+/// 并统一 trim，避免空字符串或纯空白 key 绕过启动预检。
+fn effective_api_key(
+    resolved: Option<&crate::provider::ResolvedModel>,
+    auth: &crate::provider::auth::AuthStorage,
+) -> String {
+    let resolved_key =
+        crate::provider::auth::normalize_api_key(resolved.map(|resolved| resolved.api_key.clone()));
+    if !uses_deepseek_key(resolved) {
+        return resolved_key.unwrap_or_default();
+    }
+    resolved_key
+        .or_else(|| auth.api_key("deepseek"))
+        .or_else(|| {
+            crate::provider::auth::normalize_api_key(std::env::var("DEEPSEEK_API_KEY").ok())
+        })
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_interactive(
     args: crate::cli::args::CliArgs,
@@ -404,15 +433,14 @@ pub async fn run_interactive(
     session: crate::agent::AgentSession,
     memory_snapshot_at: chrono::DateTime<chrono::Local>,
 ) -> anyhow::Result<()> {
-    let api_key = resolved
-        .as_ref()
-        .map(|r| r.api_key.clone())
-        .or_else(|| auth.api_key("deepseek"))
-        .unwrap_or_default();
+    let api_key = effective_api_key(resolved.as_ref(), &auth);
     let provider = resolved
         .as_ref()
         .map(|r| r.model_config.provider.clone())
         .unwrap_or_default();
+    if uses_deepseek_key(resolved.as_ref()) {
+        crate::provider::auth::require_deepseek_api_key(&api_key)?;
+    }
 
     let config = ui::AppConfig {
         model,
@@ -509,11 +537,7 @@ pub async fn run_print(
         ))
     };
 
-    let api_key = resolved
-        .as_ref()
-        .map(|r| r.api_key.clone())
-        .or_else(|| auth.api_key("deepseek"))
-        .unwrap_or_default();
+    let api_key = effective_api_key(resolved.as_ref(), &auth);
 
     let mc = resolved
         .as_ref()
@@ -626,6 +650,17 @@ pub async fn run_print(
         return Ok(());
     }
 
+    // 本地 print 命令已经返回；进入模型回合前只对 DeepSeek 做本地 key 预检。
+    if uses_deepseek_key(resolved.as_ref())
+        && let Err(err) = crate::provider::auth::require_deepseek_api_key(&api_key)
+    {
+        let msg = err.to_string();
+        if json_output {
+            crate::cli::print_mode::emit_local_json_error(&model, provider, &msg)?;
+        }
+        return Err(anyhow::anyhow!(msg));
+    }
+
     agent_session.set_registry(registry);
     // 图片保留策略：压缩后的上下文只保留有限图片，避免每轮重复发送超大 base64。
     if !images.is_empty() {
@@ -681,4 +716,48 @@ pub async fn run_print(
         goal,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ResolvedModel;
+    use crate::provider::auth::AuthStorage;
+    use crate::provider::compat::RabOpenAiCompat;
+    use yoagent::provider::model::{ApiProtocol, ModelConfig};
+
+    fn resolved(provider: &str, api_key: &str) -> ResolvedModel {
+        let model_config = ModelConfig::custom(
+            ApiProtocol::OpenAiCompletions,
+            provider.to_string(),
+            "https://test.invalid/v1".to_string(),
+            "test-model".to_string(),
+            "Test Model".to_string(),
+        );
+        ResolvedModel {
+            model_config,
+            api_key: api_key.to_string(),
+            rab_compat: RabOpenAiCompat::default(),
+            thinking_map: None,
+            input_modalities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn non_deepseek_provider_never_receives_deepseek_key() {
+        let auth =
+            AuthStorage::in_memory_with(r#"{"deepseek":{"type":"api_key","key":"sk-deepseek"}}"#);
+        let other = resolved("other-provider", "");
+        assert!(effective_api_key(Some(&other), &auth).is_empty());
+        assert!(!uses_deepseek_key(Some(&other)));
+    }
+
+    #[test]
+    fn unresolved_default_endpoint_uses_deepseek_key() {
+        let auth = AuthStorage::in_memory_with(
+            r#"{"deepseek":{"type":"api_key","key":"  sk-deepseek  \r\n"}}"#,
+        );
+        assert_eq!(effective_api_key(None, &auth), "sk-deepseek");
+        assert!(uses_deepseek_key(None));
+    }
 }
