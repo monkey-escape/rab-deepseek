@@ -402,6 +402,16 @@ impl App {
         let theme = current_theme().clone();
 
         let mut editor = ChatEditor::new(&theme, config.cwd.clone());
+        editor
+            .editor
+            .set_padding_x(config.settings.editor_padding_x.unwrap_or(0).clamp(0, 3) as usize);
+        editor.editor.set_autocomplete_max_visible(
+            config
+                .settings
+                .autocomplete_max_visible
+                .unwrap_or(5)
+                .clamp(3, 20) as usize,
+        );
 
         // Collect slash commands with argument completion callbacks
         use crate::tui::autocomplete::AutocompleteItem as AutoAutocompleteItem;
@@ -571,6 +581,7 @@ impl App {
         }
 
         let verbose = config.settings.verbose;
+        let auto_compact = config.settings.get_auto_compact();
 
         let mut result = Self {
             cwd: config.cwd,
@@ -643,7 +654,7 @@ impl App {
             settings: config.settings,
             memory_recall,
             memory_snapshot_at: config.memory_snapshot_at,
-            auto_compact: true,
+            auto_compact,
             goal: None,
             goal_verify_rx: None,
             goal_verify_handle: None,
@@ -671,6 +682,8 @@ impl App {
             overflow_recoveries: 0,
             overflow_retry_submission: false,
         };
+
+        result.footer.borrow_mut().set_auto_compact(auto_compact);
 
         // Set resource data on header (pi-style loaded resources display)
         {
@@ -966,8 +979,8 @@ fn session_project_cwd(
 
 /// Run the interactive UI.
 pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()> {
-    // Initialize theme system
-    crate::agent::ui::theme::init_theme(Some("dark"), false);
+    // Initialize theme system from saved settings (falls back to dark).
+    crate::agent::ui::theme::init_theme(config.settings.theme.as_deref(), false);
 
     let mut term = ProcessTerminal::new();
     let mut stdout = std::io::stdout();
