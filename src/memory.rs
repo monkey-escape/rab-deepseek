@@ -361,10 +361,11 @@ impl MemoryStore {
         legacy
     }
 
-    /// 按 subject_key 新增或更新（写入指定作用域）。
+    /// 按 subject_key 更新已有条目（写入指定作用域）。
     ///
-    /// 这是兼容内部/测试调用的便捷方法：新条目默认使用 `project-knowledge`，
-    /// 用户入口（`remember`、`/memory add`）必须走 [`Self::upsert_categorized`]。
+    /// 只能更新**已存在**的条目：新增必须走 [`Self::upsert_categorized`]，否则
+    /// 会绕过类别必填与内容门禁。保留该入口只是为了让更新既有条目的调用方
+    /// 不必重复声明类别。
     pub fn upsert(
         &self,
         scope: MemoryScope,
@@ -432,6 +433,46 @@ impl MemoryStore {
         )
     }
 
+    /// 测试专用：等价于改造前的 `upsert` 语义（新条目默认 `project-knowledge`），
+    /// 让既有测试 fixture 不必逐一声明类别。生产代码不得调用。
+    #[cfg(test)]
+    pub fn upsert_legacy_for_test(
+        &self,
+        scope: MemoryScope,
+        subject_key: &str,
+        description: &str,
+        pinned: bool,
+    ) -> anyhow::Result<MemoryEntry> {
+        self.upsert_inner(
+            scope,
+            Some(MemoryCategory::ProjectKnowledge),
+            subject_key,
+            description,
+            pinned,
+            MemoryMeta::default(),
+        )
+    }
+
+    /// 测试专用：带 freshness 元数据的旧语义 `upsert`。生产代码不得调用。
+    #[cfg(test)]
+    pub fn upsert_with_meta_legacy_for_test(
+        &self,
+        scope: MemoryScope,
+        subject_key: &str,
+        description: &str,
+        pinned: bool,
+        meta: MemoryMeta,
+    ) -> anyhow::Result<MemoryEntry> {
+        self.upsert_inner(
+            scope,
+            Some(MemoryCategory::ProjectKnowledge),
+            subject_key,
+            description,
+            pinned,
+            meta,
+        )
+    }
+
     fn upsert_inner(
         &self,
         scope: MemoryScope,
@@ -486,12 +527,15 @@ impl MemoryStore {
             .volatility
             .or_else(|| existing.and_then(|entry| entry.volatility.clone()));
         // 显式类别优先；更新已有条目时保留其类别（旧条目的 None 保持 None，
-        // 必须显式 reclassify）；兼容入口只给新条目默认类别。
+        // 必须显式 reclassify）。
         let category = match category {
             Some(category) => Some(category),
             None => match existing {
                 Some(entry) => entry.category,
-                None => Some(MemoryCategory::ProjectKnowledge),
+                // 新条目必须显式指定类别：兼容入口不得绕过类别必填与内容门禁。
+                None => anyhow::bail!(
+                    "新增记忆必须显式指定 category；请使用 upsert_categorized（用户入口用 /memory add --category 或 remember）"
+                ),
             },
         };
         let entry = MemoryEntry {
@@ -531,9 +575,7 @@ impl MemoryStore {
         let matches: Vec<&MemoryEntry> = entries
             .iter()
             .filter(|e| scope_filter.is_none_or(|s| e.scope == s))
-            .filter(|e| {
-                e.name.eq_ignore_ascii_case(needle) || e.subject_key.eq_ignore_ascii_case(needle)
-            })
+            .filter(|e| matches_target(e, &needle_lower))
             .collect();
         match matches.as_slice() {
             [entry] => Ok((*entry).clone()),
@@ -543,10 +585,7 @@ impl MemoryStore {
                 let raw: Vec<&MemoryEntry> = all
                     .iter()
                     .filter(|e| scope_filter.is_none_or(|s| e.scope == s))
-                    .filter(|e| {
-                        e.name.to_lowercase() == needle_lower
-                            || e.subject_key.to_lowercase() == needle_lower
-                    })
+                    .filter(|e| matches_target(e, &needle_lower))
                     .collect();
                 match raw.as_slice() {
                     [entry] => Ok((*entry).clone()),
@@ -824,6 +863,14 @@ pub fn age_days(entry: &MemoryEntry) -> Option<i64> {
             .signed_duration_since(reference)
             .num_days(),
     )
+}
+
+/// 名称/键匹配：两侧统一小写比较。
+///
+/// `find` 先在 active 集合查找、再回退到原始加载结果；两处必须用同一规则，
+/// 否则非 ASCII 名称（例如带重音字母）可能在 active 命中但回退不命中。
+fn matches_target(entry: &MemoryEntry, needle_lower: &str) -> bool {
+    entry.name.to_lowercase() == needle_lower || entry.subject_key.to_lowercase() == needle_lower
 }
 
 /// 按冲突规则挑选有效条目：项目覆盖全局，同层取最新，名称兜底排序。
@@ -1734,7 +1781,7 @@ mod tests {
         let (_root, _agent, store) = store();
         let past = (chrono::Local::now() - chrono::Duration::days(1)).to_rfc3339();
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "temp.fact",
                 "这是一条临时事实",
@@ -1770,7 +1817,7 @@ mod tests {
         };
 
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "fact.stable",
                 "稳定事实",
@@ -1799,7 +1846,7 @@ mod tests {
         );
 
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "fact.evergreen",
                 "长期事实",
@@ -1817,7 +1864,7 @@ mod tests {
         );
 
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "fact.volatile",
                 "易变事实",
@@ -1850,7 +1897,7 @@ mod tests {
         };
 
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "fact.verified",
                 "刚确认的旧事实",
@@ -1873,7 +1920,7 @@ mod tests {
         );
 
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "fact.evergreen",
                 "长期事实",
@@ -1906,7 +1953,7 @@ mod tests {
     fn volatile_entries_rank_below_stable() {
         let (_root, _agent, store) = store();
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "deploy.stable",
                 "部署区域说明",
@@ -1918,7 +1965,7 @@ mod tests {
             )
             .unwrap();
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "deploy.volatile",
                 "部署区域说明",
@@ -1943,7 +1990,7 @@ mod tests {
     fn write_and_parse_roundtrip() {
         let (_root, _agent, store) = store();
         let entry = store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Project,
                 "project.deploy_region",
                 "本项目部署到 eu-central-1",
@@ -1988,7 +2035,7 @@ mod tests {
     fn multiline_description_is_flattened_and_still_parses() {
         let (_root, _agent, store) = store();
         store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Project,
                 "project.deploy_region",
                 "第一行\n第二行\r\n第三行",
@@ -2006,7 +2053,7 @@ mod tests {
     fn project_scope_overrides_global_for_same_subject_key() {
         let (_root, _agent, store) = store();
         store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Global,
                 "project.deploy_region",
                 "us-east-1",
@@ -2014,7 +2061,7 @@ mod tests {
             )
             .unwrap();
         store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Project,
                 "project.deploy_region",
                 "eu-central-1",
@@ -2032,12 +2079,12 @@ mod tests {
     fn same_scope_latest_update_wins() {
         let (_root, _agent, store) = store();
         let old = store
-            .upsert(MemoryScope::Project, "build.tool", "使用 npm", true)
+            .upsert_legacy_for_test(MemoryScope::Project, "build.tool", "使用 npm", true)
             .unwrap();
         // 稍后写入同键内容，updated_at 应更新并胜出。
         std::thread::sleep(std::time::Duration::from_millis(5));
         store
-            .upsert(MemoryScope::Project, "build.tool", "使用 pnpm", true)
+            .upsert_legacy_for_test(MemoryScope::Project, "build.tool", "使用 pnpm", true)
             .unwrap();
 
         let active = store.active();
@@ -2075,10 +2122,10 @@ mod tests {
     fn render_is_deterministic_and_respects_budget() {
         let (_root, _agent, store) = store();
         store
-            .upsert(MemoryScope::Global, "a.first", "全局事实", true)
+            .upsert_legacy_for_test(MemoryScope::Global, "a.first", "全局事实", true)
             .unwrap();
         store
-            .upsert(MemoryScope::Project, "b.second", "项目事实", true)
+            .upsert_legacy_for_test(MemoryScope::Project, "b.second", "项目事实", true)
             .unwrap();
 
         let block = render_pinned(&store.active(), 0).unwrap();
@@ -2099,10 +2146,10 @@ mod tests {
     fn index_lists_unpinned_entries_and_respects_budget() {
         let (_root, _agent, store) = store();
         store
-            .upsert(MemoryScope::Project, "project.pinned", "固定事实", true)
+            .upsert_legacy_for_test(MemoryScope::Project, "project.pinned", "固定事实", true)
             .unwrap();
         store
-            .upsert(MemoryScope::Project, "project.note", "未固定事实", false)
+            .upsert_legacy_for_test(MemoryScope::Project, "project.note", "未固定事实", false)
             .unwrap();
 
         let index = render_index(&store.active(), 2000).expect("index");
@@ -2120,7 +2167,7 @@ mod tests {
     fn unpinned_entries_are_not_injected() {
         let (_root, _agent, store) = store();
         store
-            .upsert(MemoryScope::Project, "note.wip", "临时想法", false)
+            .upsert_legacy_for_test(MemoryScope::Project, "note.wip", "临时想法", false)
             .unwrap();
         assert!(render_pinned(&store.active(), 0).is_none());
     }
@@ -2129,7 +2176,7 @@ mod tests {
     fn find_by_name_or_subject_key_and_scope_prefix() {
         let (_root, _agent, store) = store();
         store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Global,
                 "project.deploy_region",
                 "us-east-1",
@@ -2137,7 +2184,7 @@ mod tests {
             )
             .unwrap();
         store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Project,
                 "project.deploy_region",
                 "eu-central-1",
@@ -2153,10 +2200,27 @@ mod tests {
     }
 
     #[test]
+    fn find_matches_non_ascii_subject_key_case_insensitively() {
+        let (_root, _agent, store) = store();
+        store
+            .upsert_legacy_for_test(
+                MemoryScope::Project,
+                "café.deploy",
+                "部署到 eu-central-1",
+                false,
+            )
+            .unwrap();
+        // active 与 raw 回退必须用同一比较规则：重音字母的大小写变换不是 ASCII 规则。
+        assert!(store.find("CAFÉ.DEPLOY").is_ok());
+        assert!(store.find("café.deploy").is_ok());
+        assert!(store.find("cafe.deploy").is_err());
+    }
+
+    #[test]
     fn cjk_roundtrip_and_slug() {
         let (_root, _agent, store) = store();
         let entry = store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Project,
                 "项目.部署区域",
                 "部署到 ap-east-1",
@@ -2193,7 +2257,7 @@ mod tests {
     fn recall_matches_cjk_terms_and_skips_unrelated() {
         let (_root, _agent, store) = store();
         store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Project,
                 "project.deploy_region",
                 "部署到 eu-central-1",
@@ -2201,7 +2265,7 @@ mod tests {
             )
             .unwrap();
         store
-            .upsert(MemoryScope::Project, "ui.color", "主色是绿色", false)
+            .upsert_legacy_for_test(MemoryScope::Project, "ui.color", "主色是绿色", false)
             .unwrap();
 
         let entries = store.active();
@@ -2218,7 +2282,7 @@ mod tests {
     fn recall_matches_ascii_terms() {
         let (_root, _agent, store) = store();
         store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Project,
                 "build.tool",
                 "统一使用 pnpm 安装依赖",
@@ -2235,7 +2299,7 @@ mod tests {
     fn bm25_ranks_rarer_term_above_common_term() {
         let (_root, _agent, store) = store();
         store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Project,
                 "deploy.generic",
                 "部署流程说明",
@@ -2243,7 +2307,7 @@ mod tests {
             )
             .unwrap();
         store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Project,
                 "deploy.region",
                 "部署到 eu-central-1",
@@ -2299,7 +2363,7 @@ mod tests {
     fn recall_excludes_pinned_entries() {
         let (_root, _agent, store) = store();
         store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Project,
                 "project.deploy_region",
                 "部署到 eu-central-1",
@@ -2315,7 +2379,7 @@ mod tests {
         let (_root, _agent, store) = store();
         for index in 0..5 {
             store
-                .upsert(
+                .upsert_legacy_for_test(
                     MemoryScope::Project,
                     &format!("deploy.region.{index}"),
                     "部署区域说明",
@@ -2351,7 +2415,7 @@ mod tests {
     fn recall_block_wraps_hits() {
         let (_root, _agent, store) = store();
         store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Project,
                 "project.deploy_region",
                 "部署到 eu-central-1",
@@ -2373,7 +2437,7 @@ mod tests {
         let now = chrono::Local::now();
         let expires = (now + chrono::Duration::days(1)).to_rfc3339();
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "project.deploy_region",
                 "部署到 eu-central-1",
@@ -2408,7 +2472,7 @@ mod tests {
         let expires = (now + chrono::Duration::days(1)).to_rfc3339();
         for (key, pinned) in [("pinned.fact", true), ("recall.fact", false)] {
             store
-                .upsert_with_meta(
+                .upsert_with_meta_legacy_for_test(
                     MemoryScope::Project,
                     key,
                     "部署到 eu-central-1",
@@ -2478,7 +2542,7 @@ mod tests {
         let (_root, _agent, store) = store();
         for index in 0..24 {
             store
-                .upsert(
+                .upsert_legacy_for_test(
                     MemoryScope::Project,
                     &format!("deploy.region.{index}"),
                     &format!("部署区域说明{}", "汉".repeat(90)),
@@ -2524,7 +2588,7 @@ mod tests {
         let (_root, _agent, store) = store();
         let past = (chrono::Local::now() - chrono::Duration::days(1)).to_rfc3339();
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "temp.expired",
                 "过期事实",
@@ -2547,13 +2611,13 @@ mod tests {
     fn upsert_preserves_last_verified_at() {
         let (_root, _agent, store) = store();
         store
-            .upsert(MemoryScope::Project, "project.deploy", "第一版", false)
+            .upsert_legacy_for_test(MemoryScope::Project, "project.deploy", "第一版", false)
             .unwrap();
         let verified = store.verify("project.deploy").unwrap();
         assert!(verified.last_verified_at.is_some());
 
         let updated = store
-            .upsert(MemoryScope::Project, "project.deploy", "第二版", false)
+            .upsert_legacy_for_test(MemoryScope::Project, "project.deploy", "第二版", false)
             .unwrap();
         assert_eq!(updated.last_verified_at, verified.last_verified_at);
     }

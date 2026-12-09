@@ -103,6 +103,14 @@ pub(crate) fn execute(
                         }
                     }
                     "--volatile" => volatile = true,
+                    // 等号形式会整段落入描述，最终报出误导性的“必须用 --category”；
+                    // 这里直接拒绝，与其他命令行选项的空格分隔风格保持一致。
+                    other if other.starts_with("--category=") || other.starts_with("-c=") => {
+                        return Ok(format!(
+                            "--category 只接受空格分隔形式：--category <类别>；允许值：{}",
+                            crate::memory::MemoryCategory::allowed_list()
+                        ));
+                    }
                     other => words.push(other),
                 }
             }
@@ -627,6 +635,20 @@ mod tests {
     }
 
     #[test]
+    fn category_equals_form_is_rejected() {
+        let (_root, _agent, store) = store();
+        let text = run(
+            &store,
+            "add --category=tooling --key build.tool 构建统一走 pnpm",
+        );
+        assert!(text.contains("只接受空格分隔形式"), "{text}");
+        assert!(
+            store.load_all().0.is_empty(),
+            "等号形式不应降级成描述后写入"
+        );
+    }
+
+    #[test]
     fn legacy_entries_are_listed_and_can_be_reclassified() {
         let (_root, _agent, store) = store();
         write_aged_entry(&store, "old.key", false, 1);
@@ -786,7 +808,7 @@ mod tests {
         let (_root, _agent, store) = store();
         let past = (chrono::Local::now() - chrono::Duration::days(1)).to_rfc3339();
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "temp.fact",
                 "过期事实",

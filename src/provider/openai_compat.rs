@@ -1564,7 +1564,7 @@ mod tests {
         let agent = tempfile::tempdir().unwrap();
         let store = MemoryStore::new(project.path(), agent.path());
         store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Project,
                 "project.deploy_region",
                 "部署到 eu-central-1",
@@ -1586,7 +1586,7 @@ mod tests {
         let store = MemoryStore::new(project.path(), agent.path());
         let now = chrono::Local::now();
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "project.expiring",
                 "部署到 eu-central-1",
@@ -1689,7 +1689,7 @@ mod tests {
         // 会话中途改写记忆：快照不应变化，否则旧消息前缀被重写。
         let store = MemoryStore::new(project.path(), agent.path());
         store
-            .upsert(
+            .upsert_legacy_for_test(
                 MemoryScope::Project,
                 "project.deploy_region",
                 "部署到 us-east-1",
@@ -1769,7 +1769,7 @@ mod tests {
         let store = MemoryStore::new(project.path(), agent.path());
         let now = chrono::Local::now();
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "project.deploy_region",
                 "部署到 eu-central-1",

@@ -123,7 +123,7 @@ const NON_CODING_PATTERNS: &[(&str, &str)] = &[
     ("my api key", "秘密"),
     ("api key:", "秘密"),
     // 通用百科
-    ("百科", "通用百科"),
+    ("百科知识", "通用百科"),
     ("冷知识", "通用百科"),
     ("历史事件", "通用百科"),
     ("地理知识", "通用百科"),
@@ -155,7 +155,10 @@ pub fn validate_local(description: &str) -> Result<(), String> {
 /// 这类编码事实。
 fn matches_pattern(lower: &str, pattern: &str) -> bool {
     if !pattern.is_ascii() {
-        if matches!(pattern, "密码是" | "密码为" | "密码：" | "密码:") {
+        if matches!(
+            pattern,
+            "密码是" | "密码为" | "密码：" | "密码:" | "我的密码"
+        ) {
             let mut start = 0;
             while let Some(relative) = lower[start..].find(pattern) {
                 let index = start + relative;
@@ -183,8 +186,10 @@ fn matches_pattern(lower: &str, pattern: &str) -> bool {
             || end >= lower.len()
             || !lower.as_bytes()[end].is_ascii_alphanumeric();
         if before_ok && after_ok {
-            if matches!(pattern, "password is" | "password:" | "api key:")
-                && followed_by_coding_context(&lower[end..])
+            if matches!(
+                pattern,
+                "password is" | "password:" | "api key:" | "my password"
+            ) && followed_by_coding_context(&lower[end..])
             {
                 start = end;
                 continue;
@@ -197,9 +202,14 @@ fn matches_pattern(lower: &str, pattern: &str) -> bool {
 }
 
 fn followed_by_coding_context(after: &str) -> bool {
-    let after = after
-        .trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, ':' | '：' | '=' | '`'));
-    let after = after.to_ascii_lowercase();
+    // 除标点/空格外一并去掉系动词，让“我的密码是由 Vault 注入”和
+    // “my password is hashed with argon2”与不带主语的写法走同一套放行判断；
+    // 具体动词仍必须匹配 MARKERS，`我的密码是 hunter2` 依旧被拒绝。
+    let trimmed = after.trim_start_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, ':' | '：' | '=' | '`' | '是' | '为')
+    });
+    let lowered = trimmed.to_ascii_lowercase();
+    let after = lowered.strip_prefix("is ").unwrap_or(&lowered);
     const MARKERS: &[&str] = &[
         "由",
         "通过",
@@ -511,6 +521,9 @@ mod tests {
             "关系数据库按订单分库",
             "财务系统采用复式记账",
             "用依赖注入隔离副作用",
+            "实现百科搜索接口的缓存层",
+            "我的密码是由 Vault 注入",
+            "my password is hashed with argon2",
         ] {
             assert!(validate_local(text).is_ok(), "应放行：{text}");
         }
@@ -533,6 +546,8 @@ mod tests {
             ("password is hunter2", "秘密"),
             ("password: hunter2", "秘密"),
             ("数据库密码：hunter2", "秘密"),
+            ("my password is hunter2", "秘密"),
+            ("百科知识：历史事件合集", "通用百科"),
         ] {
             let error = validate_local(text).unwrap_err();
             assert!(error.contains(kind), "{text}: {error}");

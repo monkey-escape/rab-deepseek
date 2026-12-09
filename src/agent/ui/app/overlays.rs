@@ -1022,7 +1022,7 @@ mod memory_snapshot_tests {
         let now = chrono::Local::now();
         let expires = (now - chrono::Duration::minutes(1)).to_rfc3339();
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "pin.fact",
                 "部署到 eu-central-1",
@@ -1035,7 +1035,7 @@ mod memory_snapshot_tests {
             .unwrap();
         // 索引只列非 pinned 条目，另加一条同时过期的普通记忆。
         store
-            .upsert_with_meta(
+            .upsert_with_meta_legacy_for_test(
                 MemoryScope::Project,
                 "recall.fact",
                 "使用 eu-central-1 区域",
