@@ -159,6 +159,13 @@
 - Build directories default to `$HOME/rab-target`; override with `RAB_TARGET_DIR` / `RAB_INSTALL_DIR` / `CARGO`. Do not use `cargo install` for this fork: it duplicates the binary under `~/.cargo/bin` and drifts from the built target.
 - Development keeps using `/root/rab-target/debug/rab` directly; the update script only switches the install symlink.
 
+## Git workflow
+- Read repository state with `bash scripts/git-summary.sh` instead of chaining `git status` / `git log` / `git diff --stat`: one call prints branch, upstream ahead/behind, staged/unstaged/untracked counts, recent commits and a file-level stat. Widen with `--files N`, `--commits N`, `--untracked N`, `--range A..B`. It is read-only and never mutates the repo.
+- Read diffs in two steps: `git diff --stat` first, then `git diff -U0 -- <path>` (or `-U3` for the hunk in question). Never pull a multi-thousand-line diff into context; for a wide range use `ocr delegate preview` to get the reviewable file list and read the files you actually need.
+- Commit only after the verification loop above passes. Keep commits scoped: code fix, mechanical cleanup, third-party import and docs are separate commits; a reviewer should be able to revert one without the others.
+- Never store credentials in the repo and never ask for a token in conversation. `git push` needs credentials this fork does not configure; ask the user to push or to set up a credential helper/SSH key, then retry once.
+- Keep the worktree clean at the end of a task: unverified changes stay staged, not committed.
+
 ## Review and handover tracking
 - Review findings live only in `HANDOVER_REVIEW.md` (todo list, `[ ]` → `[x]`); decisions and contested claims live in `HANDOVER_DISPUTES.md`. Do not add one-off review reports.
 - Mark an item `[x]` only after the fix is implemented and the full fmt/check/clippy/test loop passes; record the date and verification. New findings get the next sequential ID and are appended to their severity section.
