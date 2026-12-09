@@ -144,6 +144,20 @@ impl TreeSelector {
         selector
     }
 
+    /// Apply the saved `/settings` tree filter before the selector is shown.
+    /// Unknown or legacy values fall back to the default bookkeeping filter.
+    pub fn set_filter_mode(&mut self, mode: &str) {
+        self.filter_mode = match mode {
+            "user-only" => FilterMode::UserOnly,
+            "labeled-only" => FilterMode::LabeledOnly,
+            "all" => FilterMode::All,
+            "no-tools" => FilterMode::Default,
+            _ => FilterMode::Default,
+        };
+        self.apply_filter();
+        self.select_initial();
+    }
+
     /// 初始选中当前 leaf；若它被过滤（如 head 锚点、成本等 bookkeeping 条目），
     /// 沿 parent 链向上选最近的可见祖先，而不是跳到最旧节点。
     fn select_initial(&mut self) {

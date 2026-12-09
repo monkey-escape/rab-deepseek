@@ -117,32 +117,11 @@ pub fn open_settings(app: &mut App, tui: &mut TUI) {
         &thinking_levels,
         &app.theme.name,
         &available_themes,
-        &app.settings.default_provider,
-        &app.model,
-        &app.settings.transport,
         &app.settings.steering_mode,
         &app.settings.follow_up_mode,
-        &app.settings.quiet_startup,
-        &app.settings.collapse_changelog,
-        &app.settings.enable_skill_commands,
-        &app.settings.enable_install_telemetry,
-        &app.settings.double_escape_action,
         &app.settings.tree_filter_mode,
-        &app.settings.show_hardware_cursor,
         &app.settings.editor_padding_x,
-        &app.settings.output_pad,
         &app.settings.autocomplete_max_visible,
-        app.settings.verbose,
-        &app.settings.default_project_trust,
-        &app.settings.http_idle_timeout_ms,
-        &app.settings
-            .terminal
-            .as_ref()
-            .and_then(|t| t.clear_on_shrink),
-        &app.settings
-            .terminal
-            .as_ref()
-            .and_then(|t| t.show_terminal_progress),
     );
 
     let change_signal = app.pending_settings_change.clone();
@@ -864,7 +843,9 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
         }
         "editor-padding" => {
             if let Ok(v) = new_value.parse::<i32>() {
+                let v = v.clamp(0, 3);
                 app.settings.editor_padding_x = Some(v);
+                app.editor.borrow_mut().editor.set_padding_x(v as usize);
                 app.settings.mark_modified("editorPaddingX");
                 if let Err(e) = app.settings.save() {
                     app.status_text = Some(format!("保存编辑器内边距失败：{}", e));
@@ -882,7 +863,12 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
         }
         "autocomplete-max-visible" => {
             if let Ok(v) = new_value.parse::<i32>() {
+                let v = v.clamp(3, 20);
                 app.settings.autocomplete_max_visible = Some(v);
+                app.editor
+                    .borrow_mut()
+                    .editor
+                    .set_autocomplete_max_visible(v as usize);
                 app.settings.mark_modified("autocompleteMaxVisible");
                 if let Err(e) = app.settings.save() {
                     app.status_text = Some(format!("保存自动补全上限失败：{}", e));
@@ -968,6 +954,12 @@ pub fn open_tree_selector(app: &mut App, tui: &mut TUI) {
     let signal_cancel = app.overlay_result_signal.clone();
 
     let mut selector = TreeSelector::new(&entries, current_leaf, max_visible);
+    selector.set_filter_mode(
+        app.settings
+            .tree_filter_mode
+            .as_deref()
+            .unwrap_or("default"),
+    );
     selector.on_select = Some(Box::new(move |entry_id| {
         *signal_select.borrow_mut() = Some(OverlayResult::TreeNavigateTo(entry_id));
     }));

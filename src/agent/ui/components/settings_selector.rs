@@ -30,27 +30,11 @@ impl SettingsSelector {
         thinking_levels: &[&str],
         theme_name: &str,
         available_themes: &[String],
-        default_provider: &Option<String>,
-        default_model: &str,
-        transport: &Option<String>,
         steering_mode: &Option<String>,
         follow_up_mode: &Option<String>,
-        quiet_startup: &Option<bool>,
-        collapse_changelog: &Option<bool>,
-        enable_skill_commands: &Option<bool>,
-        enable_install_telemetry: &Option<bool>,
-        double_escape_action: &Option<String>,
         tree_filter_mode: &Option<String>,
-        show_hardware_cursor: &Option<bool>,
         editor_padding_x: &Option<i32>,
-        output_pad: &Option<i32>,
         autocomplete_max_visible: &Option<i32>,
-        verbose: bool,
-        default_project_trust: &Option<String>,
-        // New parameters for missing settings
-        http_idle_timeout_ms: &Option<u64>,
-        clear_on_shrink: &Option<bool>,
-        show_terminal_progress: &Option<bool>,
     ) -> Vec<SettingItem> {
         let mut items: Vec<SettingItem> = Vec::new();
 
@@ -79,27 +63,6 @@ impl SettingsSelector {
             values: Some(vec!["true".into(), "false".into()]),
         });
 
-        // ── Model / Provider ──────────────────────────────────────
-        let provider_display = default_provider
-            .as_deref()
-            .unwrap_or("（未设置）")
-            .to_string();
-        items.push(SettingItem {
-            id: "default-provider".into(),
-            label: "默认供应商".into(),
-            description: Some("默认 LLM 供应商".into()),
-            current_value: provider_display,
-            values: None,
-        });
-
-        items.push(SettingItem {
-            id: "default-model".into(),
-            label: "默认模型".into(),
-            description: Some("默认 LLM 模型".into()),
-            current_value: default_model.to_string(),
-            values: None,
-        });
-
         // ── Thinking ──────────────────────────────────────────────
         // Only offer levels the current model supports; keep the saved
         // value visible even if it is stale so the UI never lies.
@@ -126,21 +89,6 @@ impl SettingsSelector {
             },
         });
 
-        // ── Transport ─────────────────────────────────────────────
-        let current_transport = transport.as_deref().unwrap_or("auto").to_string();
-        items.push(SettingItem {
-            id: "transport".into(),
-            label: "传输方式".into(),
-            description: Some("支持多种传输的供应商所使用的首选传输方式".into()),
-            current_value: current_transport,
-            values: Some(vec![
-                "sse".into(),
-                "websocket".into(),
-                "websocket-cached".into(),
-                "auto".into(),
-            ]),
-        });
-
         // ── Steering / Follow-up ──────────────────────────────────
         let current_steer = steering_mode.as_deref().unwrap_or("all").to_string();
         items.push(SettingItem {
@@ -160,44 +108,7 @@ impl SettingsSelector {
             values: Some(vec!["all".into(), "one-at-a-time".into()]),
         });
 
-        // ── UI / Display ──────────────────────────────────────────
-        items.push(SettingItem {
-            id: "quiet-startup".into(),
-            label: "安静启动".into(),
-            description: Some("启动时禁用详细输出".into()),
-            current_value: opt_bool_str(quiet_startup),
-            values: Some(vec!["true".into(), "false".into()]),
-        });
-
-        items.push(SettingItem {
-            id: "collapse-changelog".into(),
-            label: "折叠更新日志".into(),
-            description: Some("更新后显示精简更新日志".into()),
-            current_value: opt_bool_str(collapse_changelog),
-            values: Some(vec!["true".into(), "false".into()]),
-        });
-
-        items.push(SettingItem {
-            id: "verbose".into(),
-            label: "详细日志".into(),
-            description: Some("启用详细日志输出".into()),
-            current_value: bool_str(verbose),
-            values: Some(vec!["true".into(), "false".into()]),
-        });
-
         // ── Input / Editor ────────────────────────────────────────
-        let current_dea = double_escape_action
-            .as_deref()
-            .unwrap_or("tree")
-            .to_string();
-        items.push(SettingItem {
-            id: "double-escape-action".into(),
-            label: "双击 Esc 行为".into(),
-            description: Some("编辑器为空时连续按两次 Esc 的动作".into()),
-            current_value: current_dea,
-            values: Some(vec!["tree".into(), "fork".into(), "none".into()]),
-        });
-
         let current_tfm = tree_filter_mode.as_deref().unwrap_or("default").to_string();
         items.push(SettingItem {
             id: "tree-filter-mode".into(),
@@ -206,25 +117,15 @@ impl SettingsSelector {
             current_value: current_tfm,
             values: Some(vec![
                 "default".into(),
-                "no-tools".into(),
                 "user-only".into(),
                 "labeled-only".into(),
                 "all".into(),
             ]),
         });
 
-        let current_hc = opt_bool_str(show_hardware_cursor);
-        items.push(SettingItem {
-            id: "show-hardware-cursor".into(),
-            label: "显示硬件光标".into(),
-            description: Some("显示终端光标以支持输入法".into()),
-            current_value: current_hc,
-            values: Some(vec!["true".into(), "false".into()]),
-        });
-
         let current_ep = editor_padding_x
             .map(|v| v.to_string())
-            .unwrap_or_else(|| "1".into());
+            .unwrap_or_else(|| "0".into());
         items.push(SettingItem {
             id: "editor-padding".into(),
             label: "编辑器内边距".into(),
@@ -233,20 +134,9 @@ impl SettingsSelector {
             values: Some(vec!["0".into(), "1".into(), "2".into(), "3".into()]),
         });
 
-        let current_op = output_pad
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "0".into());
-        items.push(SettingItem {
-            id: "output-padding".into(),
-            label: "消息内边距".into(),
-            description: Some("消息的水平内边距".into()),
-            current_value: current_op,
-            values: Some(vec!["0".into(), "1".into()]),
-        });
-
         let current_amv = autocomplete_max_visible
             .map(|v| v.to_string())
-            .unwrap_or_else(|| "7".into());
+            .unwrap_or_else(|| "5".into());
         items.push(SettingItem {
             id: "autocomplete-max-visible".into(),
             label: "自动补全最大条目数".into(),
@@ -260,81 +150,6 @@ impl SettingsSelector {
                 "15".into(),
                 "20".into(),
             ]),
-        });
-
-        // ── Features ──────────────────────────────────────────────
-        let current_sk = opt_bool_str(enable_skill_commands);
-        items.push(SettingItem {
-            id: "skill-commands".into(),
-            label: "技能命令".into(),
-            description: Some("将技能注册为 /skill:name 命令".into()),
-            current_value: current_sk,
-            values: Some(vec!["true".into(), "false".into()]),
-        });
-
-        let current_tele = opt_bool_str(enable_install_telemetry);
-        items.push(SettingItem {
-            id: "install-telemetry".into(),
-            label: "安装遥测".into(),
-            description: Some("更新后发送匿名版本/更新 ping".into()),
-            current_value: current_tele,
-            values: Some(vec!["true".into(), "false".into()]),
-        });
-
-        // ── Project trust ─────────────────────────────────────────
-        let current_dpt = default_project_trust
-            .as_deref()
-            .unwrap_or("ask")
-            .to_string();
-        items.push(SettingItem {
-            id: "default-project-trust".into(),
-            label: "默认项目信任".into(),
-            description: Some("项目信任决策的兜底行为".into()),
-            current_value: current_dpt,
-            values: Some(vec!["ask".into(), "always".into(), "never".into()]),
-        });
-
-        // ── Network ───────────────────────────────────────────────
-        let http_timeout = http_idle_timeout_ms.map_or_else(
-            || "（无）".to_string(),
-            |ms| match ms {
-                0 => "disabled".into(),
-                30_000 => "30 sec".into(),
-                60_000 => "1 min".into(),
-                120_000 => "2 min".into(),
-                300_000 => "5 min".into(),
-                _ => format!("{}ms", ms),
-            },
-        );
-        items.push(SettingItem {
-            id: "http-idle-timeout".into(),
-            label: "HTTP 空闲超时".into(),
-            description: Some("等待 HTTP 头或响应体分块时的最大空闲间隔".into()),
-            current_value: http_timeout,
-            values: Some(vec![
-                "30 sec".into(),
-                "1 min".into(),
-                "2 min".into(),
-                "5 min".into(),
-                "disabled".into(),
-            ]),
-        });
-
-        // ── Terminal ──────────────────────────────────────────────
-        items.push(SettingItem {
-            id: "clear-on-shrink".into(),
-            label: "缩小内容时清除空行".into(),
-            description: Some("内容缩小时清除空行（可能闪烁）".into()),
-            current_value: opt_bool_str(clear_on_shrink),
-            values: Some(vec!["true".into(), "false".into()]),
-        });
-
-        items.push(SettingItem {
-            id: "terminal-progress".into(),
-            label: "终端进度".into(),
-            description: Some("在终端标签栏显示 OSC 9;4 进度".into()),
-            current_value: opt_bool_str(show_terminal_progress),
-            values: Some(vec!["true".into(), "false".into()]),
         });
 
         items
@@ -387,14 +202,6 @@ fn bool_str(v: bool) -> String {
     if v { "true" } else { "false" }.into()
 }
 
-fn opt_bool_str(v: &Option<bool>) -> String {
-    match v {
-        Some(true) => "true".into(),
-        Some(false) => "false".into(),
-        None => "（无）".into(),
-    }
-}
-
 /// Values offered for the "思考档位" setting: the current model's
 /// supported levels. A stale saved value (from another model) is kept at
 /// the front so the displayed value is always truthful.
@@ -426,6 +233,41 @@ mod tests {
         let values = thinking_level_values("minimal", &["max", "high", "off"]);
         assert_eq!(values[0], "minimal");
         assert!(values.contains(&"high".to_string()));
+    }
+
+    #[test]
+    fn settings_menu_only_lists_wired_options() {
+        let themes: Vec<String> = Vec::new();
+        let items = SettingsSelector::build_items(
+            true,
+            true,
+            true,
+            &None,
+            &["off"],
+            "dark",
+            &themes,
+            &None,
+            &None,
+            &None,
+            &None,
+            &None,
+        );
+        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "autocompact",
+                "hide-thinking",
+                "collapse-tool-output",
+                "thinking-level",
+                "theme",
+                "steering-mode",
+                "follow-up-mode",
+                "tree-filter-mode",
+                "editor-padding",
+                "autocomplete-max-visible",
+            ]
+        );
     }
 
     #[test]
