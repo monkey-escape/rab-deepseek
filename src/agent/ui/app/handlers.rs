@@ -462,11 +462,12 @@ pub fn switch_model(app: &mut App, provider: &str, model_id: &str) -> Option<Str
                 .any(|m| m.eq_ignore_ascii_case("image"))
         })
         .unwrap_or(true);
-    let api_key = resolved
-        .as_ref()
-        .map(|r| r.api_key.clone())
-        .filter(|k| !k.is_empty())
-        .unwrap_or_else(|| app.api_key.clone());
+    let api_key = super::helpers::scoped_fallback_api_key(
+        resolved.as_ref().map(|r| r.api_key.as_str()).unwrap_or(""),
+        &model_config.provider,
+        &app.api_key_provider,
+        &app.api_key,
+    );
 
     app.current_provider = provider.clone();
     app.model = model_id.to_string();

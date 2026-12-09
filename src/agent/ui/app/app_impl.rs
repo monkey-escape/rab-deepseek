@@ -238,6 +238,8 @@ pub struct App {
     pub prompt_templates: Vec<crate::agent::prompt_templates::PromptTemplate>,
     /// API key for yoagent provider.
     pub api_key: String,
+    /// Provider that owns `api_key`; only this provider may use it as a fallback.
+    pub api_key_provider: String,
 
     /// Auto-compact toggle state.
     pub auto_compact: bool,
@@ -317,6 +319,10 @@ impl App {
             .as_ref()
             .map(|r| r.model_config.clone())
             .unwrap_or_else(|| crate::agent::base_model_config(&config.model));
+        // `config.api_key` belongs to the provider in `model_config` (the
+        // default DeepSeek endpoint when resolution failed). Never let a
+        // later model switch borrow it for a different provider.
+        let api_key_provider = model_config.provider.clone();
         let context_window = model_config.context_window;
         let rab_compat = resolved.as_ref().map(|r| r.rab_compat.clone());
         let thinking_map = resolved.as_ref().and_then(|r| r.thinking_map.clone());
@@ -632,6 +638,7 @@ impl App {
             prompt_template_dirs: config.prompt_template_dirs,
             prompt_templates: config.prompt_templates,
             api_key: config.api_key,
+            api_key_provider,
             scoped_model_ids: config.settings.enabled_models.clone(),
             settings: config.settings,
             memory_recall,

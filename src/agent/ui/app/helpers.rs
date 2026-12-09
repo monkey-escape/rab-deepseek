@@ -130,3 +130,51 @@ pub fn format_skill_block_for_display(text: &str) -> Option<String> {
     }
     Some(result)
 }
+
+/// Resolve the key for a model turn. A resolved key always wins; the startup
+/// key is only a fallback when the target provider is the one that owns it.
+pub(crate) fn scoped_fallback_api_key(
+    resolved_key: &str,
+    target_provider: &str,
+    key_provider: &str,
+    startup_key: &str,
+) -> String {
+    let resolved_key = resolved_key.trim();
+    if !resolved_key.is_empty() {
+        return resolved_key.to_string();
+    }
+    if target_provider == key_provider {
+        startup_key.trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_key_is_scoped_to_its_provider() {
+        assert_eq!(
+            scoped_fallback_api_key("", "other", "deepseek", "sk-deepseek"),
+            ""
+        );
+        assert_eq!(
+            scoped_fallback_api_key("", "deepseek", "deepseek", "sk-deepseek"),
+            "sk-deepseek"
+        );
+    }
+
+    #[test]
+    fn resolved_key_always_wins() {
+        assert_eq!(
+            scoped_fallback_api_key("sk-other", "other", "deepseek", "sk-deepseek"),
+            "sk-other"
+        );
+        assert_eq!(
+            scoped_fallback_api_key("  ", "deepseek", "deepseek", "sk-deepseek"),
+            "sk-deepseek"
+        );
+    }
+}

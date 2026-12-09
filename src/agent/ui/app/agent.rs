@@ -250,11 +250,14 @@ pub fn build_fresh_agent(
         .as_ref()
         .map(|r| r.model_config.clone())
         .unwrap_or_else(|| crate::agent::base_model_config(&app.model));
-    let api_key = resolved
-        .as_ref()
-        .map(|r| r.api_key.as_str())
-        .filter(|k| !k.is_empty())
-        .unwrap_or(api_key);
+    // 回退 key 必须按实际接收请求的 provider 判断；解析失败时上面的
+    // base_model_config 固定是默认端点，跨 provider 回退也可能改变 mc。
+    let api_key = super::helpers::scoped_fallback_api_key(
+        resolved.as_ref().map(|r| r.api_key.as_str()).unwrap_or(""),
+        &mc.provider,
+        &app.api_key_provider,
+        api_key,
+    );
 
     let rab_compat = resolved
         .as_ref()
@@ -297,7 +300,7 @@ pub fn build_fresh_agent(
     let context_config = yoagent::context::ContextConfig::from_context_window(context_window);
 
     agent
-        .with_api_key(api_key)
+        .with_api_key(&api_key)
         .with_system_prompt(&app.system_prompt)
         .with_thinking(thinking_level)
         .with_retry_config(retry_config)
