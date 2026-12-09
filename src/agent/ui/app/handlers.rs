@@ -227,25 +227,6 @@ pub(super) fn reconcile_pending_steers(app: &mut App) -> usize {
     count
 }
 
-#[cfg(test)]
-mod steer_ledger_tests {
-    use super::SteerLedger;
-
-    #[test]
-    fn ledger_confirms_fifo_and_drains_remaining() {
-        let mut ledger = SteerLedger::default();
-        ledger.queue("same".to_string());
-        ledger.queue("same".to_string());
-        ledger.queue("other".to_string());
-        assert!(ledger.confirm("same"));
-        assert!(ledger.confirm("same"));
-        assert!(!ledger.confirm("same"));
-        assert!(!ledger.confirm("missing"));
-        assert_eq!(ledger.drain(), vec!["other".to_string()]);
-        assert!(ledger.is_empty());
-    }
-}
-
 /// Handle keyboard input. Mirrors pi's InteractiveMode key dispatch.
 pub fn handle_input(app: &mut App, tui: &mut TUI, term: &mut ProcessTerminal, key: &KeyEvent) {
     // ── Session picker input handling ──
@@ -860,4 +841,23 @@ pub fn interrupt_streaming(app: &mut App) {
     }
 
     app.status_text = Some("已中断".into());
+}
+
+#[cfg(test)]
+mod steer_ledger_tests {
+    use super::SteerLedger;
+
+    #[test]
+    fn ledger_confirms_fifo_and_drains_remaining() {
+        let mut ledger = SteerLedger::default();
+        ledger.queue("same".to_string());
+        ledger.queue("same".to_string());
+        ledger.queue("other".to_string());
+        assert!(ledger.confirm("same"));
+        assert!(ledger.confirm("same"));
+        assert!(!ledger.confirm("same"));
+        assert!(!ledger.confirm("missing"));
+        assert_eq!(ledger.drain(), vec!["other".to_string()]);
+        assert!(ledger.is_empty());
+    }
 }

@@ -1,6 +1,9 @@
 //! L-7 + 溢出恢复回归：steering 消息与主 user 消息属于同一失败回合，
 //! 重试时必须整批裁剪并整批重发，不能留下重复的主请求或丢失 steering。
 
+// 测试故意串行占用 TEST_LOCK 横跨整个异步回合，避免并发测试互相污染。
+#![allow(clippy::await_holding_lock)]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};

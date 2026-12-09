@@ -397,9 +397,9 @@ fn is_read_only_bash_command(command: &str) -> bool {
                         token == "--in-place"
                             || token.starts_with("--in-place=")
                             || token.starts_with("--file")
-                    } else if token.starts_with('-') {
+                    } else if let Some(short) = token.strip_prefix('-') {
                         // 短选项可能合并（-ni、-Ei、-f script）。
-                        token[1..].contains('i') || token[1..].contains('f')
+                        short.contains('i') || short.contains('f')
                     } else {
                         false
                     }
