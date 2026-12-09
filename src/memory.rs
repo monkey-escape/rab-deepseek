@@ -39,6 +39,57 @@ impl MemoryScope {
     }
 }
 
+/// 允许进入提示词与召回的编码记忆类别。
+///
+/// 这是硬门禁：没有类别（旧条目）或使用其他类别的条目不会进入 active、
+/// recall、pinned 或 index。用户入口（`remember` 与 `/memory add`）必须显式提供。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemoryCategory {
+    CodingPreference,
+    CodingEnvironment,
+    CodingWorkflow,
+    ProjectKnowledge,
+    Tooling,
+}
+
+impl MemoryCategory {
+    pub const ALL: [Self; 5] = [
+        Self::CodingPreference,
+        Self::CodingEnvironment,
+        Self::CodingWorkflow,
+        Self::ProjectKnowledge,
+        Self::Tooling,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CodingPreference => "coding-preference",
+            Self::CodingEnvironment => "coding-environment",
+            Self::CodingWorkflow => "coding-workflow",
+            Self::ProjectKnowledge => "project-knowledge",
+            Self::Tooling => "tooling",
+        }
+    }
+
+    /// 解析类别名；大小写不敏感，未知值返回 None。
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|category| {
+            category.as_str() == value || category.as_str().replace('-', "") == value
+        })
+    }
+
+    /// 供提示词与错误消息使用的允许值列表。
+    pub fn allowed_list() -> String {
+        Self::ALL
+            .into_iter()
+            .map(Self::as_str)
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+}
+
 /// 一条记忆。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryEntry {
@@ -49,6 +100,8 @@ pub struct MemoryEntry {
     pub description: String,
     /// 冲突判定键（同键不同作用域时项目优先）。
     pub subject_key: String,
+    /// 编码记忆类别；`None` 表示旧条目或非法值，不进入注入与召回。
+    pub category: Option<MemoryCategory>,
     /// 是否注入系统提示词。
     pub pinned: bool,
     /// 元数据，不注入提示词。
@@ -93,6 +146,11 @@ impl Freshness {
 }
 
 impl MemoryEntry {
+    /// 是否属于允许的编码记忆类别（旧的无类别条目返回 false）。
+    pub fn is_coding_allowed(&self) -> bool {
+        self.category.is_some()
+    }
+
     pub fn is_expired(&self) -> bool {
         self.is_expired_at(chrono::Local::now())
     }
@@ -173,6 +231,8 @@ pub struct MemoryMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemorySnapshot {
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<MemoryCategory>,
     pub pinned: bool,
     pub updated_at: String,
     #[serde(default)]
@@ -189,6 +249,7 @@ impl From<&MemoryEntry> for MemorySnapshot {
     fn from(entry: &MemoryEntry) -> Self {
         Self {
             description: entry.description.clone(),
+            category: entry.category,
             pinned: entry.pinned,
             updated_at: entry.updated_at.clone(),
             body: entry.body.clone(),
@@ -203,7 +264,7 @@ impl From<&MemoryEntry> for MemorySnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryRevision {
     pub at: String,
-    /// create / update / pin / unpin / remove / prune
+    /// create / update / pin / unpin / verify / remove / prune / reclassify
     pub op: String,
     /// global / project
     pub scope: String,
@@ -283,7 +344,27 @@ impl MemoryStore {
         active_entries_at(&entries, now)
     }
 
+    /// 列出缺少或使用非法 category 的旧条目（不进入 active/注入/召回）。
+    pub fn legacy_entries(&self) -> Vec<MemoryEntry> {
+        let (entries, _) = self.load_all();
+        let mut legacy: Vec<MemoryEntry> = entries
+            .into_iter()
+            .filter(|entry| !entry.is_coding_allowed())
+            .collect();
+        legacy.sort_by(|a, b| {
+            a.scope
+                .label()
+                .cmp(b.scope.label())
+                .then_with(|| a.subject_key.cmp(&b.subject_key))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        legacy
+    }
+
     /// 按 subject_key 新增或更新（写入指定作用域）。
+    ///
+    /// 这是兼容内部/测试调用的便捷方法：新条目默认使用 `project-knowledge`，
+    /// 用户入口（`remember`、`/memory add`）必须走 [`Self::upsert_categorized`]。
     pub fn upsert(
         &self,
         scope: MemoryScope,
@@ -291,8 +372,9 @@ impl MemoryStore {
         description: &str,
         pinned: bool,
     ) -> anyhow::Result<MemoryEntry> {
-        self.upsert_with_meta(
+        self.upsert_inner(
             scope,
+            None,
             subject_key,
             description,
             pinned,
@@ -303,6 +385,57 @@ impl MemoryStore {
     pub fn upsert_with_meta(
         &self,
         scope: MemoryScope,
+        subject_key: &str,
+        description: &str,
+        pinned: bool,
+        meta: MemoryMeta,
+    ) -> anyhow::Result<MemoryEntry> {
+        self.upsert_inner(scope, None, subject_key, description, pinned, meta)
+    }
+
+    /// 带显式编码类别的 upsert。
+    pub fn upsert_categorized(
+        &self,
+        scope: MemoryScope,
+        category: MemoryCategory,
+        subject_key: &str,
+        description: &str,
+        pinned: bool,
+    ) -> anyhow::Result<MemoryEntry> {
+        self.upsert_inner(
+            scope,
+            Some(category),
+            subject_key,
+            description,
+            pinned,
+            MemoryMeta::default(),
+        )
+    }
+
+    /// 带显式编码类别与 freshness 元数据的 upsert。
+    pub fn upsert_categorized_with_meta(
+        &self,
+        scope: MemoryScope,
+        category: MemoryCategory,
+        subject_key: &str,
+        description: &str,
+        pinned: bool,
+        meta: MemoryMeta,
+    ) -> anyhow::Result<MemoryEntry> {
+        self.upsert_inner(
+            scope,
+            Some(category),
+            subject_key,
+            description,
+            pinned,
+            meta,
+        )
+    }
+
+    fn upsert_inner(
+        &self,
+        scope: MemoryScope,
+        category: Option<MemoryCategory>,
         subject_key: &str,
         description: &str,
         pinned: bool,
@@ -352,11 +485,21 @@ impl MemoryStore {
         let volatility = meta
             .volatility
             .or_else(|| existing.and_then(|entry| entry.volatility.clone()));
+        // 显式类别优先；更新已有条目时保留其类别（旧条目的 None 保持 None，
+        // 必须显式 reclassify）；兼容入口只给新条目默认类别。
+        let category = match category {
+            Some(category) => Some(category),
+            None => match existing {
+                Some(entry) => entry.category,
+                None => Some(MemoryCategory::ProjectKnowledge),
+            },
+        };
         let entry = MemoryEntry {
             scope,
             name,
             description: description.to_string(),
             subject_key: subject_key.to_string(),
+            category,
             pinned,
             updated_at: chrono::Local::now().to_rfc3339(),
             body: existing.map(|e| e.body.clone()).unwrap_or_default(),
@@ -418,6 +561,14 @@ impl MemoryStore {
     /// 固定或取消固定一条记忆。
     pub fn set_pinned(&self, target: &str, pinned: bool) -> anyhow::Result<MemoryEntry> {
         let before = self.find(target)?;
+        if pinned && !before.is_coding_allowed() {
+            anyhow::bail!(
+                "记忆“{}”缺少或使用非法 category，不能固定；请先 /memory reclassify {} <类别> 或 /memory rm {}",
+                before.name,
+                before.name,
+                before.name
+            );
+        }
         let mut entry = before.clone();
         entry.pinned = pinned;
         entry.updated_at = chrono::Local::now().to_rfc3339();
@@ -430,6 +581,64 @@ impl MemoryStore {
         Ok(entry)
     }
 
+    /// 为旧条目补充或更换编码类别，使其重新进入 active/注入/召回。
+    pub fn reclassify(
+        &self,
+        target: &str,
+        category: MemoryCategory,
+    ) -> anyhow::Result<MemoryEntry> {
+        let before = self.find_for_reclassify(target)?;
+        // 与 verify 一致：过期条目只改元数据不会让它重新可见。
+        if before.is_expired() {
+            anyhow::bail!(
+                "条目已过期（expires_at: {}）；请先更新内容或过期时间，再执行 reclassify",
+                before.expires_at.as_deref().unwrap_or("-")
+            );
+        }
+        // reclassify 是旧条目的迁移入口，不能绕过内容门禁：旧条目里的个人/
+        // 秘密内容必须在这里被拒绝，而不是换个 category 就进入注入。
+        crate::memory_gate::validate_memory_content_with_timeout(
+            &before.description,
+            crate::memory_gate::COMMAND_GATE_TIMEOUT_MS,
+        )
+        .map_err(anyhow::Error::msg)?;
+        let mut entry = before.clone();
+        entry.category = Some(category);
+        // 纯元数据变更：不刷新 updated_at，否则陈旧条目会瞬间变新鲜并躲过
+        // `prune --days`；审计时间由修订记录负责。
+        write_entry(&entry)?;
+        self.record_revision("reclassify", Some(&before), Some(&entry));
+        Ok(entry)
+    }
+
+    /// reclassify 的目标解析：无作用域前缀时优先匹配唯一的旧条目。
+    ///
+    /// `find` 先查 active；若另一作用域存在同名/同键的 active 条目，裸名称会
+    /// 命中它而不是待迁移的旧条目。迁移命令因此先看 legacy 集合，只有未命中
+    /// 才回退到普通 `find`（允许给 active 条目换类别）。
+    fn find_for_reclassify(&self, target: &str) -> anyhow::Result<MemoryEntry> {
+        let trimmed = target.trim();
+        let (scope_filter, needle) = match trimmed.split_once(':') {
+            Some(("global", rest)) => (Some(MemoryScope::Global), rest),
+            Some(("project", rest)) => (Some(MemoryScope::Project), rest),
+            _ => (None, trimmed),
+        };
+        let matches: Vec<MemoryEntry> = self
+            .legacy_entries()
+            .into_iter()
+            .filter(|entry| scope_filter.is_none_or(|scope| entry.scope == scope))
+            .filter(|entry| {
+                entry.name.eq_ignore_ascii_case(needle)
+                    || entry.subject_key.eq_ignore_ascii_case(needle)
+            })
+            .collect();
+        match matches.as_slice() {
+            [entry] => Ok(entry.clone()),
+            [] => self.find(target),
+            _ => anyhow::bail!("旧记忆名称有歧义：{target}（请用 global:/project: 前缀区分）"),
+        }
+    }
+
     /// 标记条目已确认：刷新 freshness 时钟，不修改内容与 updated_at。
     pub fn verify(&self, target: &str) -> anyhow::Result<MemoryEntry> {
         let before = self.find(target)?;
@@ -439,6 +648,14 @@ impl MemoryStore {
             anyhow::bail!(
                 "条目已过期（expires_at: {}）；请先更新内容或过期时间，再执行 verify",
                 before.expires_at.as_deref().unwrap_or("-")
+            );
+        }
+        if !before.is_coding_allowed() {
+            anyhow::bail!(
+                "记忆“{}”缺少或使用非法 category，不能标记确认；请先 /memory reclassify {} <类别> 或 /memory rm {}",
+                before.name,
+                before.name,
+                before.name
             );
         }
         let mut entry = before.clone();
@@ -624,7 +841,7 @@ pub fn active_entries_at(
 ) -> Vec<MemoryEntry> {
     let mut best: HashMap<&str, &MemoryEntry> = HashMap::new();
     for entry in entries {
-        if entry.is_expired_at(now) {
+        if !entry.is_coding_allowed() || entry.is_expired_at(now) {
             continue;
         }
         match best.get(entry.subject_key.as_str()) {
@@ -780,7 +997,12 @@ pub fn recall_at(
 
     let documents: Vec<Document<'_>> = entries
         .iter()
-        .filter(|entry| !entry.pinned && !entry.description.is_empty() && !entry.is_expired_at(now))
+        .filter(|entry| {
+            entry.is_coding_allowed()
+                && !entry.pinned
+                && !entry.description.is_empty()
+                && !entry.is_expired_at(now)
+        })
         .map(|entry| {
             let haystack = format!(
                 "{} {} {} {}",
@@ -970,7 +1192,9 @@ pub fn render_pinned_at(
 ) -> Option<String> {
     let pinned: Vec<&MemoryEntry> = entries
         .iter()
-        .filter(|e| e.pinned && !e.description.is_empty() && !e.is_expired_at(now))
+        .filter(|e| {
+            e.is_coding_allowed() && e.pinned && !e.description.is_empty() && !e.is_expired_at(now)
+        })
         .collect();
     if pinned.is_empty() {
         return None;
@@ -1023,7 +1247,12 @@ pub fn render_index_at(
     }
     let candidates: Vec<&MemoryEntry> = entries
         .iter()
-        .filter(|entry| !entry.pinned && !entry.description.is_empty() && !entry.is_expired_at(now))
+        .filter(|entry| {
+            entry.is_coding_allowed()
+                && !entry.pinned
+                && !entry.description.is_empty()
+                && !entry.is_expired_at(now)
+        })
         .collect();
     if candidates.is_empty() {
         return None;
@@ -1082,7 +1311,8 @@ pub fn default_subject_key(description: &str) -> String {
 /// 供 `/memory` 与 print 模式共用的列表文本。
 pub fn format_list(entries: &[MemoryEntry]) -> String {
     if entries.is_empty() {
-        return "暂无记忆。使用 /memory add [--global] [--key <键>] <描述> 添加。".to_string();
+        return "暂无记忆。使用 /memory add --category <类别> [--global] [--key <键>] <描述> 添加。"
+            .to_string();
     }
     let pinned = entries.iter().filter(|e| e.pinned).count();
     let mut text = format!("记忆共 {} 条（已固定 {pinned} 条）：\n", entries.len());
@@ -1096,8 +1326,14 @@ pub fn format_list(entries: &[MemoryEntry]) -> String {
             format!(" [{}]", freshness.label())
         };
         text.push_str(&format!(
-            "- [{scope}] {}{pin}{freshness_marker}\n  键：{}\n  说明：{}\n",
-            entry.name, entry.subject_key, entry.description
+            "- [{scope}] {}{pin}{freshness_marker}\n  键：{}\n  类别：{}\n  说明：{}\n",
+            entry.name,
+            entry.subject_key,
+            entry
+                .category
+                .map(|category| category.as_str())
+                .unwrap_or("未分类（不注入）"),
+            entry.description
         ));
         if let Some(ref expires_at) = entry.expires_at {
             text.push_str(&format!("  过期时间：{expires_at}\n"));
@@ -1121,6 +1357,7 @@ fn parse_entry(path: &Path, scope: MemoryScope) -> Result<MemoryEntry, String> {
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
     let mut subject_key: Option<String> = None;
+    let mut category: Option<MemoryCategory> = None;
     let mut pinned = false;
     let mut updated_at: Option<String> = None;
     let mut expires_at: Option<String> = None;
@@ -1136,6 +1373,9 @@ fn parse_entry(path: &Path, scope: MemoryScope) -> Result<MemoryEntry, String> {
             "name" => name = Some(value),
             "description" => description = Some(value),
             "subject_key" => subject_key = Some(value),
+            // 旧条目没有 category；非法值同样落为 None，由 /memory legacy
+            // 列出后人工迁移或清理。
+            "category" => category = MemoryCategory::parse(&value),
             "pinned" => pinned = matches!(value.as_str(), "true" | "yes" | "1"),
             "updated_at" => updated_at = Some(value),
             "expires_at" => expires_at = Some(value).filter(|v| !v.trim().is_empty()),
@@ -1161,6 +1401,7 @@ fn parse_entry(path: &Path, scope: MemoryScope) -> Result<MemoryEntry, String> {
         name: name.filter(|n| !n.trim().is_empty()).unwrap_or(stem),
         description,
         subject_key,
+        category,
         pinned,
         updated_at: updated_at.unwrap_or_default(),
         body: body.trim().to_string(),
@@ -1217,6 +1458,9 @@ fn write_entry(entry: &MemoryEntry) -> anyhow::Result<()> {
         "subject_key: {}\n",
         frontmatter_scalar(&entry.subject_key)
     ));
+    if let Some(category) = entry.category {
+        content.push_str(&format!("category: {}\n", category.as_str()));
+    }
     content.push_str(&format!("pinned: {}\n", entry.pinned));
     content.push_str(&format!("updated_at: {}\n", entry.updated_at));
     if let Some(ref expires_at) = entry.expires_at {
@@ -1305,6 +1549,184 @@ mod tests {
         let agent = tempfile::tempdir().unwrap();
         let store = MemoryStore::new(root.path(), agent.path());
         (root, agent, store)
+    }
+
+    fn write_raw_entry(
+        store: &MemoryStore,
+        scope: MemoryScope,
+        key: &str,
+        category: Option<&str>,
+        pinned: bool,
+    ) {
+        let dir = match scope {
+            MemoryScope::Global => store.global_dir(),
+            MemoryScope::Project => store.project_dir(),
+        };
+        fs::create_dir_all(dir).unwrap();
+        let category_line = category
+            .map(|category| format!("category: {category}\n"))
+            .unwrap_or_default();
+        let content = format!(
+            "---\nname: {key}\ndescription: {key} 的说明\nsubject_key: {key}\n{category_line}pinned: {pinned}\nupdated_at: {}\n---\n",
+            chrono::Local::now().to_rfc3339()
+        );
+        fs::write(dir.join(format!("{key}.md")), content).unwrap();
+    }
+
+    #[test]
+    fn uncategorized_and_invalid_categories_never_enter_active_or_injection() {
+        let (_root, _agent, store) = store();
+        write_raw_entry(&store, MemoryScope::Project, "legacy.one", None, true);
+        write_raw_entry(
+            &store,
+            MemoryScope::Project,
+            "legacy.two",
+            Some("personal-life"),
+            false,
+        );
+        store
+            .upsert_categorized(
+                MemoryScope::Project,
+                MemoryCategory::Tooling,
+                "build.tool",
+                "构建统一使用 pnpm",
+                true,
+            )
+            .unwrap();
+        store
+            .upsert_categorized(
+                MemoryScope::Project,
+                MemoryCategory::ProjectKnowledge,
+                "build.note",
+                "前端包管理器使用 pnpm",
+                false,
+            )
+            .unwrap();
+
+        let (all, _) = store.load_all();
+        assert_eq!(all.len(), 4);
+        assert_eq!(store.legacy_entries().len(), 2);
+        let active = active_entries(&all);
+        assert_eq!(active.len(), 2);
+
+        let pinned = render_pinned(&all, 0).unwrap();
+        assert!(pinned.contains("构建统一使用 pnpm"));
+        assert!(!pinned.contains("legacy.one"));
+        let index = render_index(&all, 2000).unwrap();
+        assert!(index.contains("build.note"));
+        assert!(!index.contains("legacy.two"));
+        assert!(
+            recall(&all, "legacy one two", &RecallConfig::default()).is_empty(),
+            "门禁外条目不参与召回"
+        );
+    }
+
+    #[test]
+    fn compat_upsert_does_not_promote_legacy_entries() {
+        let (_root, _agent, store) = store();
+        write_raw_entry(&store, MemoryScope::Project, "legacy.one", None, false);
+        store
+            .upsert(MemoryScope::Project, "legacy.one", "更新后的描述", false)
+            .unwrap();
+        let entry = store.find("legacy.one").unwrap();
+        assert_eq!(entry.category, None, "兼容 upsert 不得给旧条目补类别");
+        assert!(store.active().is_empty());
+    }
+
+    #[test]
+    fn reclassify_moves_a_legacy_entry_back_into_scope() {
+        let (_root, _agent, store) = store();
+        write_raw_entry(&store, MemoryScope::Project, "legacy.one", None, false);
+        assert!(store.active().is_empty());
+
+        let entry = store
+            .reclassify("legacy.one", MemoryCategory::CodingWorkflow)
+            .unwrap();
+        assert_eq!(entry.category, Some(MemoryCategory::CodingWorkflow));
+        assert_eq!(store.active().len(), 1);
+        let (all, _) = store.load_all();
+        assert!(render_index(&all, 2000).unwrap().contains("legacy.one"));
+    }
+
+    #[test]
+    fn reclassify_rejects_non_coding_legacy_content() {
+        let (_root, _agent, store) = store();
+        write_raw_entry(&store, MemoryScope::Project, "legacy.personal", None, false);
+        let mut entry = store.find("legacy.personal").unwrap();
+        entry.description = "我的家人健康状况不太好".to_string();
+        write_entry(&entry).unwrap();
+
+        let error = store
+            .reclassify("legacy.personal", MemoryCategory::ProjectKnowledge)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("拒绝记录"), "{error}");
+        assert!(store.active().is_empty());
+    }
+
+    #[test]
+    fn reclassify_prefers_the_legacy_entry_over_a_same_key_active_entry() {
+        let (_root, _agent, store) = store();
+        store
+            .upsert_categorized(
+                MemoryScope::Global,
+                MemoryCategory::Tooling,
+                "shared.key",
+                "全局 active 条目",
+                false,
+            )
+            .unwrap();
+        write_raw_entry(&store, MemoryScope::Project, "shared.key", None, false);
+
+        let reclassified = store
+            .reclassify("shared.key", MemoryCategory::CodingWorkflow)
+            .unwrap();
+        assert_eq!(reclassified.scope, MemoryScope::Project);
+        assert_eq!(reclassified.category, Some(MemoryCategory::CodingWorkflow));
+        let active_global = store.find("global:shared.key").unwrap();
+        assert_eq!(active_global.category, Some(MemoryCategory::Tooling));
+    }
+
+    #[test]
+    fn category_names_roundtrip_through_parse_and_serde() {
+        for category in MemoryCategory::ALL {
+            assert_eq!(
+                MemoryCategory::parse(category.as_str()),
+                Some(category),
+                "parse 必须接受 as_str 的输出"
+            );
+            let encoded = serde_json::to_string(&category).unwrap();
+            assert_eq!(encoded, format!("\"{}\"", category.as_str()));
+            let decoded: MemoryCategory = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, category);
+        }
+    }
+
+    #[test]
+    fn reclassify_rejects_expired_entries_and_preserves_updated_at() {
+        let (_root, _agent, store) = store();
+        write_raw_entry(&store, MemoryScope::Project, "legacy.one", None, false);
+
+        let mut entry = store.find("legacy.one").unwrap();
+        entry.expires_at = Some((chrono::Local::now() - chrono::Duration::days(1)).to_rfc3339());
+        write_entry(&entry).unwrap();
+        let error = store
+            .reclassify("legacy.one", MemoryCategory::CodingWorkflow)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("已过期"), "{error}");
+
+        let mut entry = store.find("legacy.one").unwrap();
+        entry.expires_at = None;
+        let old_updated_at = (chrono::Local::now() - chrono::Duration::days(400)).to_rfc3339();
+        entry.updated_at = old_updated_at.clone();
+        write_entry(&entry).unwrap();
+
+        let reclassified = store
+            .reclassify("legacy.one", MemoryCategory::CodingWorkflow)
+            .unwrap();
+        assert_eq!(reclassified.updated_at, old_updated_at);
+        assert_eq!(reclassified.category, Some(MemoryCategory::CodingWorkflow));
     }
 
     #[test]
@@ -1537,6 +1959,29 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].description, "本项目部署到 eu-central-1");
         assert!(entries[0].pinned);
+        assert_eq!(
+            entries[0].category,
+            Some(MemoryCategory::ProjectKnowledge),
+            "兼容入口的默认类别必须可解析"
+        );
+    }
+
+    #[test]
+    fn categorized_upsert_roundtrips_the_selected_category() {
+        let (_root, _agent, store) = store();
+        store
+            .upsert_categorized(
+                MemoryScope::Project,
+                MemoryCategory::CodingPreference,
+                "pref.pkg",
+                "统一使用 pnpm",
+                false,
+            )
+            .unwrap();
+        let (entries, warnings) = store.load_all();
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].category, Some(MemoryCategory::CodingPreference));
     }
 
     #[test]
@@ -1609,6 +2054,7 @@ mod tests {
             name: description.to_string(),
             description: description.to_string(),
             subject_key: "tz.test".to_string(),
+            category: Some(MemoryCategory::ProjectKnowledge),
             pinned: false,
             updated_at: updated_at.to_string(),
             body: String::new(),
@@ -1995,6 +2441,7 @@ mod tests {
             name: "stale".to_string(),
             description: "旧事实".to_string(),
             subject_key: "project.stale".to_string(),
+            category: Some(MemoryCategory::ProjectKnowledge),
             pinned: false,
             updated_at: stale,
             body: String::new(),

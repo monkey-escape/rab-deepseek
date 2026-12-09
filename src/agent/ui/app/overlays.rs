@@ -509,6 +509,7 @@ pub fn refresh_agent_config(app: &mut App) {
         .append_prompt(append_system_md)
         .skills(all_skills)
         .has_read_tool(has_read_tool)
+        .terminology(app.terminology_block.clone())
         .memory(memory_block)
         .memory_index(memory_index)
         .cwd(&app.cwd)

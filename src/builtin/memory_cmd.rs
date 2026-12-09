@@ -24,9 +24,13 @@ impl MemoryCommand {
 }
 
 fn usage() -> String {
-    "用法：
+    format!(
+        "用法：
   /memory                                   列出记忆
-  /memory add [--global|--project] [--key <键>] [--expires <天数>] [--volatile] <描述>
+  /memory add --category <类别> [--global|--project] [--key <键>] [--expires <天数>] [--volatile] <描述>
+                                             新增编码记忆；类别必填
+  /memory legacy                            列出未分类/类别非法的旧记忆（不注入）
+  /memory reclassify <名称|键> <类别>        为旧记忆补类别，使其重新生效
   /memory pin <名称|键>                      固定（下次会话注入提示词）
   /memory unpin <名称|键>
   /memory show <名称|键>
@@ -36,8 +40,11 @@ fn usage() -> String {
   /memory stale [--days N]                   列出过期条目（默认 90 天）
   /memory prune [--days N] [--include-pinned] [--dry-run]
                                              清理过期条目（先写入修订记录）
-改动在下次会话生效；可用 global:/project: 前缀区分同名条目。"
-        .to_string()
+改动在下次会话生效；可用 global:/project: 前缀区分同名条目。
+只接受编码、架构设计与技术思想相关事实；非编码内容会被拒绝。
+允许的类别：{}。",
+        crate::memory::MemoryCategory::allowed_list()
+    )
 }
 
 impl CommandHandler for MemoryCommand {
@@ -56,14 +63,16 @@ pub(crate) fn execute(
 ) -> anyhow::Result<String> {
     let mut parts = args.split_whitespace();
     let Some(command) = parts.next() else {
-        return Ok(crate::memory::format_list(&store.active()));
+        return Ok(list_text(store));
     };
 
     match command {
-        "list" | "ls" => Ok(crate::memory::format_list(&store.active())),
+        "list" | "ls" => Ok(list_text(store)),
+        "legacy" | "uncategorized" => Ok(format_legacy(&store.legacy_entries())),
         "add" => {
             let mut scope = MemoryScope::Project;
             let mut key: Option<String> = None;
+            let mut category_arg: Option<String> = None;
             let mut expires_days: Option<u64> = None;
             let mut volatile = false;
             let mut words: Vec<&str> = Vec::new();
@@ -73,6 +82,20 @@ pub(crate) fn execute(
                     "--global" => scope = MemoryScope::Global,
                     "--project" => scope = MemoryScope::Project,
                     "--key" | "-k" => key = rest.next().map(str::to_string),
+                    "--category" | "-c" => match rest.peek() {
+                        // 类别值不会以 '-' 开头；不要把后续 flag 当作类别吞掉，
+                        // 否则 `--category --global` 会报出误导性的“非法类别”。
+                        Some(value) if !value.starts_with('-') => {
+                            category_arg = rest.next().map(str::to_string);
+                        }
+                        _ => {
+                            return Ok(format!(
+                                "--category 缺少取值；允许值：{}\n\n{}",
+                                crate::memory::MemoryCategory::allowed_list(),
+                                usage()
+                            ));
+                        }
+                    },
                     "--expires" => {
                         expires_days = rest.next().and_then(|value| value.parse().ok());
                         if expires_days.is_none() {
@@ -87,6 +110,25 @@ pub(crate) fn execute(
             if description.trim().is_empty() {
                 return Ok(usage());
             }
+            let Some(category_arg) = category_arg else {
+                return Ok(format!(
+                    "必须用 --category 指定编码记忆类别；允许值：{}\n\n{}",
+                    crate::memory::MemoryCategory::allowed_list(),
+                    usage()
+                ));
+            };
+            let Some(category) = crate::memory::MemoryCategory::parse(&category_arg) else {
+                return Ok(format!(
+                    "非法的 --category：{category_arg}；允许值：{}",
+                    crate::memory::MemoryCategory::allowed_list()
+                ));
+            };
+            if let Err(reason) = crate::memory_gate::validate_memory_content_with_timeout(
+                &description,
+                crate::memory_gate::COMMAND_GATE_TIMEOUT_MS,
+            ) {
+                return Ok(reason);
+            }
             if expires_days == Some(0) {
                 return Ok("--expires 天数必须大于 0".to_string());
             }
@@ -97,7 +139,14 @@ pub(crate) fn execute(
                 }),
                 volatility: volatile.then(|| "volatile".to_string()),
             };
-            let entry = store.upsert_with_meta(scope, &key, &description, false, meta)?;
+            let entry = store.upsert_categorized_with_meta(
+                scope,
+                category,
+                &key,
+                &description,
+                false,
+                meta,
+            )?;
             let mut extra = String::new();
             if let Some(ref expires_at) = entry.expires_at {
                 extra.push_str(&format!("\n过期时间：{expires_at}"));
@@ -106,11 +155,31 @@ pub(crate) fn execute(
                 extra.push_str(&format!("\n稳定性：{volatility}"));
             }
             Ok(format!(
-                "已记录 [{}] {}（{}）{extra}\n默认不注入提示词；固定后才会进入系统提示：/memory pin {}",
+                "已记录 [{}] {}（{}，{}）{extra}\n默认不注入提示词；固定后才会进入系统提示：/memory pin {}",
                 entry.scope.label(),
                 entry.description,
                 entry.subject_key,
+                category.as_str(),
                 entry.name
+            ))
+        }
+        "reclassify" => {
+            let Some(target) = parts.next() else {
+                return Ok(usage());
+            };
+            let Some(category) = parts.next().and_then(crate::memory::MemoryCategory::parse) else {
+                return Ok(format!(
+                    "用法：/memory reclassify <名称|键> <类别>；允许值：{}",
+                    crate::memory::MemoryCategory::allowed_list()
+                ));
+            };
+            let entry = store.reclassify(target, category)?;
+            Ok(format!(
+                "已重分类 [{}] {}（{}，{}）；下次会话起进入注入与召回。",
+                entry.scope.label(),
+                entry.description,
+                entry.subject_key,
+                category.as_str()
             ))
         }
         "pin" => {
@@ -152,10 +221,14 @@ pub(crate) fn execute(
                 })
                 .unwrap_or_else(|| "-".to_string());
             Ok(format!(
-                "名称：{}\n作用域：{}\n键：{}\n已固定：{}\n新鲜度：{}\n更新时间：{}\n最后确认：{}\n过期时间：{}\n稳定性：{}\n文件：{}\n说明：{}",
+                "名称：{}\n作用域：{}\n键：{}\n类别：{}\n已固定：{}\n新鲜度：{}\n更新时间：{}\n最后确认：{}\n过期时间：{}\n稳定性：{}\n文件：{}\n说明：{}",
                 entry.name,
                 entry.scope.label(),
                 entry.subject_key,
+                entry
+                    .category
+                    .map(|category| category.as_str())
+                    .unwrap_or("未分类（不注入；用 /memory reclassify 迁移）"),
                 if entry.pinned { "是" } else { "否" },
                 entry.freshness().label(),
                 if entry.updated_at.is_empty() {
@@ -294,6 +367,54 @@ pub(crate) fn execute(
     }
 }
 
+fn list_text(store: &MemoryStore) -> String {
+    // 一次加载同时得到 active 与 legacy 计数，避免 /memory 目录被扫描两遍。
+    let (all, _) = store.load_all();
+    let active = crate::memory::active_entries(&all);
+    let mut text = crate::memory::format_list(&active);
+    let legacy = all
+        .iter()
+        .filter(|entry| !entry.is_coding_allowed())
+        .count();
+    if legacy > 0 {
+        text.push_str(&format!(
+            "\n\n注意：另有 {legacy} 条旧记忆缺少或使用非法 category，未注入提示词与召回。\n用 /memory legacy 查看；用 /memory reclassify <名称|键> <类别> 迁移，或 /memory rm 删除。"
+        ));
+    }
+    text
+}
+
+fn format_legacy(entries: &[crate::memory::MemoryEntry]) -> String {
+    if entries.is_empty() {
+        return "没有未分类或类别非法的旧记忆。".to_string();
+    }
+    let mut lines = vec![format!(
+        "未分类或类别非法的旧记忆（{} 条，均不注入提示词与召回）：",
+        entries.len()
+    )];
+    for entry in entries {
+        // 打印带作用域前缀的目标：同名/同 subject_key 的 active 条目可能位于
+        // 另一作用域，find() 会优先命中它，导致 reclassify/rm 操作错对象。
+        let prefix = match entry.scope {
+            MemoryScope::Global => "global",
+            MemoryScope::Project => "project",
+        };
+        lines.push(format!(
+            "- [{}] {}（{}:{}）\n  文件：{}",
+            entry.scope.label(),
+            entry.name,
+            prefix,
+            entry.subject_key,
+            entry.path.display()
+        ));
+    }
+    lines.push(format!(
+        "迁移：/memory reclassify <名称|键> <类别>（同名条目用 global:/project: 前缀）；允许类别：{}。\n清理：/memory rm global:<键> 或 /memory rm project:<键>（同名条目必须带前缀，否则可能删到另一作用域的 active 条目）。",
+        crate::memory::MemoryCategory::allowed_list()
+    ));
+    lines.join("\n")
+}
+
 fn parse_days(parts: &mut std::str::SplitWhitespace<'_>) -> Option<u64> {
     while let Some(word) = parts.next() {
         if matches!(word, "--days" | "-d") {
@@ -312,6 +433,7 @@ fn op_label(op: &str) -> &'static str {
         "remove" => "删除",
         "prune" => "清理",
         "verify" => "确认",
+        "reclassify" => "重分类",
         _ => "修订",
     }
 }
@@ -339,21 +461,36 @@ fn format_revisions(revisions: &[crate::memory::MemoryRevision]) -> String {
         ));
         match (&revision.before, &revision.after) {
             (None, Some(after)) => lines.push(format!("  描述：{}", after.description)),
-            (Some(before), Some(after)) if before.description != after.description => {
-                lines.push(format!(
-                    "  旧：{}\n  新：{}",
-                    before.description, after.description
-                ));
-            }
-            (Some(before), Some(after)) if before.pinned != after.pinned => {
-                lines.push(format!(
-                    "  固定：{} → {}",
-                    if before.pinned { "是" } else { "否" },
-                    if after.pinned { "是" } else { "否" }
-                ));
+            (Some(before), Some(after)) => {
+                if before.description != after.description {
+                    lines.push(format!(
+                        "  旧：{}\n  新：{}",
+                        before.description, after.description
+                    ));
+                }
+                if before.category != after.category {
+                    lines.push(format!(
+                        "  类别：{} → {}",
+                        before
+                            .category
+                            .map(|category| category.as_str())
+                            .unwrap_or("未分类"),
+                        after
+                            .category
+                            .map(|category| category.as_str())
+                            .unwrap_or("未分类")
+                    ));
+                }
+                if before.pinned != after.pinned {
+                    lines.push(format!(
+                        "  固定：{} → {}",
+                        if before.pinned { "是" } else { "否" },
+                        if after.pinned { "是" } else { "否" }
+                    ));
+                }
             }
             (Some(before), None) => lines.push(format!("  删除：{}", before.description)),
-            _ => {}
+            (None, None) => {}
         }
     }
     lines.join("\n")
@@ -424,7 +561,10 @@ mod tests {
     #[test]
     fn add_pin_list_remove_cycle() {
         let (_root, _agent, store) = store();
-        let added = run(&store, "add --key project.deploy 部署到 eu-central-1");
+        let added = run(
+            &store,
+            "add --category project-knowledge --key project.deploy 部署到 eu-central-1",
+        );
         assert!(added.contains("已记录"));
         assert!(crate::memory::render_pinned(&store.active(), 0).is_none());
 
@@ -444,14 +584,95 @@ mod tests {
     #[test]
     fn add_requires_description() {
         let (_root, _agent, store) = store();
-        let text = run(&store, "add");
-        assert!(text.contains("用法"));
+        for args in ["add", "add --category tooling"] {
+            let text = run(&store, args);
+            assert!(text.contains("用法"), "{args}: {text}");
+        }
+    }
+
+    #[test]
+    fn add_requires_a_valid_category() {
+        let (_root, _agent, store) = store();
+        let missing = run(&store, "add --key project.deploy 部署到 eu-central-1");
+        assert!(missing.contains("--category"), "{missing}");
+        assert!(missing.contains("coding-preference"), "{missing}");
+
+        let invalid = run(
+            &store,
+            "add --category personal-life --key project.deploy 部署到 eu-central-1",
+        );
+        assert!(invalid.contains("非法的 --category"), "{invalid}");
+        assert!(store.active().is_empty());
+    }
+
+    #[test]
+    fn add_rejects_non_coding_content() {
+        let (_root, _agent, store) = store();
+        for args in [
+            "add --category project-knowledge 我的家人健康状况不太好",
+            "add --category tooling 我的密码是 hunter2",
+        ] {
+            let text = run(&store, args);
+            assert!(text.contains("拒绝记录"), "{text}");
+        }
+        assert!(store.load_all().0.is_empty(), "拒绝后不应写入任何文件");
+    }
+
+    #[test]
+    fn category_flag_does_not_swallow_the_scope_flag() {
+        let (_root, _agent, store) = store();
+        let text = run(&store, "add --category --global 部署到 eu-central-1");
+        assert!(text.contains("--category 缺少取值"), "{text}");
+        assert!(!text.contains("非法的 --category"), "{text}");
+    }
+
+    #[test]
+    fn legacy_entries_are_listed_and_can_be_reclassified() {
+        let (_root, _agent, store) = store();
+        write_aged_entry(&store, "old.key", false, 1);
+        assert!(store.active().is_empty(), "旧条目不应进入 active");
+
+        let listed = run(&store, "legacy");
+        assert!(listed.contains("old.key"), "{listed}");
+        assert!(listed.contains("project:old.key"), "{listed}");
+        assert!(listed.contains("/memory reclassify"), "{listed}");
+
+        let migrated = run(&store, "reclassify old.key tooling");
+        assert!(migrated.contains("已重分类"), "{migrated}");
+        let entries = store.active();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].category,
+            Some(crate::memory::MemoryCategory::Tooling)
+        );
+        let history = run(&store, "history old.key");
+        assert!(history.contains("重分类"), "{history}");
+
+        assert!(run(&store, "legacy").contains("没有未分类"));
+    }
+
+    #[test]
+    fn pin_rejects_legacy_entries() {
+        let (_root, _agent, store) = store();
+        write_aged_entry(&store, "old.key", false, 1);
+        let err = crate::builtin::memory_cmd::execute(
+            &store,
+            "pin old.key",
+            crate::memory::DEFAULT_STALE_AFTER_DAYS,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("category"), "{err}");
+        assert!(err.contains("reclassify"), "{err}");
     }
 
     #[test]
     fn global_scope_flag_works() {
         let (_root, _agent, store) = store();
-        run(&store, "add --global --key pref.pkg 统一使用 pnpm");
+        run(
+            &store,
+            "add --category coding-preference --global --key pref.pkg 统一使用 pnpm",
+        );
         let entries = store.active();
         assert_eq!(entries[0].scope, MemoryScope::Global);
     }
@@ -459,8 +680,14 @@ mod tests {
     #[test]
     fn history_records_create_update_pin_remove() {
         let (_root, _agent, store) = store();
-        run(&store, "add --key project.deploy 第一版");
-        run(&store, "add --key project.deploy 第二版");
+        run(
+            &store,
+            "add --category project-knowledge --key project.deploy 第一版",
+        );
+        run(
+            &store,
+            "add --category project-knowledge --key project.deploy 第二版",
+        );
         run(&store, "pin project.deploy");
         run(&store, "rm project.deploy");
 
@@ -473,10 +700,30 @@ mod tests {
     }
 
     #[test]
+    fn history_reports_description_and_category_changes_together() {
+        let (_root, _agent, store) = store();
+        run(
+            &store,
+            "add --category project-knowledge --key project.deploy 第一版",
+        );
+        run(&store, "add --category tooling --key project.deploy 第二版");
+        let history = run(&store, "history project.deploy");
+        assert!(history.contains("旧：第一版"), "{history}");
+        assert!(history.contains("新：第二版"), "{history}");
+        assert!(
+            history.contains("类别：project-knowledge → tooling"),
+            "{history}"
+        );
+    }
+
+    #[test]
     fn stale_lists_old_entries_only() {
         let (_root, _agent, store) = store();
         write_aged_entry(&store, "old.key", false, 100);
-        run(&store, "add --key fresh.key 新记录");
+        run(
+            &store,
+            "add --category project-knowledge --key fresh.key 新记录",
+        );
 
         let stale = run(&store, "stale --days 90");
         assert!(stale.contains("old.key"), "{stale}");
@@ -488,7 +735,7 @@ mod tests {
         let (_root, _agent, store) = store();
         let text = run(
             &store,
-            "add --key temp.fact --expires 7 --volatile 临时事实",
+            "add --category coding-environment --key temp.fact --expires 7 --volatile 临时事实",
         );
         assert!(text.contains("过期时间"), "{text}");
         assert!(text.contains("volatile"), "{text}");
@@ -502,6 +749,9 @@ mod tests {
     fn verify_refreshes_freshness() {
         let (_root, _agent, store) = store();
         write_aged_entry(&store, "old.key", false, 400);
+        store
+            .reclassify("old.key", crate::memory::MemoryCategory::Tooling)
+            .unwrap();
         let before = run(&store, "show old.key");
         assert!(before.contains("陈旧"), "{before}");
         let verified = run(&store, "verify old.key");
@@ -510,6 +760,25 @@ mod tests {
         assert!(after.contains("新鲜度：新鲜"), "{after}");
         let history = run(&store, "history old.key");
         assert!(history.contains("确认"), "{history}");
+    }
+
+    #[test]
+    fn verify_rejects_legacy_entries() {
+        let (_root, _agent, store) = store();
+        write_aged_entry(&store, "old.key", false, 400);
+        let err = crate::builtin::memory_cmd::execute(
+            &store,
+            "verify old.key",
+            crate::memory::DEFAULT_STALE_AFTER_DAYS,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("category"), "{err}");
+        assert!(err.contains("reclassify"), "{err}");
+        assert!(
+            store.find("old.key").unwrap().last_verified_at.is_none(),
+            "拒绝后不得刷新 last_verified_at"
+        );
     }
 
     #[test]

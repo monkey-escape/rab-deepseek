@@ -45,8 +45,31 @@ static STEER_HOOKS: RwLock<Option<Vec<SteerHookRegistration>>> = RwLock::new(Non
 /// 重绘会把整行覆盖掉；TUI 在运行 user-prompt 钩子后取走并显示到状态栏（P3-40）。
 static HOOK_WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// 把告警压成单行并去掉控制字符，避免用户文件/外部响应中的 ESC/OSC
+/// 序列污染 TUI 状态栏。
+pub fn sanitize_hook_warning(message: &str) -> String {
+    sanitize_single_line(message, 500)
+}
+
+fn sanitize_single_line(message: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(
+        message
+            .len()
+            .min(max_chars.saturating_mul(4).saturating_add(4)),
+    );
+    let mut chars = message.chars();
+    for ch in chars.by_ref().take(max_chars) {
+        out.push(if ch.is_control() { ' ' } else { ch });
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
 /// 记录一条钩子告警；队列有上限，print 模式不消费时也不会无限增长。
 pub fn record_hook_warning(message: String) {
+    let message = sanitize_hook_warning(&message);
     if let Ok(mut warnings) = HOOK_WARNINGS.lock() {
         const MAX_PENDING: usize = 32;
         if warnings.len() < MAX_PENDING {
@@ -90,15 +113,7 @@ fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "非字符串 panic".to_string());
     // panic payload 可包含任意字符串；控制字符（含 ESC/OSC）若原样进入
     // 状态栏会破坏 TUI 显示，统一替换为空格。
-    let mut truncated = String::with_capacity(201);
-    let mut chars = text.chars();
-    for c in chars.by_ref().take(200) {
-        truncated.push(if c.is_control() { ' ' } else { c });
-    }
-    if chars.next().is_some() {
-        truncated.push('…');
-    }
-    truncated
+    sanitize_single_line(&text, 200)
 }
 
 /// Rebuild every hook registry from the currently enabled extensions.
@@ -603,6 +618,13 @@ mod tests {
         TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn hook_warning_sanitizes_control_characters() {
+        let sanitized = sanitize_hook_warning("a\x1b[31m\nb");
+        assert!(!sanitized.chars().any(char::is_control), "{sanitized:?}");
+        assert!(sanitized.starts_with("a ["), "{sanitized:?}");
     }
 
     #[test]

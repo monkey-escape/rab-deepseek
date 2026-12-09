@@ -13,7 +13,7 @@ pub use hooks::{
     register_steer_hooks, register_stop_hooks, register_tool_hooks, register_turn_hooks,
     register_user_prompt_hooks, run_after_hooks, run_before_hooks, run_loop_context_hooks,
     run_session_end_hooks, run_steer_hooks, run_stop_hooks, run_turn_hooks, run_user_prompt_hooks,
-    take_hook_warnings,
+    sanitize_hook_warning, take_hook_warnings,
 };
 pub use traits::{Extension, ExtensionDefault, ToolRenderer};
 pub use types::{

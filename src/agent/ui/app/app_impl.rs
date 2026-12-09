@@ -55,6 +55,12 @@ pub struct AppConfig {
     /// 构建 `system_prompt` 时使用的记忆快照时间；首次召回快照必须复用它，
     /// 否则初始会话的 pinned/index 与召回会在过期边界上分叉。
     pub memory_snapshot_at: chrono::DateTime<chrono::Local>,
+    /// 启动时渲染的 `<terminology>` 块；只在启动、新会话和 `/reload` 时刷新，
+    /// 扩展开关等其他提示重建点复用，避免词表变化在会话中途挪动缓存前缀。
+    pub terminology_block: Option<String>,
+    /// 上一次术语表刷新时的告警集合；重建时只上报相较上次新增的项，
+    /// 避免 `/new`/`/reload` 重复塞满全局钩子告警队列。
+    pub terminology_warnings: Vec<String>,
     pub extensions: Vec<Box<dyn Extension>>,
     pub cwd: PathBuf,
     pub thinking_level: Option<String>,
@@ -266,6 +272,12 @@ pub struct App {
     /// 供 pinned/索引在扩展开关重渲时使用，避免回退墙钟挪动前缀（P3-38）。
     pub memory_snapshot_at: chrono::DateTime<chrono::Local>,
 
+    /// 当前会话的术语块；与系统提示一起在启动/新会话/`/reload` 时重建。
+    pub terminology_block: Option<String>,
+
+    /// 上一次刷新看到的术语表告警；只用于计算“新增项”，不是永久已上报集合。
+    pub terminology_warnings: Vec<String>,
+
     /// Header component (welcome/onboarding).
     pub header: Rc<RefCell<crate::agent::ui::components::HeaderComponent>>,
 
@@ -374,7 +386,7 @@ impl App {
         }
 
         // 会话级召回快照：agent 重建（模型/上下文变化）时复用；切换会话时
-        // 由 `refresh_memory_recall` 重建。快照时间冻结过期/新鲜度计算。
+        // 由 `refresh_session_prefix` 重建。快照时间冻结过期/新鲜度计算。
         let recall_config = crate::memory::RecallConfig {
             limit: config.settings.memory_recall_limit(),
             max_chars: config.settings.memory_recall_max_chars(),
@@ -654,6 +666,8 @@ impl App {
             settings: config.settings,
             memory_recall,
             memory_snapshot_at: config.memory_snapshot_at,
+            terminology_block: config.terminology_block,
+            terminology_warnings: config.terminology_warnings,
             auto_compact,
             goal: None,
             goal_verify_rx: None,
@@ -714,9 +728,11 @@ impl App {
         self.footer_provider.borrow_mut().refresh_git_branch();
     }
 
-    /// 重建会话级记忆召回快照（新会话 / 切换会话时调用）。
-    /// agent 重建不调用，保证同一会话内历史召回重放稳定。
-    pub fn refresh_memory_recall(&mut self) {
+    /// 重建会话级稳定前缀：记忆召回快照与 `<terminology>` 块。
+    ///
+    /// 只在新会话、切换会话和 `/reload` 这些显式边界调用；agent 重建
+    /// （模型/扩展开关）不调用，保证同一会话内历史召回与术语前缀稳定。
+    pub fn refresh_session_prefix(&mut self) {
         let recall_config = crate::memory::RecallConfig {
             limit: self.settings.memory_recall_limit(),
             max_chars: self.settings.memory_recall_max_chars(),
@@ -741,6 +757,28 @@ impl App {
                 snapshot_at,
             ))
         };
+
+        // 术语块与记忆快照同属会话级稳定前缀：只在启动、新会话与 `/reload`
+        // 时重读；扩展开关等提示重建点复用当前块，避免中途挪动缓存前缀。
+        let (terminology_block, warnings) = crate::glossary::load_and_render(
+            &self.project_cwd(),
+            &self.agent_dir,
+            self.settings.glossary_budget(),
+        );
+        // 同一份损坏文件会在每次 /new、会话切换、/reload 时产生相同告警；
+        // 用 HashSet 同时去重跨次刷新与单次加载内的重复文本，避免挤占
+        // 全局钩子告警队列。
+        let mut seen: std::collections::HashSet<String> =
+            self.terminology_warnings.iter().cloned().collect();
+        for warning in &warnings {
+            if seen.insert(warning.clone()) {
+                let message = format!("术语表警告：{warning}");
+                tracing::warn!("{message}");
+                crate::extension::record_hook_warning(message);
+            }
+        }
+        self.terminology_warnings = warnings;
+        self.terminology_block = terminology_block;
     }
 
     /// 当前模型上下文窗口（token）；解析失败时退回内置配置。
@@ -943,8 +981,8 @@ impl App {
                 ext.on_session_start("reload");
             }
         }
-        // 新会话需要新的记忆快照（条目不跨会话复用）。
-        self.refresh_memory_recall();
+        // 新会话需要新的记忆快照与术语块（条目不跨会话复用）。
+        self.refresh_session_prefix();
         // Refresh the frozen prompt timestamp (and prompt) for this session.
         self.prompt_started_at = started_at;
         super::overlays::refresh_agent_config(self);

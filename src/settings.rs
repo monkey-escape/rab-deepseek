@@ -380,6 +380,14 @@ pub struct Settings {
     )]
     pub memory_stale_after_days: Option<u64>,
 
+    /// 术语表注入系统提示的字符预算（默认 4000，0 关闭术语块）。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "glossaryBudgetChars"
+    )]
+    pub glossary_budget_chars: Option<usize>,
+
     // ── Web tools ──────────────────────────────────────────────────
     /// `web_fetch` / `web_search` configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -688,6 +696,7 @@ impl Settings {
             memory_recall_limit: m!(memory_recall_limit),
             memory_recall_max_chars: m!(memory_recall_max_chars),
             memory_stale_after_days: m!(memory_stale_after_days),
+            glossary_budget_chars: m!(glossary_budget_chars),
             web: n!(web),
             enabled_models: m!(enabled_models),
             quiet_startup: m!(quiet_startup),
@@ -818,6 +827,14 @@ impl Settings {
         self.memory_recall_max_chars
             .unwrap_or(2400)
             .min(MAX_RECALL_MAX_CHARS)
+    }
+
+    /// 术语表注入预算（默认 4000，0 关闭术语块）。
+    /// 防御性钳制到 100k 字符，避免异常配置让系统提示无界膨胀。
+    pub fn glossary_budget(&self) -> usize {
+        self.glossary_budget_chars
+            .unwrap_or(crate::glossary::DEFAULT_GLOSSARY_BUDGET_CHARS)
+            .min(crate::glossary::MAX_GLOSSARY_BUDGET_CHARS)
     }
 
     /// 记忆过期判定天数（默认 90，0 关闭）。
@@ -1846,6 +1863,30 @@ mod tests {
     }
 
     // ── Settings struct fields are accessible ───────────────────────
+
+    #[test]
+    fn test_glossary_budget_default_zero_and_clamp() {
+        let default = Settings::default();
+        assert_eq!(
+            default.glossary_budget(),
+            crate::glossary::DEFAULT_GLOSSARY_BUDGET_CHARS
+        );
+
+        let disabled = Settings {
+            glossary_budget_chars: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(disabled.glossary_budget(), 0, "0 必须保留为关闭");
+
+        let huge = Settings {
+            glossary_budget_chars: Some(usize::MAX),
+            ..Default::default()
+        };
+        assert_eq!(
+            huge.glossary_budget(),
+            crate::glossary::MAX_GLOSSARY_BUDGET_CHARS
+        );
+    }
 
     #[test]
     fn test_settings_fields_accessible() {

@@ -404,8 +404,8 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                 reload_parts.push("提示模板");
             }
 
-            // `/reload` 是显式的前缀重建点：按新设置重建召回快照与召回预算。
-            app.refresh_memory_recall();
+            // `/reload` 是显式的前缀重建点：按新设置重建召回快照、预算与术语块。
+            app.refresh_session_prefix();
 
             // 5. Reload context files and rebuild system prompt
             super::overlays::refresh_agent_config(app);
@@ -477,8 +477,8 @@ pub fn handle_command_result(app: &mut App, result: CommandResult) {
                     agent_session.on_thinking_level_change(level);
                 }
             }
-            // 新会话使用新的记忆召回快照（旧快照不跨会话复用）。
-            app.refresh_memory_recall();
+            // 新会话使用新的记忆召回快照与术语块（旧快照不跨会话复用）。
+            app.refresh_session_prefix();
 
             // Refresh the frozen prompt timestamp for the fresh session.
             if let Some(ref sess) = app.session {

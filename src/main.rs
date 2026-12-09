@@ -312,7 +312,23 @@ async fn main() -> anyhow::Result<()> {
     let memory_store = rab::memory::MemoryStore::new(&project_cwd, &agent_dir);
     let (memory_entries, memory_warnings) = memory_store.load_all();
     for warning in &memory_warnings {
-        eprintln!("warning: memory: {warning}");
+        let message = rab::extension::sanitize_hook_warning(warning);
+        eprintln!("warning: memory: {message}");
+    }
+    // 升级后旧条目会因缺少 category 退出注入；启动时明确提示迁移路径，
+    // 避免用户以为记忆丢了。
+    let legacy_memory = memory_entries
+        .iter()
+        .filter(|entry| !entry.is_coding_allowed())
+        .count();
+    if legacy_memory > 0 {
+        let message = format!(
+            "{legacy_memory} 条旧记忆缺少或使用非法 category，未注入提示词；用 /memory legacy 查看，/memory reclassify <名称|键> <类别> 迁移。"
+        );
+        let message = rab::extension::sanitize_hook_warning(&message);
+        eprintln!("warning: memory: {message}");
+        // 与术语告警一致：TUI 接管终端后 stderr 会被重绘覆盖，必须入队。
+        rab::extension::record_hook_warning(message);
     }
     // pinned/index 使用同一个快照时间，避免同一会话内两个视图按不同墙钟过滤。
     let memory_now = chrono::Local::now();
@@ -321,6 +337,18 @@ async fn main() -> anyhow::Result<()> {
         rab::memory::render_pinned_at(&active_memory, settings.memory_pinned_budget(), memory_now);
     let memory_index =
         rab::memory::render_index_at(&active_memory, settings.memory_index_budget(), memory_now);
+
+    // 术语注册表：与记忆一样进入时间戳之前的稳定前缀。术语文件只在
+    // 启动、新会话或 /reload 时重新读取，避免每轮请求改写缓存前缀。
+    let (terminology_block, glossary_warnings) =
+        rab::glossary::load_and_render(&project_cwd, &agent_dir, settings.glossary_budget());
+    for warning in &glossary_warnings {
+        let message = rab::extension::sanitize_hook_warning(&format!("术语表警告：{warning}"));
+        eprintln!("warning: glossary: {message}");
+        // TUI 接管屏幕后会覆盖 stderr；启动告警同时入队，App 的
+        // terminology_warnings 会阻止首次刷新重复上报同一条。
+        rab::extension::record_hook_warning(message);
+    }
 
     // Build system prompt. Freeze the session creation timestamp verbatim
     // so resumed sessions keep a byte-stable prefix.
@@ -335,6 +363,7 @@ async fn main() -> anyhow::Result<()> {
         .append_prompt(append_system_md)
         .skills(skill_set.clone())
         .has_read_tool(has_read_tool)
+        .terminology(terminology_block.clone())
         .memory(memory_block)
         .memory_index(memory_index)
         .cwd(&cwd)
@@ -391,6 +420,8 @@ async fn main() -> anyhow::Result<()> {
             registry,
             session,
             memory_now,
+            terminology_block,
+            glossary_warnings,
         )
         .await
     } else {

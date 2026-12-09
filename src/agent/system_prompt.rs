@@ -40,6 +40,9 @@ pub struct SystemPromptBuilder {
     custom_prompt: Option<String>,
     /// Text to append to the system prompt. From APPEND_SYSTEM.md or `--append-system-prompt`.
     append_prompt: Option<String>,
+    /// Terminology block (`<terminology>...</terminology>`), injected before
+    /// the session timestamp so vocabulary stays inside the cached prefix.
+    terminology: Option<String>,
     /// Pinned memory block (`<memory>...</memory>`), injected before the
     /// session timestamp so it stays inside the cached prompt prefix.
     memory_block: Option<String>,
@@ -85,6 +88,12 @@ impl SystemPromptBuilder {
 
     pub fn has_read_tool(mut self, has: bool) -> Self {
         self.has_read_tool = has;
+        self
+    }
+
+    /// Terminology block; `None` or empty omits the section.
+    pub fn terminology(mut self, block: Option<String>) -> Self {
+        self.terminology = block;
         self
     }
 
@@ -174,7 +183,13 @@ impl SystemPromptBuilder {
             prompt.push_str(&self.skills.format_for_prompt());
         }
 
-        // ── 5. Pinned memory (stable prefix, before the timestamp) ─
+        // ── 5. Terminology and pinned memory (stable prefix, before timestamp) ─
+        if let Some(ref block) = self.terminology
+            && !block.is_empty()
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(block);
+        }
         if let Some(ref block) = self.memory_block
             && !block.is_empty()
         {
@@ -230,6 +245,8 @@ impl SystemPromptBuilder {
             "保留可逆：删除或覆盖前先确认，不确定的操作先给方案再执行。",
             "先方案后代码：非平凡任务先说明思路和影响范围，再实施。",
             "输出克制：只给结论和必要信息，不复述原文，不使用表情符号。",
+            "术语：遇到未列出的缩写或多义词，先查 <terminology> 块、项目文档和本地 --help；仍不能确定且影响操作时先问用户。只有需要外部事实时才使用 web_fetch，抓取内容不自动写回术语表或记忆。",
+            "记忆只记录编码、架构设计与技术思想相关事实（coding-preference / coding-environment / coding-workflow / project-knowledge / tooling）；个人生活、健康、关系、财务、秘密或通用百科内容会被拒绝。",
         ] {
             prompt.push_str("- ");
             prompt.push_str(principle);
@@ -339,6 +356,33 @@ mod tests {
             .build();
 
         assert!(prompt.contains("Additional instructions."));
+    }
+
+    #[test]
+    fn test_terminology_sits_before_memory_and_timestamp() {
+        let prompt = SystemPromptBuilder::new()
+            .terminology(Some(
+                "<terminology>\n- coder：rab 的内置编码代理\n</terminology>".to_string(),
+            ))
+            .memory(Some("<memory>\n- pinned\n</memory>".to_string()))
+            .build();
+        // 默认提示词也会提到 `<terminology>`，这里用注入块独有的内容定位，
+        // 否则断言可能匹配到规则文本而失去顺序校验意义。
+        let terminology = prompt
+            .find("rab 的内置编码代理")
+            .expect("terminology block");
+        let memory = prompt.find("<memory>").expect("memory block");
+        let ts = prompt.find("会话创建时间：").expect("timestamp");
+        assert!(terminology < memory && memory < ts);
+    }
+
+    #[test]
+    fn test_default_prompt_has_terminology_and_memory_gate_rules() {
+        let prompt = SystemPromptBuilder::new().build();
+        assert!(prompt.contains("<terminology>"));
+        assert!(prompt.contains("web_fetch"));
+        assert!(prompt.contains("coding-preference"));
+        assert!(prompt.contains("个人生活、健康、关系、财务、秘密或通用百科内容会被拒绝"));
     }
 
     #[test]

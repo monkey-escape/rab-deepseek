@@ -432,6 +432,8 @@ pub async fn run_interactive(
     registry: Arc<crate::provider::ProviderRegistry>,
     session: crate::agent::AgentSession,
     memory_snapshot_at: chrono::DateTime<chrono::Local>,
+    terminology_block: Option<String>,
+    terminology_warnings: Vec<String>,
 ) -> anyhow::Result<()> {
     let api_key = effective_api_key(resolved.as_ref(), &auth);
     let provider = resolved
@@ -447,6 +449,8 @@ pub async fn run_interactive(
         provider,
         system_prompt,
         memory_snapshot_at,
+        terminology_block,
+        terminology_warnings,
         extensions,
         cwd,
         thinking_level: thinking_level_str.map(|s| s.to_string()),
