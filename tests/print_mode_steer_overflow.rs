@@ -1,8 +1,8 @@
 //! L-7 + 溢出恢复回归：steering 消息与主 user 消息属于同一失败回合，
 //! 重试时必须整批裁剪并整批重发，不能留下重复的主请求或丢失 steering。
 
-// 测试故意串行占用 TEST_LOCK 横跨整个异步回合，避免并发测试互相污染。
-#![allow(clippy::await_holding_lock)]
+// 测试故意串行占用 TEST_LOCK 横跨整个异步回合，避免并发测试互相污染；
+// 用 tokio 互斥量，不再跨 await 持有 std::sync::Mutex。
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -25,7 +25,7 @@ enum Reply {
 }
 
 /// 同一测试进程里的多个场景共享全局 steering 注册表，串行执行。
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct MockServer {
     port: u16,
@@ -186,7 +186,7 @@ fn count_user_messages(session: &AgentSession, text: &str) -> usize {
 
 #[tokio::test]
 async fn overflow_retry_prunes_and_resends_the_whole_steer_batch() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = TEST_LOCK.lock().await;
     clear_steer_hooks();
     register_steer_hooks(&[SteerHookRegistration {
         name: "test".into(),
@@ -293,7 +293,7 @@ async fn overflow_retry_prunes_and_resends_the_whole_steer_batch() {
 /// 重试必须回到上一批**已持久化**的 prompt，而不是把合成提示当成可裁剪批次。
 #[tokio::test]
 async fn recovery_turn_overflow_keeps_the_persisted_prompt_batch() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let _guard = TEST_LOCK.lock().await;
     clear_steer_hooks();
     register_steer_hooks(&[SteerHookRegistration {
         name: "test".into(),

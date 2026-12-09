@@ -302,16 +302,15 @@ fn insert_entry(
     warnings: &mut Vec<String>,
 ) {
     let key = entry.canonical.to_ascii_lowercase();
-    if let Some((previous_rank, _)) = merged.get(&key) {
-        if *previous_rank == rank {
-            warnings.push(format!(
-                "术语表 canonical“{}”重复，已采用后出现的定义",
-                entry.canonical
-            ));
-        } else if *previous_rank > rank {
-            // 按优先级升序加载时不应发生；保守跳过低优先级定义。
-            return;
-        }
+    // 调用方按 rank 升序加载（内置 0 → 全局 1 → 项目 2），后出现的同层定义覆盖
+    // 先前的同层定义；更高优先级不会先出现，所以不需要反序防御分支。
+    if let Some((previous_rank, _)) = merged.get(&key)
+        && *previous_rank == rank
+    {
+        warnings.push(format!(
+            "术语表 canonical“{}”重复，已采用后出现的定义",
+            entry.canonical
+        ));
     }
     merged.insert(key, (rank, entry));
 }

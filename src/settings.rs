@@ -1865,7 +1865,7 @@ mod tests {
     // ── Settings struct fields are accessible ───────────────────────
 
     #[test]
-    fn test_glossary_budget_default_zero_and_clamp() {
+    fn test_glossary_budget_default_clamp_and_disable() {
         let default = Settings::default();
         assert_eq!(
             default.glossary_budget(),
