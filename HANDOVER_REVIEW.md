@@ -15,10 +15,10 @@
 
 ## 验证基线（最近一次）
 
-- `cargo fmt --all`：通过（2026-12-09，启动 key 预检后）
+- `cargo fmt --all`：通过（2026-12-10，settings 修复后）
 - `cargo check --workspace --all-targets`：通过
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 773（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-09，OCR 启动预检审查修复后）
+- `cargo test --workspace`：lib 774（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-10，settings 修复后）
 - PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
 - PASS13（2026-12-07）：L-4 loop context 注入、L-5 turn 观察钩子与 L-6 Rhai 暴露完成；L-7 可见 steering 评估后暂缓。
 - PASS18（2026-12-08）：grok-build / Reasonix 对照复审的 L-9～L-12 全部实现并验证（见第十八轮）。
@@ -850,3 +850,19 @@
   已解决（2026-12-09；删除 `set_var` 测试，改为纯函数 `choose_api_key`/`scoped_fallback_api_key` 测试；`missing_api_key_blocks_tui`、`missing_api_key_blocks_print_with_json_error` 覆盖启动路径）。
 - [x] **P3-97** 文档与默认 provider 硬编码：`effective_api_key` 注释未说明非 DeepSeek 分支；`App::new` 用字面量 `"deepseek"` 推导 key 所属 provider。
   已解决（2026-12-09；注释补充分支语义；`api_key_provider` 改为 `model_config.provider.clone()`，跟随实际解析结果；AGENTS/arch 同步）。
+
+## 第二十轮（2026-12-09，`/settings` 设置链路审查）
+
+> 静态审查路径：`SettingsSelector` 菜单项 → `apply_settings_change`/TUI 快捷键 → 运行时消费者 → `Settings::save/load`。未改代码；以下为待决问题。
+
+- [x] **P1-98** 保存的 `compaction.enabled=false` 在 TUI 启动时没有反映到 App/footer：`App::new` 固定 `auto_compact: true`（`src/agent/ui/app/app_impl.rs:646`），`Footer` 默认也是 true（`src/agent/ui/footer.rs:125`），只有 session 使用 settings 值（`src/agent/ui/app/app_impl.rs:371`）。结果 `/settings` 显示“自动压缩开启”、Ctrl 切换需要按两次；session 本身会因 disabled 跳过压缩，但 UI 状态与实际不一致。
+  已解决（2026-12-10；`App::new` 从 `settings.get_auto_compact()` 初始化 `auto_compact`，并同步 Footer；session 仍使用同一设置）。
+- [x] **P2-99** 保存的 `settings.theme` 在启动时被忽略：`run()` 固定调用 `init_theme(Some("dark"), false)`（`src/agent/ui/app/app_impl.rs:970`），保存 light/自定义主题后重启仍回到 dark；只有当前会话内通过 `/settings` 或 `/reload` 才生效。
+  已解决（2026-12-10；`run()` 改为 `init_theme(config.settings.theme.as_deref(), false)`，无效主题仍回退 dark）。
+- [x] **P2-100** `/settings` 暴露多项当前 fork 没有运行时消费者的设置：`transport`、`quiet_startup`、`collapse_changelog`、`enable_skill_commands`、`enable_install_telemetry`、`default_project_trust`（grep 仅出现在 `settings.rs`/`settings_selector.rs`/`overlays.rs`）；`double_escape_action`、`tree_filter_mode`、`show_hardware_cursor`、`editor_padding_x`、`output_pad`、`autocomplete_max_visible`（组件有相关能力/默认值，但 App 从未应用设置）；`clear_on_shrink`（`app_impl.rs:981` 固定 `set_clear_on_shrink(false)`）、`terminal-progress`（无 OSC 9;4 生产者）、`http_idle_timeout_ms`（provider 请求未使用超时）。`verbose` 只在启动时影响 header 展开，并不控制日志。菜单会让用户以为这些选项生效，实际无效。
+  已解决（2026-12-10；菜单只保留已接线的 10 项；`tree_filter_mode`、`editor_padding_x`、`autocomplete_max_visible` 已接入 TUI/Editor，`/tree` 打开时应用过滤；其余无实现项从菜单移除，schema 字段保留以兼容 pi 配置，但不再在 `/settings` 暴露）。
+- [x] **P3-101** 菜单默认值与运行时默认值有偏差（编辑器内边距显示 1，但 `ChatEditor` 固定 0；自动补全显示 7，但 Editor 默认 5）。
+  已解决（2026-12-10；运行时从 settings 初始化并 clamp，菜单默认改为 0/5；live change 也同步 Editor）。
+- [x] **P3-102** 设置菜单只有 `thinking_level_values` 的单元测试，缺少“每个交互项都有 handler/runtime consumer”的契约测试；上述无消费者选项因此长期未被发现。
+  已解决（2026-12-10；新增 `settings_menu_only_lists_wired_options`，固定菜单只包含已接线项；Menu 收缩后由该测试防止 dead item 回归）。
+- [ ] **P3-103** `Settings::merge` 中 `verbose` 使用 `project.verbose || global.verbose`，项目级 `verbose=false` 无法覆盖全局 true，与“项目设置优先”的合并约定不一致；该字段已从 `/settings` 隐藏，属于配置兼容遗留问题，未在本次扩大 schema 改动。
