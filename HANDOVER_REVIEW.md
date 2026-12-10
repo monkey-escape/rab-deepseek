@@ -16,11 +16,12 @@
 ## 验证基线（最近一次）
 
 - 平台：macOS 26.7 / arm64（Apple clang 21、rustc 1.100.1）原生构建；Linux 侧由同一套可移植调用覆盖
-- `cargo fmt --all --check`：通过（2026-12-10，第二十二轮修复后）
+- `cargo fmt --all --check`：通过（2026-12-10，第二十四轮修复后）
 - `cargo check --workspace --all-targets`：通过，零告警
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 840（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，doctests rab_tui 1，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-10，第二十三轮修复后）
+- `cargo test --workspace`：lib 840（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，doctests rab_tui 1，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-10，第二十四轮修复后）
 - `./target/debug/rab /doctor`：`剪贴板 ✓ pbcopy`、`图片粘贴 ✓ osascript`；TUI 端到端实测 `/copy` → `pbpaste` 一致、`/image paste` 无图与截图两条分支正常、Esc 取消后进程组残留 0（2026-12-10，第二十二轮）
+- `sleep_ms_waits_and_handles_zero` 在 6 路 `yes` 满载下跑 25 次 0 失败，新测试本身不 flaky（2026-12-10，第二十四轮）
 - PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
 - PASS13（2026-12-07）：L-4 loop context 注入、L-5 turn 观察钩子与 L-6 Rhai 暴露完成；L-7 可见 steering 评估后暂缓。
 - PASS18（2026-12-08）：grok-build / Reasonix 对照复审的 L-9～L-12 全部实现并验证（见第十八轮）。
@@ -988,3 +989,33 @@
 - [x] **P3-123** 门禁端点的测试隔离与超时线程：`gate_endpoint` 仅用 `cfg!(test)` 跳过同 crate 单元测试，`tests/cli_smoke_tests.rs` 的 rab helper 未清理 `RAB_CONTENT_GATE_*`，开发机设置后子进程可能发网络请求；`classify_remote_blocking` 超时分支遗留运行中的线程。
   方案：冒烟测试 helper 显式 `env_remove` 三项门禁环境变量；超时分支加注释说明工作线程受 reqwest `timeout_ms` 约束、不 join 以免拖长 UI 命令路径。
   已解决（2026-12-10）：`tests/cli_smoke_tests.rs`、`src/memory_gate.rs`。完整入口的远端 fail-closed 覆盖仍见未解决的 **P2-108**。
+
+---
+
+## 第二十四轮（2026-12-10，macOS 适配与记忆门禁的整体复审）
+
+> 范围：`2a0186f..HEAD` 全部四个提交（`d3e1839` macOS 编译修复、`4fc5f2b` 死分支清理、
+> `920d2ff` 记忆门禁安全修复、`afca9b8` 提交信息约定）。审查目标是确认这批改动本身没有
+> 引入新问题，以及文档与实现是否一致。
+>
+> **验证**：macOS 26.7 / arm64 原生；`fmt --check`、`check --all-targets`、
+> `clippy --all-targets`（零告警）、`test --workspace`（lib 840）全部通过；
+> `scripts/check-eol.sh` 通过。另用 6 路 `yes` 满载跑 `sleep_ms_waits_and_handles_zero`
+> 25 次，0 失败，确认新测试本身不 flaky。
+
+### 本轮修正
+
+- [x] **P3-124** `run_bounded` 的 `pid` 在删掉非 unix 分支后恒为 `Some(child.id())`，`kill_process_group(Option<u32>)` 的 `Option` 只剩包装作用，读起来像“pid 可能不存在”，而 std 的 `Child::id()` 一定返回有效 pid。
+  方案：`pid` 直接取 `child.id()`，函数改收 `u32` 并保留 `pid > 0` 防御；`goal_runner` 同名函数不动——它用 tokio 的 `Child::id()`，返回 `Option<u32>`，那里的 `Option` 有意义。
+  已解决（2026-12-10）：`src/util/clipboard_image.rs`；`clipboard_image` 19 个测试通过（含超时杀进程组、不等待孤儿后代两项）。
+- [x] **P3-125** `sleep_ms` 的注释写“向上取整”，实现是 `max(1)`；两者在剩余不足 1ms 时行为不同，注释没有描述代码真正在做的事。
+  方案：注释改为“至少取 1ms，避免 `as_millis()` 截断成 0”。
+  已解决（2026-12-10）：`src/agent/ui/app/app_impl.rs`。
+
+### 未修复的观察（记录用，非本轮缺陷）
+
+- [ ] **P3-126** 记忆存储层与入口层的秘密检测强度不对称：`MemoryStore::upsert_inner` 只跑 `validate_credential_material`（凭证前缀、URL 内联凭证），不检查「秘密」类短语；入口层 `remember` / `/memory add --key` 跑的是完整的 `validate_secret_material`。
+  实测：直接调 `upsert_categorized` 传 `subject_key = "我的密码是 hunter2"` 会被接受，且 `render_index_at` 会把该 key 渲染进 `<memory-index>`。
+  不可达的原因：生产写入路径只有 `src/builtin/remember.rs:113` 与 `src/builtin/memory_cmd.rs:153` 两处，都在调用前跑完整 key 校验；自动生成的 key 经 `sanitize_slug` 后非 ASCII 全部变成 `-`（`数据库密码是由 Vault 注入` → `vault`），中文秘密短语不可能进入自动 key。
+  维持现状的理由：存储层的弱检查是为自动 key 设计的，若改成完整检查会误伤“数据库密码是由 Vault 注入”这类已通过门禁的合法描述所生成的 key。真正的风险面是“未来新增调用点忘记校验”，因此这里需要的是调用约定而不是加严检查。
+  若将来新增写入路径：必须先跑 `validate_secret_material`；`AGENTS.md` 的 Memory 章节已写明入口层与存储层的检查分工。
