@@ -19,8 +19,12 @@ rab 使用 [yoagent](https://crates.io/crates/yoagent) 作为核心代理循环�
 模型元数据来自 DeepSeek 官方 `/models` 接口，通过 `rab sync-models --provider deepseek` 同步
 —— 详见下文[生成模型](#-生成模型)。
 
-> **个人分支**：rab-deepseek 是针对 Linux + zsh 的个人分支，只接入直连 DeepSeek 供应商并使用
+> **个人分支**：rab-deepseek 是针对 Linux 与 macOS（zsh）的个人分支，只接入直连 DeepSeek 供应商并使用
 > API Key 认证。没有沙箱或权限层，`bash` 按原样执行命令。
+>
+> 剪贴板：文本复制优先用 `pbcopy`（macOS）或 `wl-copy`/`xclip`/`xsel`（Linux）；
+> `/image paste` 在 macOS 走 `pngpaste` 或系统自带 `osascript`，在 Linux 走 `wl-paste`/`xclip`。
+> `rab /doctor` 会报告当前实际可用的工具。
 
 ## 功能特性
 
