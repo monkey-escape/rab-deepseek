@@ -13,6 +13,10 @@ fn rab(home: &Path, args: &[&str]) -> Output {
         .env("HOME", home)
         .env_remove("RAB_LOG")
         .env_remove("DEEPSEEK_API_KEY")
+        // 门禁端点是可选的开发机配置；冒烟测试不得因本机环境发网络请求。
+        .env_remove("RAB_CONTENT_GATE_URL")
+        .env_remove("RAB_CONTENT_GATE_TOKEN")
+        .env_remove("RAB_CONTENT_GATE_TIMEOUT_MS")
         .output()
         .expect("spawn rab")
 }

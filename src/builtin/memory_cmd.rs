@@ -141,6 +141,9 @@ pub(crate) fn execute(
                 return Ok("--expires 天数必须大于 0".to_string());
             }
             let key = key.unwrap_or_else(|| crate::memory::default_subject_key(&description));
+            if let Err(reason) = crate::memory_gate::validate_secret_material(&key) {
+                return Ok(reason);
+            }
             let meta = crate::memory::MemoryMeta {
                 expires_at: expires_days.map(|days| {
                     (chrono::Local::now() + chrono::Duration::days(days as i64)).to_rfc3339()
@@ -319,8 +322,15 @@ pub(crate) fn execute(
             let days = days.min(3650);
             let (all, _) = store.load_all();
             let stale = store.stale_entries(days, &all);
+            // 未分类/非法 category 的旧条目不自动清理：它们不注入提示词，
+            // 但删除会丢失待迁移内容；只能 reclassify 或显式 rm。
+            let legacy_stale = stale
+                .iter()
+                .filter(|entry| !entry.is_coding_allowed())
+                .count();
             let mut candidates: Vec<_> = stale
                 .into_iter()
+                .filter(|entry| entry.is_coding_allowed())
                 .filter(|entry| include_pinned || !entry.pinned)
                 .collect();
             candidates.sort_by(|a, b| {
@@ -330,11 +340,12 @@ pub(crate) fn execute(
                     .then_with(|| a.subject_key.cmp(&b.subject_key))
             });
             if candidates.is_empty() {
-                return Ok(if days == 0 {
+                let text = if days == 0 {
                     "没有可清理的过期记忆。".to_string()
                 } else {
                     format!("没有超过 {days} 天且可清理的记忆。")
-                });
+                };
+                return Ok(append_legacy_prune_note(text, legacy_stale));
             }
 
             let mut lines = Vec::new();
@@ -365,10 +376,13 @@ pub(crate) fn execute(
             } else {
                 format!("超过 {days} 天或已过期")
             };
-            Ok(format!(
-                "{verb} {} 条{reason}的记忆：\n{}",
-                candidates.len(),
-                lines.join("\n")
+            Ok(append_legacy_prune_note(
+                format!(
+                    "{verb} {} 条{reason}的记忆：\n{}",
+                    candidates.len(),
+                    lines.join("\n")
+                ),
+                legacy_stale,
             ))
         }
         _ => Ok(usage()),
@@ -421,6 +435,15 @@ fn format_legacy(entries: &[crate::memory::MemoryEntry]) -> String {
         crate::memory::MemoryCategory::allowed_list()
     ));
     lines.join("\n")
+}
+
+fn append_legacy_prune_note(text: String, legacy_stale: usize) -> String {
+    if legacy_stale == 0 {
+        return text;
+    }
+    format!(
+        "{text}\n跳过 {legacy_stale} 条未分类旧记忆（不自动清理）：用 /memory reclassify <名称|键> <类别> 迁移，或 /memory rm 显式删除。"
+    )
 }
 
 fn parse_days(parts: &mut std::str::SplitWhitespace<'_>) -> Option<u64> {
@@ -562,6 +585,22 @@ mod tests {
         let updated = (chrono::Local::now() - chrono::Duration::days(days_old)).to_rfc3339();
         let content = format!(
             "---\nname: {key}\ndescription: {key} 的旧描述\nsubject_key: {key}\npinned: {pinned}\nupdated_at: {updated}\n---\n"
+        );
+        std::fs::write(dir.join(format!("{key}.md")), content).unwrap();
+    }
+
+    fn write_categorized_aged_entry(
+        store: &MemoryStore,
+        key: &str,
+        pinned: bool,
+        days_old: i64,
+        category: &str,
+    ) {
+        let dir = store.project_dir();
+        std::fs::create_dir_all(dir).unwrap();
+        let updated = (chrono::Local::now() - chrono::Duration::days(days_old)).to_rfc3339();
+        let content = format!(
+            "---\nname: {key}\ndescription: {key} 的旧描述\nsubject_key: {key}\ncategory: {category}\npinned: {pinned}\nupdated_at: {updated}\n---\n"
         );
         std::fs::write(dir.join(format!("{key}.md")), content).unwrap();
     }
@@ -830,7 +869,7 @@ mod tests {
     #[test]
     fn prune_dry_run_keeps_files() {
         let (_root, _agent, store) = store();
-        write_aged_entry(&store, "old.key", false, 100);
+        write_categorized_aged_entry(&store, "old.key", false, 100, "project-knowledge");
         let text = run(&store, "prune --days 90 --dry-run");
         assert!(text.contains("将删除"), "{text}");
         assert!(store.find("old.key").is_ok());
@@ -839,8 +878,8 @@ mod tests {
     #[test]
     fn prune_removes_old_but_keeps_pinned_by_default() {
         let (_root, _agent, store) = store();
-        write_aged_entry(&store, "old.key", false, 100);
-        write_aged_entry(&store, "pinned.key", true, 100);
+        write_categorized_aged_entry(&store, "old.key", false, 100, "project-knowledge");
+        write_categorized_aged_entry(&store, "pinned.key", true, 100, "project-knowledge");
 
         let text = run(&store, "prune --days 90");
         assert!(text.contains("已清理 1 条"), "{text}");
@@ -851,5 +890,43 @@ mod tests {
 
         run(&store, "prune --days 90 --include-pinned");
         assert!(store.find("pinned.key").is_err());
+    }
+
+    #[test]
+    fn prune_skips_unmigrated_legacy_entries() {
+        let (_root, _agent, store) = store();
+        write_aged_entry(&store, "legacy.old", false, 400);
+
+        let text = run(&store, "prune --days 90");
+        assert!(text.contains("跳过 1 条未分类旧记忆"), "{text}");
+        assert!(
+            store.find("legacy.old").is_ok(),
+            "legacy 条目不得被自动清理"
+        );
+
+        let removed = run(&store, "rm legacy.old");
+        assert!(removed.contains("已删除"), "{removed}");
+    }
+
+    #[test]
+    fn add_rejects_secret_subject_key() {
+        let (_root, _agent, store) = store();
+        let text = run(
+            &store,
+            "add --category tooling --key sk-proj-1234567890abcdef 构建统一使用 pnpm",
+        );
+        assert!(text.contains("拒绝记录"), "{text}");
+        assert!(store.load_all().0.is_empty(), "拒绝后不应写入任何文件");
+    }
+
+    #[test]
+    fn auto_generated_key_from_allowed_password_context_is_accepted() {
+        let (_root, _agent, store) = store();
+        let text = run(
+            &store,
+            "add --category coding-environment 数据库密码是由 Vault 注入",
+        );
+        assert!(text.contains("已记录"), "{text}");
+        assert_eq!(store.active().len(), 1);
     }
 }

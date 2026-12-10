@@ -19,7 +19,7 @@
 - `cargo fmt --all --check`：通过（2026-12-10，第二十二轮修复后）
 - `cargo check --workspace --all-targets`：通过，零告警
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 833（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，doctests rab_tui 1，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-10，第二十二轮修复后）
+- `cargo test --workspace`：lib 840（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，doctests rab_tui 1，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-10，第二十三轮修复后）
 - `./target/debug/rab /doctor`：`剪贴板 ✓ pbcopy`、`图片粘贴 ✓ osascript`；TUI 端到端实测 `/copy` → `pbpaste` 一致、`/image paste` 无图与截图两条分支正常、Esc 取消后进程组残留 0（2026-12-10，第二十二轮）
 - PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
 - PASS13（2026-12-07）：L-4 loop context 注入、L-5 turn 观察钩子与 L-6 Rhai 暴露完成；L-7 可见 steering 评估后暂缓。
@@ -956,3 +956,35 @@
   根因：`goal_runner::run_verification` 在 `child.wait()` 返回后调用 `ReaderTask::finish()`，只用 `READER_GRACE = 500ms` 等待读取任务收尾；CPU 被占满时 pump 任务可能拿不到调度，宽限期超时被 `abort`，缓冲区还没被读入就返回，验证输出丢失。生产侧同样存在这个窗口（验证输出被静默丢弃），只是很难触发。
   与本次 macOS 移植无关的证据：在 HEAD（仅把 `ppoll` 换成 `poll` 以便编译）与本次改动版上，各用 4×`yes` 制造 CPU 压力跑 40 次，均 0 失败；无负载时全量 `cargo test --workspace` 连续 3 次干净。单次复现只出现在早期一次加压跑中（第 12 次）。
   方案（未实施，需单独决策）：把「等读取任务」与「后代仍持有管道」两件事分开——先无超时地等待读取任务把可读数据读完（EOF 由子进程退出保证），只在确实有后代持有管道时才启用宽限期；或提高宽限期并给 `abort` 路径补一次 `try_read` 收尾。因涉及验证输出的行为语义，留待单独一轮处理。
+
+---
+
+## 第二十三轮（2026-12-10，编码记忆门禁复查）
+
+> 范围：第二十一轮之后的 `59760a9` 工作区改动；复查 `subject_key`/旧 `body` 入口、中文短语误伤、legacy 与 prune 的交互、多 URL 凭证。
+>
+> **验证**：原生 macOS 26.7 / arm64 上跑完 `cargo fmt --all --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets`（零告警）、`cargo test --workspace`（lib 840，+7 用例），全部通过。这批改动不含平台相关代码，macOS 与 Linux 走同一路径。另用真实二进制复核：把 `我的密码是 hunter2` 作为 `--key` 被拒绝且磁盘零写入；`为服药提醒应用实现本地通知与重试`/`用事件总线记录历史事件并按顺序重放`/`人际关系图的数据模型` 放行，而 `我的服药史很长`/`人际关系问题清单`/`历史冷知识合集` 仍被拒绝。Linux 侧未复跑：该机 `cc`/`gcc`/`clang` 均缺失（`build-essential` 未安装），`cargo clippy` 在 `linker cc not found` 处失败；这批改动不含平台代码，等 Linux 装好工具链后按同一条命令复核即可。
+
+### P2（安全边界 / 数据正确性）
+
+- [x] **P2-118** 门禁误伤合法编码描述：`历史事件`、`服药`、`人际关系` 是裸子串，`用事件总线记录历史事件`、`为服药提醒应用实现本地通知`、`人际关系图的数据模型` 均被拒绝，与“不误伤编码、架构与设计语境”的约束矛盾。
+  方案：收窄为 `历史冷知识`、`服药史`、`人际关系问题`，并补放行/拒绝双向用例。
+  已解决（2026-12-10）：`src/memory_gate.rs` 改 pattern；`local_gate_allows_coding_architecture_and_design` 新增三条放行用例，`local_gate_rejects_non_coding_content` 新增三条拒绝用例。
+- [x] **P2-119** 门禁只校验 `description`：`subject_key` 会进入 `<memory-index>` 和 `memory` 工具输出，但 `remember` 与 `/memory add --key` 不检查它；实测把 `我的密码是 hunter2` 作为键时索引直接输出该文本。
+  方案：新增 `memory_gate::validate_secret_material`（凭证前缀、所有 `scheme://user:pass@`、`秘密` 类短语，纯本地），在 `remember`、`/memory add --key` 与 `MemoryStore::upsert_inner` 三处调用，形成入口 + 存储层双重防护。
+  已解决（2026-12-10）：`src/memory_gate.rs` 新增函数；`src/builtin/remember.rs`、`src/builtin/memory_cmd.rs`、`src/memory.rs` 调用；测试 `subject_key_secret_material_is_rejected`、`rejects_secret_subject_key_without_writing`、`upsert_rejects_secret_subject_key`、`add_rejects_secret_subject_key`。
+- [x] **P2-120** `reclassify` 只校验旧条目 `description`，`body` 中的秘密会随条目重新进入 `active` 并由 `memory` 工具返回。
+  方案：`reclassify` 在 description 门禁后对 `before.body` 执行本地秘密检测。
+  已解决（2026-12-10）：`src/memory.rs`；测试 `reclassify_rejects_secret_body`。
+- [x] **P2-121** `/memory prune` 使用 `load_all()`，会把未迁移的 legacy 条目当普通 stale 清理（400 天旧条目实测进入 `stale_entries`），升级后直接 prune 可能丢失待迁移记忆。
+  方案：prune 候选只保留 `is_coding_allowed()` 的条目；统计并提示被跳过的 legacy 数量，删除只能走 `/memory reclassify` 或显式 `/memory rm`。
+  已解决（2026-12-10）：`src/builtin/memory_cmd.rs` 新增 `append_legacy_prune_note` 与过滤；测试 `prune_skips_unmigrated_legacy_entries`，原 prune 测试改用带 category 的 fixture。
+
+### P3（边界 / 测试质量）
+
+- [x] **P3-122** `contains_secret_material` 只检查第一个 `://`，`参考 https://example.com 再连 postgres://user:pass@host/db` 通过本地门禁。
+  方案：遍历所有 `://` 的 authority。
+  已解决（2026-12-10）：`src/memory_gate.rs`；`secret_material_is_rejected_before_remote_classification` 新增多 URL 用例。
+- [x] **P3-123** 门禁端点的测试隔离与超时线程：`gate_endpoint` 仅用 `cfg!(test)` 跳过同 crate 单元测试，`tests/cli_smoke_tests.rs` 的 rab helper 未清理 `RAB_CONTENT_GATE_*`，开发机设置后子进程可能发网络请求；`classify_remote_blocking` 超时分支遗留运行中的线程。
+  方案：冒烟测试 helper 显式 `env_remove` 三项门禁环境变量；超时分支加注释说明工作线程受 reqwest `timeout_ms` 约束、不 join 以免拖长 UI 命令路径。
+  已解决（2026-12-10）：`tests/cli_smoke_tests.rs`、`src/memory_gate.rs`。完整入口的远端 fail-closed 覆盖仍见未解决的 **P2-108**。

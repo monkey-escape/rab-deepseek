@@ -106,6 +106,7 @@ impl AgentTool for RememberTool {
             .filter(|k| !k.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| crate::memory::default_subject_key(description));
+        crate::memory_gate::validate_secret_material(&key).map_err(ToolError::InvalidArgs)?;
 
         let store = MemoryStore::new(&self.cwd, &self.agent_dir);
         let entry = store
@@ -256,6 +257,28 @@ mod tests {
                 }
                 other => panic!("expected InvalidArgs, got {other:?}"),
             }
+        }
+        let store = MemoryStore::new(root.path(), agent.path());
+        assert!(store.load_all().0.is_empty(), "拒绝后不应写入任何文件");
+    }
+
+    #[test]
+    fn rejects_secret_subject_key_without_writing() {
+        let (root, agent, tool) = tool("ask");
+        let error = futures::executor::block_on(tool.execute(
+            serde_json::json!({
+                "description": "构建统一使用 pnpm",
+                "category": "tooling",
+                "subject_key": "我的密码是 hunter2"
+            }),
+            test_context(),
+        ))
+        .unwrap_err();
+        match error {
+            ToolError::InvalidArgs(message) => {
+                assert!(message.contains("拒绝记录"), "{message}");
+            }
+            other => panic!("expected InvalidArgs, got {other:?}"),
         }
         let store = MemoryStore::new(root.path(), agent.path());
         assert!(store.load_all().0.is_empty(), "拒绝后不应写入任何文件");

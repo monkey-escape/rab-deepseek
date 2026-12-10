@@ -64,7 +64,7 @@ const NON_CODING_PATTERNS: &[(&str, &str)] = &[
     ("体检报告", "健康"),
     ("体检结果", "健康"),
     ("疾病诊断", "健康"),
-    ("服药", "健康"),
+    ("服药史", "健康"),
     ("过敏史", "健康"),
     ("my health", "健康"),
     ("health condition", "健康"),
@@ -79,7 +79,7 @@ const NON_CODING_PATTERNS: &[(&str, &str)] = &[
     ("我的婚姻", "关系"),
     ("我的离婚", "关系"),
     ("感情问题", "关系"),
-    ("人际关系", "关系"),
+    ("人际关系问题", "关系"),
     ("分手了", "关系"),
     ("my relationship", "关系"),
     ("broke up with", "关系"),
@@ -125,20 +125,43 @@ const NON_CODING_PATTERNS: &[(&str, &str)] = &[
     // 通用百科
     ("百科知识", "通用百科"),
     ("冷知识", "通用百科"),
-    ("历史事件", "通用百科"),
+    ("历史冷知识", "通用百科"),
     ("地理知识", "通用百科"),
     ("encyclopedia", "通用百科"),
     ("trivia", "通用百科"),
 ];
 
-/// 本地硬门禁：秘密/高置信度非编码内容直接拒绝，不发网络请求。
-pub fn validate_local(description: &str) -> Result<(), String> {
-    let lower = description.to_lowercase();
-    if contains_secret_material(&lower) {
+/// 只检测凭证材料（`sk-`/`ghp_` 等前缀、URL 内联凭证），不检查“秘密”
+/// 类短语。用于自动生成的 subject_key：它来自已通过完整门禁的 description，
+/// 不应再因描述里的“密码是由 Vault 注入”而被误拒。
+pub fn validate_credential_material(value: &str) -> Result<(), String> {
+    if contains_secret_material(&value.to_lowercase()) {
         return Err(
             "拒绝记录秘密/凭证内容：记忆只允许编码、架构设计与技术思想相关事实。".to_string(),
         );
     }
+    Ok(())
+}
+
+/// 完整本地秘密/凭证检测；供用户显式提供的 subject_key 与旧条目 body
+/// 使用。会检查凭证前缀/URL 内联凭证，以及“秘密”类短语
+/// （`我的密码是`、`api key:` 等），但不拒绝个人生活/健康等其它类别。
+/// 不会访问网络。
+pub fn validate_secret_material(value: &str) -> Result<(), String> {
+    validate_credential_material(value)?;
+    let lower = value.to_lowercase();
+    for (pattern, kind) in NON_CODING_PATTERNS {
+        if *kind == "秘密" && matches_pattern(&lower, pattern) {
+            return Err(local_rejection_message(kind, pattern));
+        }
+    }
+    Ok(())
+}
+
+/// 本地硬门禁：秘密/高置信度非编码内容直接拒绝，不发网络请求。
+pub fn validate_local(description: &str) -> Result<(), String> {
+    validate_secret_material(description)?;
+    let lower = description.to_lowercase();
     for (pattern, kind) in NON_CODING_PATTERNS {
         if matches_pattern(&lower, pattern) {
             return Err(local_rejection_message(kind, pattern));
@@ -336,7 +359,8 @@ fn cache_put(key: String, decision: GateDecision) {
 
 fn gate_endpoint() -> Option<String> {
     // 单元测试不应受开发者本地 RAB_CONTENT_GATE_URL 影响；远端客户端本身
-    // 由下方 mock 测试直接覆盖。
+    // 由下方 mock 测试直接覆盖。集成测试里的 rab 子进程在 helper 中显式
+    // 移除这组环境变量（tests/cli_smoke_tests.rs），不依赖本分支。
     if cfg!(test) {
         return None;
     }
@@ -371,6 +395,9 @@ fn classify_remote_blocking(
     match rx.recv_timeout(Duration::from_millis(timeout_ms.saturating_add(250))) {
         Ok(result) => result,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // 不 join：工作线程的 reqwest 客户端有同一个 timeout_ms，会在
+            // 调用方返回后的很短窗口内自行结束；这里只丢弃句柄，避免把
+            // UI 命令路径拖到最坏 10s。
             Err(format!("请求超时（{timeout_ms} ms）"))
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -456,12 +483,16 @@ fn contains_secret_material(lower: &str) -> bool {
         return true;
     }
     // URL 内联凭证：scheme://user:pass@host/...；不匹配普通路径里的 @。
-    if let Some(scheme_end) = lower.find("://") {
-        let rest = &lower[scheme_end + 3..];
+    // 扫描所有 `://`，避免只检查第一个 URL 而漏掉后面的内联凭证。
+    let mut search = 0;
+    while let Some(relative) = lower[search..].find("://") {
+        let authority_start = search + relative + 3;
+        let rest = &lower[authority_start..];
         let authority = rest.split('/').next().unwrap_or(rest);
         if authority.contains(':') && authority.contains('@') {
             return true;
         }
+        search = authority_start;
     }
     const PREFIXES: &[&str] = &[
         "sk-",
@@ -522,6 +553,9 @@ mod tests {
             "财务系统采用复式记账",
             "用依赖注入隔离副作用",
             "实现百科搜索接口的缓存层",
+            "用事件总线记录历史事件并按顺序重放",
+            "为服药提醒应用实现本地通知与重试",
+            "人际关系图的数据模型",
             "我的密码是由 Vault 注入",
             "my password is hashed with argon2",
         ] {
@@ -548,6 +582,9 @@ mod tests {
             ("数据库密码：hunter2", "秘密"),
             ("my password is hunter2", "秘密"),
             ("百科知识：历史事件合集", "通用百科"),
+            ("我的服药史很长", "健康"),
+            ("人际关系问题清单", "关系"),
+            ("历史冷知识合集", "通用百科"),
         ] {
             let error = validate_local(text).unwrap_err();
             assert!(error.contains(kind), "{text}: {error}");
@@ -565,10 +602,20 @@ mod tests {
             "Google AIzaSyA1234567890abcdef",
             "JWT eyJhbGciOiJIUzI1NiJ9.payload.sig",
             "postgres://user:pass@db.example/app",
+            "参考 https://example.com/docs 再连 postgres://user:pass@db.example/app",
         ] {
             let error = validate_local(text).unwrap_err();
             assert!(error.contains("秘密"), "{text}: {error}");
         }
+    }
+
+    #[test]
+    fn subject_key_secret_material_is_rejected() {
+        for key in ["sk-proj-1234567890abcdef", "我的密码是 hunter2"] {
+            let error = validate_secret_material(key).unwrap_err();
+            assert!(error.contains("秘密"), "{key}: {error}");
+        }
+        validate_secret_material("build.tool").unwrap();
     }
 
     fn mock_gate_response(

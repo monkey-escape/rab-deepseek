@@ -487,6 +487,11 @@ impl MemoryStore {
         if subject_key.is_empty() {
             anyhow::bail!("subject_key 不能为空");
         }
+        // subject_key 会进入 <memory-index> 与 memory 工具输出；存储层再
+        // 做一次凭证检测（自动生成的键不检查“秘密”短语，避免误伤
+        // 已通过内容门禁的描述）。
+        crate::memory_gate::validate_credential_material(subject_key)
+            .map_err(anyhow::Error::msg)?;
         if description.is_empty() {
             anyhow::bail!("描述不能为空");
         }
@@ -641,6 +646,9 @@ impl MemoryStore {
             crate::memory_gate::COMMAND_GATE_TIMEOUT_MS,
         )
         .map_err(anyhow::Error::msg)?;
+        // body 不参与 category/远端分类，但会由 memory 工具原样返回；这里
+        // 至少做本地秘密检测，避免换类别把秘密重新带进上下文。
+        crate::memory_gate::validate_secret_material(&before.body).map_err(anyhow::Error::msg)?;
         let mut entry = before.clone();
         entry.category = Some(category);
         // 纯元数据变更：不刷新 updated_at，否则陈旧条目会瞬间变新鲜并躲过
@@ -1709,6 +1717,39 @@ mod tests {
             .to_string();
         assert!(error.contains("拒绝记录"), "{error}");
         assert!(store.active().is_empty());
+    }
+
+    #[test]
+    fn reclassify_rejects_secret_body() {
+        let (_root, _agent, store) = store();
+        write_raw_entry(&store, MemoryScope::Project, "legacy.secret", None, false);
+        let mut entry = store.find("legacy.secret").unwrap();
+        entry.body = "我的密码是 hunter2".to_string();
+        write_entry(&entry).unwrap();
+
+        let error = store
+            .reclassify("legacy.secret", MemoryCategory::Tooling)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("拒绝记录"), "{error}");
+        assert!(store.active().is_empty());
+    }
+
+    #[test]
+    fn upsert_rejects_secret_subject_key() {
+        let (_root, _agent, store) = store();
+        let error = store
+            .upsert_categorized(
+                MemoryScope::Project,
+                MemoryCategory::Tooling,
+                "sk-proj-1234567890abcdef",
+                "构建统一使用 pnpm",
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("拒绝记录"), "{error}");
+        assert!(store.load_all().0.is_empty(), "拒绝后不应写入任何文件");
     }
 
     #[test]
