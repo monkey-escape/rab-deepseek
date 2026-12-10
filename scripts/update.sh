@@ -7,7 +7,7 @@
 #
 # 可覆盖的环境变量：
 #   RAB_TARGET_DIR   构建目录，默认 $HOME/rab-target
-#   RAB_INSTALL_DIR  安装目录，默认 /usr/local/bin
+#   RAB_INSTALL_DIR  安装目录，默认 /usr/local/bin（不可写时退回 $HOME/.local/bin）
 #   CARGO            cargo 可执行文件路径
 set -euo pipefail
 
@@ -40,7 +40,16 @@ if [ -z "$cargo_bin" ]; then
 fi
 
 target_dir="${RAB_TARGET_DIR:-$HOME/rab-target}"
-install_dir="${RAB_INSTALL_DIR:-/usr/local/bin}"
+# 安装目录：Linux 上 /usr/local/bin 通常可写；macOS / 非 root 环境常不可写，
+# 这时退回 $HOME/.local/bin，避免整个更新流程因为软链失败而中断。
+if [ -n "${RAB_INSTALL_DIR:-}" ]; then
+    install_dir="$RAB_INSTALL_DIR"
+elif [ -w /usr/local/bin ]; then
+    install_dir=/usr/local/bin
+else
+    install_dir="$HOME/.local/bin"
+    mkdir -p "$install_dir"
+fi
 
 # 1) 工作区必须干净，避免把未提交改动卷进构建或拉取。
 if ! git diff --quiet || ! git diff --cached --quiet; then
@@ -99,6 +108,10 @@ fi
 if [ -w "$install_dir" ]; then
     ln -sfn "$binary" "$install_dir/rab"
     echo "已安装：$install_dir/rab -> $binary"
+    case ":$PATH:" in
+        *":$install_dir:"*) ;;
+        *) echo "提示：$install_dir 不在 PATH 中，请把它加入 PATH。" >&2 ;;
+    esac
 else
     echo "无写权限，跳过安装。手动执行：ln -sfn $binary $install_dir/rab"
 fi
