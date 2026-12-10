@@ -29,6 +29,7 @@
 - Text clipboard: `util::clipboard::ROUTES` is the single source of attempt order and prerequisites (`pbcopy` → `termux-clipboard-set` → `wl-copy` → `xclip` → `xsel`, then OSC 52; a remote session always gets OSC 52 as well). `wl-copy` is `wait: false` because it daemonizes, and is gated on `WAYLAND_DISPLAY`; termux is gated on `TERMUX_VERSION`. `/doctor` renders `available_copy_tools()` from that same table, so the report cannot list a different tool set or order than the code tries — never re-add a hand-maintained tool list in the UI or in doctor.
 - Image clipboard routes (`util::clipboard_image::paste_routes`, pure and unit-tested): macOS `pngpaste` → `osascript` (PNG → JPEG → TIFF converted by the built-in `sips`), Linux `wl-paste` → `xclip`; `/doctor` prints the same list via `available_paste_tools`. Both platforms share the same failure semantics: a single route/step error is collected and the next one is tried, and the aggregated Chinese error is returned only when every route failed. The osascript script stays ASCII and reports `rab-clipboard-ok` / `rab-clipboard-no-image` markers so the Rust side owns the Chinese errors, and `no_image_message` names the formats that platform actually supports (macOS PNG/JPEG/TIFF, Linux PNG/JPEG/GIF/WebP).
 - Process-group termination goes through `libc::killpg` (`setpgid(0,0)` in `pre_exec`); never shell out to `kill -- -PID`, because macOS `/bin/kill` is BSD and does not accept the GNU `--` separator. `flock`/`fcntl`/`poll` are POSIX and already portable; do not switch to `inotify`/`epoll`-only APIs.
+- Loop pacing must stay on POSIX `poll` (`sleep_ms` in `src/agent/ui/app/app_impl.rs`, `nfds = 0` = pure timeout). `libc::ppoll` is Linux-only and does not exist on macOS, and blocking all signals with `sigfillset` would also swallow SIGWINCH/SIGTERM for the duration.
 
 ## DeepSeek provider and catalog
 - `deepseek` is the default provider; `deepseek-flash` is the default model, `deepseek-v4-pro` is opt-in via `--model` or settings.
@@ -144,25 +145,26 @@
 - Stop gate: extensions implement `Extension::stop_hooks` (Rhai: `ext.add_stop_hook(|ctx| ...)`). Returning a non-empty reason blocks the turn from ending and re-submits the reason as the next user message; at most 8 consecutive continuations per user turn. User-requested stops, provider errors, empty-final recovery and length recovery suppress the gate; a recovery turn owns the next action. Tool hooks, stop hooks and lifecycle hooks are re-registered together by `install_extension_hooks` (startup, `/new`, session switches, `/reload` and the `/extensions` toggle).
 - Terminal safety: `tui::terminal::install_panic_hook()` restores kitty flags, bracketed paste, cursor and raw mode on panic; `ProcessTerminal::drop` repeats the best-effort restore.
 
-## Development loop (Windows host + WSL, or macOS)
-- Build and test inside WSL Ubuntu-24.04; the target directory lives on ext4 (`/root/rab-target`) because `/mnt/d` I/O is slow.
-- Canonical check command (Git Bash expands `$`, so use absolute paths and no inline variables):
-  `wsl -d Ubuntu-24.04 --user root -- bash -c 'cd /mnt/d/projects/rab-deepseek && /root/.cargo/bin/cargo fmt --all && /root/.cargo/bin/cargo check --workspace --all-targets --target-dir /root/rab-target && /root/.cargo/bin/cargo clippy --workspace --all-targets --target-dir /root/rab-target && /root/.cargo/bin/cargo test --workspace --target-dir /root/rab-target'`
-- On macOS build natively (`cargo fmt/check/clippy/test` in the repo, `RAB_TARGET_DIR=$HOME/rab-target`); there is no cross-compilation step, because all platform code is runtime-probed and therefore already type-checked by the Linux build.
-- `zsh` must be installed in the WSL distro; bash-tool tests spawn it. On macOS it is the system shell.
-- Prefer script files over long inline one-liners when a command needs quoting, pipelines, or loops.
-- Offline CLI contract smoke: `cargo test --test cli_smoke_tests`. Live smoke (real API cost): `RAB_LIVE=1 RAB_BIN=/root/rab-target/debug/rab bash scripts/live-smoke.sh`.
+## Development loop (Linux and macOS, native)
+- Build natively on both platforms; there is no cross-compilation step. All platform differences are runtime-probed, so each OS type-checks and tests the same code paths.
+- Canonical check for both platforms (run from the repo root):
+  `cargo fmt --all --check && cargo check --workspace --all-targets && cargo clippy --workspace --all-targets && cargo test --workspace`
+- On Linux the target directory may live outside the repo (`--target-dir $HOME/rab-target`) to keep the worktree clean; `scripts/update.sh` uses `$RAB_TARGET_DIR` (default `$HOME/rab-target`).
+- `zsh` must be on PATH: bash-tool and goal-runner tests spawn it. It is the system shell on macOS and must be installed on Linux.
+- Prefer script files over long inline one-liners when a command needs quoting, pipelines, or loops. Scripts run under bash 3.2 (macOS `/bin/bash`), so avoid bash-4-only syntax such as `${var,,}`, `mapfile`, or associative arrays.
+- Offline CLI contract smoke: `cargo test --test cli_smoke_tests`. Live smoke (real API cost): `RAB_LIVE=1 RAB_BIN=$HOME/rab-target/debug/rab bash scripts/live-smoke.sh`.
 - Network/path probe: `bash scripts/probe-large-upload.sh --sizes 65536,262144 --yes` sends real DeepSeek requests (`max_tokens=1`; without `--yes` it prints a cost estimate and exits) and reports TLS/HTTP failures such as `bad record mac`, 550 or empty replies. Use `--no-auth` for a zero-cost transport-only check. Run it before blaming rab for provider errors.
+- Clipboard/image-paste checks are platform tools, not code paths: `/doctor` reports the resolved routes (`pbcopy` on macOS, `wl-copy`/`xclip`/`xsel` on Linux; `pngpaste`/`osascript` on macOS, `wl-paste`/`xclip` on Linux).
 
 ## Line endings
-- The repository is LF-only: `.gitattributes` sets `* text=auto eol=lf`, which overrides Windows `core.autocrlf=true`. Never commit CRLF.
+- The repository is LF-only: `.gitattributes` sets `* text=auto eol=lf`. Never commit CRLF.
 - Before a commit that touches many files, run `bash scripts/check-eol.sh`; it must print OK. `--fix` force-rewrites the index/worktree according to `.gitattributes` and refuses unless the tree is clean.
-- If WSL Git reports files as modified while Windows Git is clean, the worktree was checked out as CRLF. Run the check script instead of committing the noise; do not "fix" it with `core.autocrlf` changes in one shell only.
+- If a working copy reports files as modified while another clone is clean, the worktree was checked out as CRLF. Run the check script instead of committing the noise; do not "fix" it with `core.autocrlf` changes.
 
 ## Updating the installed binary
 - There is no self-update command. Use `bash scripts/update.sh` (release, default) or `--debug`: it requires a clean tree, fast-forwards the current branch, normalizes line endings, builds into `$HOME/rab-target`, and points `/usr/local/bin/rab` at the result. When `/usr/local/bin` is not writable (typical on macOS without sudo) it falls back to `$HOME/.local/bin` and prints a PATH hint instead of failing.
 - Build directories default to `$HOME/rab-target`; override with `RAB_TARGET_DIR` / `RAB_INSTALL_DIR` / `CARGO`. Do not use `cargo install` for this fork: it duplicates the binary under `~/.cargo/bin` and drifts from the built target.
-- Development keeps using `/root/rab-target/debug/rab` directly; the update script only switches the install symlink.
+- Development keeps using `$HOME/rab-target/debug/rab` directly; the update script only switches the install symlink.
 
 ## Git workflow
 - Read repository state with `bash scripts/git-summary.sh` instead of chaining `git status` / `git log` / `git diff --stat`: one call prints branch, upstream ahead/behind, staged/unstaged/untracked counts, recent commits and a file-level stat. Widen with `--files N`, `--commits N`, `--untracked N`, `--range A..B`. It is read-only and never mutates the repo.

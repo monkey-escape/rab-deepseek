@@ -57,7 +57,9 @@ data += chunk(b"IEND", b"")
 open("vision.png", "wb").write(data)
 PY
     if out="$("$RAB_BIN" --thinking off --no-session -i vision.png "这张图左右两半分别是什么颜色？只回答两个颜色词。")"; then
-        if [[ "$out" == *红* && "$out" == *蓝* ]] || [[ "${out,,}" == *red* && "${out,,}" == *blue* ]]; then
+        # macOS 自带 bash 3.2 不支持 ${var,,}，用 tr 转小写。
+        lowered="$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]')"
+        if [[ "$out" == *红* && "$out" == *蓝* ]] || [[ "$lowered" == *red* && "$lowered" == *blue* ]]; then
             pass "视觉输入"
         else
             fail "视觉输入输出：$out"

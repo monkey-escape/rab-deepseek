@@ -15,10 +15,12 @@
 
 ## 验证基线（最近一次）
 
-- `cargo fmt --all`：通过（2026-12-10，第二十一轮修复后）
-- `cargo check --workspace --all-targets`：通过
+- 平台：macOS 26.7 / arm64（Apple clang 21、rustc 1.100.1）原生构建；Linux 侧由同一套可移植调用覆盖
+- `cargo fmt --all --check`：通过（2026-12-10，第二十二轮修复后）
+- `cargo check --workspace --all-targets`：通过，零告警
 - `cargo clippy --workspace --all-targets`：零告警
-- `cargo test --workspace`：lib 822（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，doctests rab_tui 1，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-10，第二十一轮修复后）
+- `cargo test --workspace`：lib 833（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，doctests rab_tui 1，全部通过；`bash scripts/check-eol.sh` 通过（2026-12-10，第二十二轮修复后）
+- `./target/debug/rab /doctor`：`剪贴板 ✓ pbcopy`、`图片粘贴 ✓ osascript`；TUI 端到端实测 `/copy` → `pbpaste` 一致、`/image paste` 无图与截图两条分支正常、Esc 取消后进程组残留 0（2026-12-10，第二十二轮）
 - PASS12（2026-12-07）：Phase 1（P2-44/P2-45/P3-63/P3-64/P3-65）与 Phase 2（L-1/L-2）完成；Phase 3 的 L-3 评估后暂缓（→ D-20）。
 - PASS13（2026-12-07）：L-4 loop context 注入、L-5 turn 观察钩子与 L-6 Rhai 暴露完成；L-7 可见 steering 评估后暂缓。
 - PASS18（2026-12-08）：grok-build / Reasonix 对照复审的 L-9～L-12 全部实现并验证（见第十八轮）。
@@ -908,3 +910,38 @@
 - [x] **P3-112** `tests/print_mode_steer_overflow.rs` 用 `#![allow(clippy::await_holding_lock)]` 压掉跨 `await` 持有 `std::sync::Mutex` 的告警；当前串行 runtime 下安全，但切到多线程 runtime 会死锁，而 allow 让这类问题不会在 CI 暴露。
   方案：改用 `tokio::sync::Mutex` 或显式单线程 runtime + `block_on` 串行化，再删除 allow。
   已解决（2026-12-10）：`tests/print_mode_steer_overflow.rs` 改为 `tokio::sync::Mutex::const_new(())` + `.lock().await`，删除 `#![allow(clippy::await_holding_lock)]`，clippy 在无 allow 下零告警。
+
+---
+
+## 第二十二轮（2026-12-10，macOS 移植实测）
+
+> 范围：`2a0186f`（HEAD）在真实 macOS（26.7 / arm64 / rustc 1.100.1 / Apple clang 21）上的首次原生编译与行为验证。目标不是通用缺陷扫描，而是「Linux 已适配的代码在 macOS 上能否编译、能否跑通」。结论：**只有 1 个编译阻塞 + 1 个脚本阻塞 + 1 个测试假设阻塞**，其余平台代码经核查全部可移植。
+>
+> **环境说明**：macOS 侧此前从未真正编译过（仓库只有 WSL 构建记录），因此 `ppoll` 这类 Linux 专属符号一直没被发现。已在本机安装 rustup stable + clippy + rustfmt 完成实测。
+
+### P0（编译 / 运行阻塞）
+
+- [x] **P0-113** TUI 主循环用 `libc::ppoll` 做节拍睡眠，该符号仅 Linux 提供，macOS（BSD）编译直接失败：`error[E0425]: cannot find function ppoll in crate libc`（`src/agent/ui/app/app_impl.rs:1714`）。这是唯一的编译阻塞。
+  方案：改用 POSIX `libc::poll`（`nfds = 0` 时等价于纯超时等待，Linux/macOS 都有），封装为 `sleep_ms`，EINTR 时按剩余时间重试。同时去掉原实现里的 `sigfillset`：它在整个睡眠期间屏蔽所有信号，把 SIGWINCH（窗口变化）和 SIGTERM（退出）也挡在循环之外，属于顺带修掉的隐患。不引入 `#[cfg(target_os)]` 分支，符合 AGENTS.md「平台差异靠运行时/可移植调用解决」的约定。
+  已解决（2026-12-10）：`src/agent/ui/app/app_impl.rs` 新增 `sleep_ms`；新增回归测试 `sleep_ms_waits_and_handles_zero`（零时长立即返回、60ms 不被提前唤醒也不明显超出）。`AGENTS.md` 平台章节记录该约束。
+
+### P2（脚本 / 契约）
+
+- [x] **P2-114** `scripts/live-smoke.sh` 用 `${out,,}` 做小写转换，macOS 自带 bash 3.2 不支持该展开，视觉输入检查会直接报 `bad substitution`。
+  方案：改用 `printf | tr '[:upper:]' '[:lower:]'`，保持 bash 3.2 兼容。
+  已解决（2026-12-10）：`scripts/live-smoke.sh`；`AGENTS.md` 开发循环补充「脚本需兼容 bash 3.2，避免 `${var,,}`/`mapfile`/关联数组」。
+
+### P3（测试假设）
+
+- [x] **P3-115** `test_resolve_and_canonicalize_relative` 硬编码 `/tmp`，而 macOS 的 `/tmp` 是指向 `/private/tmp` 的符号链接，`canonicalize` 后得到 `/private/tmp`，断言必然失败——macOS 上 `cargo test` 唯一的失败项。
+  方案：改用 `tempfile` 创建真实目录，比较 canonical 后的结果，不再依赖平台路径布局。
+  已解决（2026-12-10）：`src/util/paths.rs`。
+### macOS 实测结果（验证清单）
+
+- `cargo fmt --all --check` / `check` / `clippy`：全部通过，零告警。
+- `cargo test --workspace`：lib 833（+1 ignored）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22、doctests 1，全部通过。
+- `./target/debug/rab /doctor`：`剪贴板 ✓ pbcopy`、`图片粘贴 ✓ osascript`（本机未装 pngpaste，与预期一致）。
+- **文本复制**：mock provider 返回哨兵串 → TUI `/copy` → `pbpaste` 内容完全一致。
+- **图片粘贴**：纯文本剪贴板 → 提示含「没有可用的图片」与「TIFF」；`screencapture -c` 后再 `/image paste` → 「已从剪贴板附加图片（1）」且 `/image` 能列出临时路径。另单独实测 osascript 的 PNG 提取与 `sips` 的 TIFF→PNG 转换均成功。
+- **进程组清理**：mock 工具调用起 3 个 `sleep`（`pgid == leader pid`，证实 `pre_exec setpgid(0,0)` 生效）→ Esc 取消 → 残留 0。另有独立探针直接验证 `killpg` 整组清理。
+- Linux 侧未在本机复测：`libc::poll` 是标准 POSIX，且 `clipboard_image.rs` 原本就在用它，行为不变。

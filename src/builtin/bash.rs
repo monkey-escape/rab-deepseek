@@ -96,7 +96,7 @@ pub(crate) struct ShellConfig {
     pub(crate) args: Vec<String>,
 }
 
-/// Resolve the shell to use for command execution (Linux/zsh specialized).
+/// Resolve the shell to use for command execution (Linux and macOS, zsh specialized).
 /// Resolution order:
 /// 1. User-specified shell_path (from BashTool.shell_path)
 /// 2. `zsh` on PATH (via `which zsh`)

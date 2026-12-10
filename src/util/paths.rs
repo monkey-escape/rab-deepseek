@@ -271,9 +271,14 @@ mod tests {
 
     #[test]
     fn test_resolve_and_canonicalize_relative() {
-        let cwd = Path::new("/");
-        // /tmp should exist on most systems
-        let result = resolve_and_canonicalize("tmp", cwd);
-        assert_eq!(result, Path::new("/tmp"));
+        // 用真实存在的临时目录：macOS 的 /tmp 是指向 /private/tmp 的符号链接，
+        // 硬编码 /tmp 会在 canonicalize 后得到不同结果。
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let child = parent.join("nested");
+        std::fs::create_dir_all(&child).unwrap();
+
+        let result = resolve_and_canonicalize("nested", &parent);
+        assert_eq!(result, child.canonicalize().unwrap());
     }
 }

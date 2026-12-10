@@ -1,5 +1,5 @@
-# 仓库统一使用 LF。该文件优先于 Windows Git 的 core.autocrlf=true：
-# 即使系统配置为 true，检出也按 eol=lf 写工作区，WSL 与 Windows 行为一致。
+# 仓库统一使用 LF。.gitattributes 的 eol=lf 优先于系统的 core.autocrlf：
+# 即使系统配置为 true，检出也按 eol=lf 写工作区，各平台行为一致。
 * text=auto eol=lf
 
 # 显式标记二进制，避免被 text=auto 误判后转换。

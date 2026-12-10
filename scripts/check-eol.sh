@@ -5,9 +5,8 @@
 #   bash scripts/check-eol.sh          # 只检查（默认）
 #   bash scripts/check-eol.sh --fix    # 工作区干净时强制按 .gitattributes 重写
 #
-# 背景：Windows Git 若开启 core.autocrlf=true，会把工作区写成 CRLF；
-# WSL Git 没有该配置，会把它们全部视为 modified。.gitattributes 的 eol=lf
-# 是权威来源，本脚本用于提交前确认两边一致。
+# 背景：某些 Git 配置（例如 core.autocrlf=true）会把工作区写成 CRLF，
+# 而 .gitattributes 的 eol=lf 才是权威来源；本脚本用于提交前确认一致。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

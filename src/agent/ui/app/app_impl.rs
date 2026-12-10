@@ -1015,6 +1015,36 @@ fn session_project_cwd(
         .unwrap_or_else(|| fallback.to_path_buf())
 }
 
+/// 睡眠 `ms` 毫秒，被信号打断时按剩余时间重试。
+///
+/// 用 POSIX `poll`（`nfds = 0` 时等价于一次纯超时等待）而不是 `nanosleep`：
+/// `poll` 在 Linux 和 macOS 上都可用，不受 `libc::ppoll`（仅 Linux）限制，
+/// 而且不修改信号掩码——原实现用 `sigfillset` 在整个睡眠期间屏蔽了
+/// SIGWINCH/SIGTERM，反而把窗口变化与退出信号挡在循环之外。
+fn sleep_ms(ms: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        // poll 的 timeout 是 c_int 毫秒；向上取整避免不足 1ms 时变成忙等。
+        let timeout_ms = (remaining.as_millis().max(1)).min(i32::MAX as u128) as i32;
+        let ready = unsafe {
+            // SAFETY: nfds = 0 且 fds 为 NULL 时 poll 只等待超时，
+            // 不解引用任何指针。
+            libc::poll(std::ptr::null_mut(), 0, timeout_ms)
+        };
+        if ready >= 0 {
+            return;
+        }
+        // 只剩 EINTR 需要重试；其它错误也直接返回，避免死循环。
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
 /// Run the interactive UI.
 pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()> {
     // Initialize theme system from saved settings (falls back to dark).
@@ -1695,24 +1725,13 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
             dirty = false;
         }
 
-        // Use ppoll with all signals blocked to sleep — std::thread::sleep
-        // (nanosleep) keeps getting interrupted by signals on this kernel.
+        // Loop pacing: bounded wait, retried on signals so the cadence holds.
         let ms = if dirty || app.is_streaming || app.working.active {
             16
         } else {
             50
         };
-        let ts = libc::timespec {
-            tv_sec: (ms / 1000) as _,
-            tv_nsec: ((ms % 1000) * 1_000_000) as _,
-        };
-        let mut sigset = unsafe { std::mem::zeroed() };
-        unsafe { libc::sigfillset(&mut sigset) };
-        // ppoll with NULL fds, 0 nfds, timeout, and sigmask blocks all signals
-        // during the sleep, preventing EINTR interruptions.
-        unsafe {
-            libc::ppoll(std::ptr::null_mut(), 0, &ts, &sigset);
-        }
+        sleep_ms(ms);
 
         app.status_text = None;
 
@@ -1741,7 +1760,31 @@ pub async fn run(config: AppConfig, session: AgentSession) -> anyhow::Result<()>
 
 #[cfg(test)]
 mod project_cwd_tests {
-    use super::{session_project_cwd, should_rebuild_agent, update_recall_window};
+    use super::{session_project_cwd, should_rebuild_agent, sleep_ms, update_recall_window};
+
+    /// macOS 移植回归：循环节拍必须走 POSIX `poll`，不能被 `ppoll`（Linux 专属）
+    /// 卡住编译，也不能在零时长时空转。
+    #[test]
+    fn sleep_ms_waits_and_handles_zero() {
+        let start = std::time::Instant::now();
+        sleep_ms(0);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(50),
+            "零时长必须立即返回"
+        );
+
+        let start = std::time::Instant::now();
+        sleep_ms(60);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(55),
+            "睡眠时长不足：{elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(400),
+            "睡眠明显超出预期（可能被信号反复打断）：{elapsed:?}"
+        );
+    }
 
     /// P2-13：项目作用域必须取会话记录的 cwd，而不是启动工作区。
     #[test]

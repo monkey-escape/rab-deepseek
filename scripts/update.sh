@@ -26,7 +26,7 @@ for arg in "$@"; do
     esac
 done
 
-# WSL 非登录 shell 可能没有 ~/.cargo/bin，显式解析。
+# 非登录 shell 可能没有 ~/.cargo/bin，显式解析。
 cargo_bin="${CARGO:-}"
 if [ -z "$cargo_bin" ]; then
     if command -v cargo >/dev/null 2>&1; then
@@ -84,7 +84,7 @@ else
     echo "代码更新：$before → $after"
 fi
 
-# 2) 行尾：在 Windows 侧做过 pull/checkout 后工作区可能又是 CRLF。
+# 2) 行尾：外部 checkout 后工作区可能又是 CRLF。
 if ! bash scripts/check-eol.sh >/dev/null 2>&1; then
     echo "检测到 CRLF，按 .gitattributes 规范化…"
     bash scripts/check-eol.sh --fix

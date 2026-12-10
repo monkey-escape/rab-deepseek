@@ -7,11 +7,11 @@ file search tools (grep/find/ls), file mutation queue, lifecycle management, a *
 layer** with a model registry and rich OpenAI-compatible streaming support, a **tree-sitter**
 extension for AST-aware code analysis, and a **Rhai scripting** extension for dynamic plugins.
 
-> **Personal fork note:** rab-deepseek is a personal fork specialized for Linux + zsh and the
-> direct DeepSeek provider (API-key auth only). This document is inherited from upstream and
-> still contains upstream sections about OAuth, other providers, non-Linux platforms, and
-> sandboxing; those are not part of this fork. The destructive-command guard has also been
-> removed: there is no sandbox or permission layer.
+> **Personal fork note:** rab-deepseek is a personal fork specialized for Linux and macOS with
+> zsh, and the direct DeepSeek provider (API-key auth only). This document is inherited from
+> upstream and still contains upstream sections about OAuth, other providers, non-Linux/macOS
+> platforms, and sandboxing; those are not part of this fork. The destructive-command guard has
+> also been removed: there is no sandbox or permission layer.
 
 The project is a **Cargo workspace** with two crates:
 
@@ -490,7 +490,7 @@ The project is a **Cargo workspace** with two crates:
 | Theme system | `src/agent/ui/theme.rs` | ✅ JSON theme system with resolution, fallback, detection (~794 lines) |
 | Resource loading (AGENTS.md/CLAUDE.md) | `src/agent/context_files.rs` | ✅ AGENTS.md/CLAUDE.md discovery, `<project_context>` wrapping |
 | Skills | `yoagent::skills::SkillSet` + `SystemPromptBuilder.skills()` | ✅ Skill loading, frontmatter, prompt formatting, /skill:name expansion |
-| Image support (Kitty protocol) | `tui/src/components/image.rs` + markdown.rs hyperlinks | ✅ Image display via Kitty protocol with dedicated Image component. Input: `/image paste` via `wl-paste` (Wayland) or `xclip` (X11). |
+| Image support (Kitty protocol) | `tui/src/components/image.rs` + markdown.rs hyperlinks | ✅ Image display via Kitty protocol with dedicated Image component. Input: `/image paste` via `pngpaste`/`osascript` (macOS) or `wl-paste`/`xclip` (Linux). |
 | Config files | `~/.rab/` | ✅ Same schema as pi. Auth at `~/.rab/agent/auth.json`. |
 | Footer data (git branch, extensions) | `src/agent/footer_data_provider.rs` | ✅ Git branch resolution (worktree/reftable support), extension statuses, provider count. |
 | File mutation queue | `src/builtin/file_mutation_queue.rs` | ✅ Per-file serialization using tokio::sync::Notify, same pattern as pi |
@@ -1411,11 +1411,10 @@ for details.
 ## Open questions
 
 - **Image paste in TUI** — clipboard integration differs per platform
-  (Linux: wl-paste / xclip). Kitty protocol covers display; `/image paste`
-  reads clipboard bytes on a background thread (so a stuck clipboard owner
-  cannot freeze the event loop), writes a 0600 temp file, and queues it like
-  a path. The module tracks the temp paths it created and only those are
-  removed on send/clear.
+  (macOS: `pngpaste`/`osascript`; Linux: `wl-paste` / `xclip`). Kitty protocol covers display;
+  `/image paste` reads clipboard bytes on a background thread (so a stuck clipboard owner
+  cannot freeze the event loop), writes a 0600 temp file, and queues it like a path. The module
+  tracks the temp paths it created and only those are removed on send/clear.
 - **Command deny-list** — decided: this personal fork has no sandbox or permission
   layer; the former destructive-command guard was removed deliberately.
 - **Provider fallback** — if the primary provider fails, should rab retry
