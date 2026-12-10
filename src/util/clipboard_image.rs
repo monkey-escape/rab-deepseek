@@ -500,7 +500,7 @@ fn run_bounded(
     timeout: Duration,
 ) -> Result<CommandOutput, String> {
     let mut child = spawn_command(program, args)?;
-    let pid = Some(child.id());
+    let pid = child.id();
     let stdout = child
         .stdout
         .take()
@@ -615,8 +615,8 @@ fn wait_reader(
     }
 }
 
-fn kill_process_group(pid: Option<u32>) {
-    if let Some(pid) = pid {
+fn kill_process_group(pid: u32) {
+    if pid > 0 {
         unsafe {
             // SAFETY: killpg 只发送信号，不涉及内存安全。pid 来自本模块
             // spawn 的子进程，且 pre_exec 已 setpgid(0,0) 建立独立进程组；

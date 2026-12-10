@@ -1028,7 +1028,8 @@ fn sleep_ms(ms: u64) {
         if remaining.is_zero() {
             return;
         }
-        // poll 的 timeout 是 c_int 毫秒；向上取整避免不足 1ms 时变成忙等。
+        // poll 的 timeout 是 c_int 毫秒；至少取 1ms，避免剩余不足 1ms 时
+        // as_millis() 截断成 0 而变成忙等。
         let timeout_ms = (remaining.as_millis().max(1)).min(i32::MAX as u128) as i32;
         let ready = unsafe {
             // SAFETY: nfds = 0 且 fds 为 NULL 时 poll 只等待超时，
