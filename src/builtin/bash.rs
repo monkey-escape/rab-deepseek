@@ -138,14 +138,18 @@ pub(crate) fn resolve_shell(shell_path: Option<&str>) -> ShellConfig {
 
 // ── Helpers ──────────────────────────────────────────────────────
 
-/// Kill a process group by its leader PID.
+/// 终止一个进程组（先 SIGTERM，给子进程留清理机会）。
+///
+/// 直接调 `killpg` 而不是外部 `kill -- -PID`：macOS 自带的是 BSD `kill`，
+/// 不保证接受 GNU 风格的 `--` 分隔符。
 #[cfg(unix)]
 pub(crate) fn kill_process_group(pid: u32) {
-    if pid > 0 {
-        let _ = std::process::Command::new("kill")
-            .arg("--")
-            .arg(format!("-{}", pid))
-            .status();
+    if pid > 0 && pid <= i32::MAX as u32 {
+        unsafe {
+            // SAFETY: killpg 只投递信号；pid 来自本模块 spawn 的子进程，且
+            // pre_exec 已 setpgid(0,0) 建好独立进程组，组不存在时返回 ESRCH。
+            libc::killpg(pid as libc::pid_t, libc::SIGTERM);
+        }
     }
 }
 
