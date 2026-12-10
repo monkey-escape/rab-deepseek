@@ -509,34 +509,20 @@ fn run_bounded(
         .stderr
         .take()
         .ok_or_else(|| format!("无法读取 {program} 的 stderr"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        if let Err(err) = set_nonblocking(stdout.as_raw_fd()) {
-            kill_process_group(pid);
-            let _ = child.wait();
-            return Err(format!("设置 {program} stdout 非阻塞失败：{err}"));
-        }
-        if let Err(err) = set_nonblocking(stderr.as_raw_fd()) {
-            kill_process_group(pid);
-            let _ = child.wait();
-            return Err(format!("设置 {program} stderr 非阻塞失败：{err}"));
-        }
+    use std::os::unix::io::AsRawFd;
+
+    if let Err(err) = set_nonblocking(stdout.as_raw_fd()) {
+        kill_process_group(pid);
+        let _ = child.wait();
+        return Err(format!("设置 {program} stdout 非阻塞失败：{err}"));
     }
-    #[cfg(unix)]
-    let stdout_fd = {
-        use std::os::unix::io::AsRawFd;
-        Some(stdout.as_raw_fd())
-    };
-    #[cfg(unix)]
-    let stderr_fd = {
-        use std::os::unix::io::AsRawFd;
-        Some(stderr.as_raw_fd())
-    };
-    #[cfg(not(unix))]
-    let stdout_fd: Option<i32> = None;
-    #[cfg(not(unix))]
-    let stderr_fd: Option<i32> = None;
+    if let Err(err) = set_nonblocking(stderr.as_raw_fd()) {
+        kill_process_group(pid);
+        let _ = child.wait();
+        return Err(format!("设置 {program} stderr 非阻塞失败：{err}"));
+    }
+    let stdout_fd = stdout.as_raw_fd();
+    let stderr_fd = stderr.as_raw_fd();
     let (stdout_tx, stdout_rx) = mpsc::channel();
     let (stderr_tx, stderr_rx) = mpsc::channel();
     // 子进程退出后置位：读取线程用非阻塞 read 轮询，不再阻塞在不属于
@@ -592,26 +578,24 @@ fn run_bounded(
 }
 
 fn spawn_command(program: &str, args: &[&str]) -> Result<std::process::Child, String> {
+    use std::os::unix::process::CommandExt;
+
     let mut command = Command::new(program);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            // SAFETY: pre_exec 只调用 async-signal-safe 的 setpgid；失败时让
-            // spawn 返回错误，后续才能安全 killpg。
-            command.pre_exec(|| {
-                if libc::setpgid(0, 0) == 0 {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::last_os_error())
-                }
-            });
-        }
+    unsafe {
+        // SAFETY: pre_exec 只调用 async-signal-safe 的 setpgid；失败时让
+        // spawn 返回错误，后续才能安全 killpg。
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
     }
     command
         .spawn()
@@ -632,7 +616,6 @@ fn wait_reader(
 }
 
 fn kill_process_group(pid: Option<u32>) {
-    #[cfg(unix)]
     if let Some(pid) = pid {
         unsafe {
             // SAFETY: killpg 只发送信号，不涉及内存安全。pid 来自本模块
@@ -642,15 +625,13 @@ fn kill_process_group(pid: Option<u32>) {
             libc::killpg(pid as libc::pid_t, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 fn read_bounded(
     mut reader: impl Read,
     limit: usize,
     stop: &AtomicBool,
-    fd: Option<i32>,
+    fd: i32,
 ) -> std::io::Result<Vec<u8>> {
     let target = limit.saturating_add(1);
     let mut bytes = Vec::new();
@@ -674,30 +655,19 @@ fn read_bounded(
     Ok(bytes)
 }
 
-#[cfg(unix)]
-fn wait_readable(fd: Option<i32>, timeout: Duration) {
-    if let Some(fd) = fd {
-        let mut pollfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        unsafe {
-            // SAFETY: pollfd 指向本栈上的单个有效结构，poll 只读写该结构；
-            // 超时保证调用有界返回，EINTR 时直接进入下一轮 read 重试。
-            libc::poll(&mut pollfd, 1, timeout.as_millis() as i32);
-        }
-    } else {
-        std::thread::sleep(timeout);
+fn wait_readable(fd: i32, timeout: Duration) {
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe {
+        // SAFETY: pollfd 指向本栈上的单个有效结构，poll 只读写该结构；
+        // 超时保证调用有界返回，EINTR 时直接进入下一轮 read 重试。
+        libc::poll(&mut pollfd, 1, timeout.as_millis() as i32);
     }
 }
 
-#[cfg(not(unix))]
-fn wait_readable(_fd: Option<i32>, timeout: Duration) {
-    std::thread::sleep(timeout);
-}
-
-#[cfg(unix)]
 fn set_nonblocking(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -826,7 +796,6 @@ mod tests {
             path.display()
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"not-a-real-image");
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -878,7 +847,6 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    #[cfg(unix)]
     #[test]
     fn bounded_runner_reads_and_limits_output() {
         let output = run_bounded(
@@ -892,7 +860,6 @@ mod tests {
         assert_eq!(output.stdout, b"abcde", "读取上限 +1 用于判断是否超限");
     }
 
-    #[cfg(unix)]
     #[test]
     fn bounded_runner_times_out() {
         let error =
@@ -900,7 +867,6 @@ mod tests {
         assert!(error.contains("超时"), "{error}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn bounded_runner_captures_stderr_on_failure() {
         let output = run_bounded(
@@ -914,7 +880,6 @@ mod tests {
         assert_eq!(output.stderr, b"boom");
     }
 
-    #[cfg(unix)]
     #[test]
     fn bounded_runner_does_not_wait_for_orphaned_descendants() {
         let started = Instant::now();

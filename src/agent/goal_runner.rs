@@ -201,56 +201,40 @@ fn spawn(
     cwd: &Path,
     config: &crate::builtin::bash::ShellConfig,
 ) -> std::io::Result<tokio::process::Child> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let mut std_cmd = std::process::Command::new(&config.shell);
-        std_cmd
-            .args(&config.args)
-            .arg(command)
-            .current_dir(cwd)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        // 独立进程组：超时/取消时可以连同子进程一起杀掉。
-        unsafe {
-            // SAFETY: pre_exec 只调用 async-signal-safe 的 setpgid；失败时让
-            // spawn 返回错误，避免后续 killpg 打到一个不存在的进程组。
-            std_cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) == 0 {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::last_os_error())
-                }
-            });
-        }
-        let mut cmd = tokio::process::Command::from(std_cmd);
-        cmd.kill_on_drop(true);
-        cmd.spawn()
+    use std::os::unix::process::CommandExt;
+
+    let mut std_cmd = std::process::Command::new(&config.shell);
+    std_cmd
+        .args(&config.args)
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // 独立进程组：超时/取消时可以连同子进程一起杀掉。
+    unsafe {
+        // SAFETY: pre_exec 只调用 async-signal-safe 的 setpgid；失败时让
+        // spawn 返回错误，避免后续 killpg 打到一个不存在的进程组。
+        std_cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
     }
-    #[cfg(not(unix))]
-    {
-        let mut cmd = tokio::process::Command::new(&config.shell);
-        cmd.args(&config.args)
-            .arg(command)
-            .current_dir(cwd)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        cmd.spawn()
-    }
+    let mut cmd = tokio::process::Command::from(std_cmd);
+    cmd.kill_on_drop(true);
+    cmd.spawn()
 }
 
 fn kill_process_group(pid: Option<u32>) {
-    #[cfg(unix)]
     if let Some(pid) = pid {
         unsafe {
+            // SAFETY: killpg 只投递信号；组由 `spawn` 的 setpgid(0,0) 建立。
             libc::killpg(pid as libc::pid_t, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 /// 在验证 future 被取消/drop 时清理整个进程组。

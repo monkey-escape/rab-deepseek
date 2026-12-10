@@ -852,6 +852,8 @@ fn with_flock_lock<R>(
     exclusive: bool,
     f: impl FnOnce() -> anyhow::Result<R>,
 ) -> anyhow::Result<R> {
+    use std::os::unix::io::AsRawFd;
+
     let lock_path = path.with_extension("json.lock");
     let _lock_file = std::fs::OpenOptions::new()
         .create(true)
@@ -861,28 +863,20 @@ fn with_flock_lock<R>(
         .open(&lock_path)
         .with_context(|| format!("Failed to open lock file {}", lock_path.display()))?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let op = if exclusive {
-            libc::LOCK_EX
-        } else {
-            libc::LOCK_SH
-        };
-        if unsafe { libc::flock(_lock_file.as_raw_fd(), op) } != 0 {
-            let err = std::io::Error::last_os_error();
-            anyhow::bail!("Failed to lock {}: {}", lock_path.display(), err);
-        }
+    let op = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    if unsafe { libc::flock(_lock_file.as_raw_fd(), op) } != 0 {
+        let err = std::io::Error::last_os_error();
+        anyhow::bail!("Failed to lock {}: {}", lock_path.display(), err);
     }
 
     let result = f();
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            libc::flock(_lock_file.as_raw_fd(), libc::LOCK_UN);
-        }
+    unsafe {
+        libc::flock(_lock_file.as_raw_fd(), libc::LOCK_UN);
     }
 
     result
@@ -1491,7 +1485,6 @@ mod tests {
         let lock_path = path.with_extension("json.lock");
         assert!(lock_path.exists(), "Lock file should exist after write");
 
-        #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
             let lock_file = std::fs::OpenOptions::new()

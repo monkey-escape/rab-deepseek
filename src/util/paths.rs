@@ -1,7 +1,7 @@
 //! Centralized path utilities for rab.
 //!
-//! Provides safe path handling across platforms, including:
-//! - Canonicalization with Windows `\\?\` prefix stripping
+//! Provides safe path handling on Linux and macOS:
+//! - Canonicalization with a raw-path fallback
 //! - Path resolution (relative/absolute, `~` expansion)
 //! - Display formatting (relative to cwd or home)
 //!
@@ -9,18 +9,12 @@
 
 use std::path::{Path, PathBuf};
 
-/// Canonicalize a path, stripping the Windows `\\?\` verbatim prefix if present.
-///
-/// On Windows, `std::fs::canonicalize` returns paths prefixed with `\\?\` (the
-/// extended-length path prefix). This is technically correct but makes paths
-/// harder to read and breaks string-based prefix matching (e.g., for relative
-/// path display). This wrapper strips that prefix so paths remain portable.
+/// Canonicalize a path.
 ///
 /// Falls back to the raw path if canonicalization fails (e.g. the target does
 /// not exist yet), matching pi's `canonicalizePath` behaviour.
 pub fn canonicalize(path: &Path) -> PathBuf {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    strip_windows_verbatim(&canon)
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Resolve a path (relative or absolute) against a working directory.
@@ -61,11 +55,10 @@ pub fn resolve_and_canonicalize(path: &str, cwd: &Path) -> PathBuf {
     canonicalize(&resolve_path(path, cwd))
 }
 
-/// Convert a `Path` to a `String`, stripping the Windows `\\?\` prefix.
+/// Convert a `Path` to a `String`.
 /// Falls back to an empty string on non-UTF-8 paths.
 pub fn path_to_string(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    strip_verbatim_prefix(s.as_ref()).to_string()
+    path.to_string_lossy().to_string()
 }
 
 /// Format a path for human-readable display, relative to cwd or home.
@@ -127,48 +120,12 @@ pub fn format_for_display_with_home(path: &Path, cwd: &Path, home: &str) -> Stri
 
 // ── Internal helpers ─────────────────────────────────────────────
 
-/// Strip the Windows `\\?\` verbatim prefix from a path.
-#[inline]
-fn strip_windows_verbatim(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    PathBuf::from(strip_verbatim_prefix(s.as_ref()))
-}
-
-/// Strip `\\?\` prefix from a string path on Windows; no-op elsewhere.
-fn strip_verbatim_prefix(s: &str) -> &str {
-    #[cfg(windows)]
-    {
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return rest;
-        }
-    }
-    s
-}
-
-/// Strip a prefix from a path string, ensuring we don't leave a bare `\\`
-/// or mismatch on case (Windows is case-insensitive).
+/// Strip a prefix from a path string.
+///
+/// Both Linux and macOS are case-sensitive and separator-based, so a plain
+/// `strip_prefix` is enough; no platform branching is needed.
 fn strip_prefix_str<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
-    #[cfg(windows)]
-    {
-        // Case-insensitive comparison on Windows
-        if path.len() < prefix.len() {
-            return None;
-        }
-        let path_prefix = &path[..prefix.len()];
-        if !path_prefix.eq_ignore_ascii_case(prefix) {
-            return None;
-        }
-        // Also strip a leading separator if present
-        let rest = &path[prefix.len()..];
-        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
-            return Some(rest);
-        }
-        None
-    }
-    #[cfg(not(windows))]
-    {
-        path.strip_prefix(prefix)
-    }
+    path.strip_prefix(prefix)
 }
 
 #[cfg(test)]
@@ -216,14 +173,6 @@ mod tests {
     fn test_shorten_path_no_match() {
         let result = shorten_path("/tmp/foo");
         assert_eq!(result, "/tmp/foo");
-    }
-
-    #[test]
-    fn test_strip_verbatim_prefix_normal() {
-        // On non-Windows, this is a no-op
-        let path = Path::new("/foo/bar");
-        let result = strip_windows_verbatim(path);
-        assert_eq!(result, Path::new("/foo/bar"));
     }
 
     #[test]

@@ -146,17 +146,12 @@ fn format_cwd(cwd: &Path) -> String {
     )
 }
 
-#[cfg(unix)]
+/// 目录可写性：检查权限位（Linux 与 macOS 都是 POSIX，无需分平台）。
 fn is_writable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
         .map(|m| m.permissions().mode() & 0o222 != 0)
         .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_writable(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok()
 }
 
 fn describe_shell() -> String {

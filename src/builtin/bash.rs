@@ -109,23 +109,20 @@ pub(crate) fn resolve_shell(shell_path: Option<&str>) -> ShellConfig {
         };
     }
 
-    // Try `which zsh`
-    #[cfg(unix)]
+    // Resolve `zsh` on PATH
+    if let Ok(output) = std::process::Command::new("which")
+        .arg("zsh")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        && output.status.success()
     {
-        if let Ok(output) = std::process::Command::new("which")
-            .arg("zsh")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()
-            && output.status.success()
-        {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() && std::path::Path::new(&path).exists() {
-                return ShellConfig {
-                    shell: path,
-                    args: vec!["-c".to_string()],
-                };
-            }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !path.is_empty() && std::path::Path::new(&path).exists() {
+            return ShellConfig {
+                shell: path,
+                args: vec!["-c".to_string()],
+            };
         }
     }
 
@@ -142,7 +139,6 @@ pub(crate) fn resolve_shell(shell_path: Option<&str>) -> ShellConfig {
 ///
 /// 直接调 `killpg` 而不是外部 `kill -- -PID`：macOS 自带的是 BSD `kill`，
 /// 不保证接受 GNU 风格的 `--` 分隔符。
-#[cfg(unix)]
 pub(crate) fn kill_process_group(pid: u32) {
     if pid > 0 && pid <= i32::MAX as u32 {
         unsafe {
@@ -153,48 +149,29 @@ pub(crate) fn kill_process_group(pid: u32) {
     }
 }
 
-#[cfg(not(unix))]
-pub(crate) fn kill_process_group(pid: u32) {
-    let _ = pid;
-}
-
 /// Spawn a bash command with process group setup for clean cancellation.
 pub(crate) fn spawn_bash_command(
     command: &str,
     cwd: &std::path::Path,
     shell_path: Option<&str>,
 ) -> std::io::Result<tokio::process::Child> {
-    let shell_cfg = resolve_shell(shell_path);
+    use std::os::unix::process::CommandExt;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let mut std_cmd = std::process::Command::new(&shell_cfg.shell);
-        std_cmd.args(&shell_cfg.args).arg(command).current_dir(cwd);
-        unsafe {
-            std_cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
-        let mut tokio_cmd = tokio::process::Command::from(std_cmd);
-        tokio_cmd
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
+    let shell_cfg = resolve_shell(shell_path);
+    let mut std_cmd = std::process::Command::new(&shell_cfg.shell);
+    std_cmd.args(&shell_cfg.args).arg(command).current_dir(cwd);
+    unsafe {
+        std_cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
     }
-    #[cfg(not(unix))]
-    {
-        tokio::process::Command::new(&shell_cfg.shell)
-            .args(&shell_cfg.args)
-            .arg(command)
-            .current_dir(cwd)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-    }
+    let mut tokio_cmd = tokio::process::Command::from(std_cmd);
+    tokio_cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
 }
 
 /// Sanitize binary output for display/storage (matching pi's sanitizeBinaryOutput + stripAnsi).

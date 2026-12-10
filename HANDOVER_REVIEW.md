@@ -931,11 +931,15 @@
   方案：改用 `printf | tr '[:upper:]' '[:lower:]'`，保持 bash 3.2 兼容。
   已解决（2026-12-10）：`scripts/live-smoke.sh`；`AGENTS.md` 开发循环补充「脚本需兼容 bash 3.2，避免 `${var,,}`/`mapfile`/关联数组」。
 
-### P3（测试假设）
+### P3（测试假设 / 死代码）
 
 - [x] **P3-115** `test_resolve_and_canonicalize_relative` 硬编码 `/tmp`，而 macOS 的 `/tmp` 是指向 `/private/tmp` 的符号链接，`canonicalize` 后得到 `/private/tmp`，断言必然失败——macOS 上 `cargo test` 唯一的失败项。
   方案：改用 `tempfile` 创建真实目录，比较 canonical 后的结果，不再依赖平台路径布局。
   已解决（2026-12-10）：`src/util/paths.rs`。
+- [x] **P3-116** 12 处 `#[cfg(windows)]` / `#[cfg(not(unix))]` 死分支（`paths.rs` 的 `\\?\` verbatim 前缀、`markdown.rs` 的 `WT_SESSION`、`bash.rs`/`goal_runner.rs`/`clipboard_image.rs`/`doctor.rs` 的非 unix 回退）。Linux 与 macOS 都是 unix，这些分支永不编译，只增加阅读成本并让人误以为还支持 Windows。
+  方案：全部删除，平台假设直接由代码表达；顺带把永远为真的 `#[cfg(unix)]` 也去掉，并把 `run_bounded` 的 `Option<i32>` fd 参数简化为 `i32`。
+  已解决（2026-12-10）：删除后 `rg 'cfg\(windows\)|cfg\(not\(unix\)\)|cfg\(unix\)'` 在 `src`/`tui/src` 下为 0 命中；同时删除只验证 Windows 行为的 `test_strip_verbatim_prefix_normal`（lib 834 → 833）。
+
 ### macOS 实测结果（验证清单）
 
 - `cargo fmt --all --check` / `check` / `clippy`：全部通过，零告警。
@@ -945,3 +949,10 @@
 - **图片粘贴**：纯文本剪贴板 → 提示含「没有可用的图片」与「TIFF」；`screencapture -c` 后再 `/image paste` → 「已从剪贴板附加图片（1）」且 `/image` 能列出临时路径。另单独实测 osascript 的 PNG 提取与 `sips` 的 TIFF→PNG 转换均成功。
 - **进程组清理**：mock 工具调用起 3 个 `sleep`（`pgid == leader pid`，证实 `pre_exec setpgid(0,0)` 生效）→ Esc 取消 → 残留 0。另有独立探针直接验证 `killpg` 整组清理。
 - Linux 侧未在本机复测：`libc::poll` 是标准 POSIX，且 `clipboard_image.rs` 原本就在用它，行为不变。
+
+### P3（既有 flaky，本轮未修）
+
+- [ ] **P3-117** `tests/print_mode_goal.rs::print_ignores_checkpoints_and_feeds_verification_output` 在机器高负载下偶发失败：`requests[1]` 里缺少验证命令的 `GOAL_NEEDLE` 输出（第 2 轮 prompt 退化成「（无输出）」）。
+  根因：`goal_runner::run_verification` 在 `child.wait()` 返回后调用 `ReaderTask::finish()`，只用 `READER_GRACE = 500ms` 等待读取任务收尾；CPU 被占满时 pump 任务可能拿不到调度，宽限期超时被 `abort`，缓冲区还没被读入就返回，验证输出丢失。生产侧同样存在这个窗口（验证输出被静默丢弃），只是很难触发。
+  与本次 macOS 移植无关的证据：在 HEAD（仅把 `ppoll` 换成 `poll` 以便编译）与本次改动版上，各用 4×`yes` 制造 CPU 压力跑 40 次，均 0 失败；无负载时全量 `cargo test --workspace` 连续 3 次干净。单次复现只出现在早期一次加压跑中（第 12 次）。
+  方案（未实施，需单独决策）：把「等读取任务」与「后代仍持有管道」两件事分开——先无超时地等待读取任务把可读数据读完（EOF 由子进程退出保证），只在确实有后代持有管道时才启用宽限期；或提高宽限期并给 `abort` 路径补一次 `try_read` 收尾。因涉及验证输出的行为语义，留待单独一轮处理。

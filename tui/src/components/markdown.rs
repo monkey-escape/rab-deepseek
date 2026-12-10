@@ -148,13 +148,6 @@ pub fn hyperlinks_supported() -> bool {
     {
         return true;
     }
-    #[cfg(windows)]
-    {
-        if let Ok(prog) = std::env::var("WT_SESSION") {
-            let _ = prog;
-            return true;
-        }
-    }
     false
 }
 
