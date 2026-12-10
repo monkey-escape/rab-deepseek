@@ -101,6 +101,7 @@ pub fn format_report(cwd: &Path) -> String {
 
     // ── 剪贴板 ──
     lines.push(row("剪贴板", describe_clipboard(&remote)));
+    lines.push(row("图片粘贴", describe_clipboard_image()));
 
     // ── 本地化 / 宽度 ──
     let locale = env_nonempty("LC_ALL")
@@ -166,24 +167,14 @@ fn describe_shell() -> String {
 }
 
 fn describe_clipboard(remote: &Option<String>) -> String {
-    let mut routes: Vec<String> = Vec::new();
-    if which("wl-copy").is_some() {
-        routes.push("wl-copy".to_string());
-    }
-    if which("xclip").is_some() {
-        routes.push("xclip".to_string());
-    }
-    if which("xsel").is_some() {
-        routes.push("xsel".to_string());
-    }
-    if which("termux-clipboard-set").is_some() {
-        routes.push("termux".to_string());
-    }
+    // 与 `util::clipboard::copy_to_clipboard` 共用同一张路由表，
+    // 所以「报告的工具」= 「实际会尝试的工具」和顺序。
+    let routes = crate::util::clipboard::available_copy_tools();
     if routes.is_empty() {
         if remote.is_some() {
             "✓ 无本地工具，使用 OSC 52（SSH/mosh 回退）".to_string()
         } else {
-            "! 未找到 wl-copy/xclip/xsel，复制依赖 OSC 52（部分终端不支持）".to_string()
+            "! 未找到 pbcopy/wl-copy/xclip/xsel，复制依赖 OSC 52（部分终端不支持）".to_string()
         }
     } else {
         let mut out = format!("✓ {}", routes.join(" / "));
@@ -191,6 +182,17 @@ fn describe_clipboard(remote: &Option<String>) -> String {
             out.push_str("；远程会话同时保留 OSC 52 回退");
         }
         out
+    }
+}
+
+/// 报告 `/image paste` 可用的剪贴板图片读取工具（与真实选路共用同一套判断）。
+fn describe_clipboard_image() -> String {
+    let routes = crate::util::clipboard_image::available_paste_tools();
+    if routes.is_empty() {
+        "! 未找到 pngpaste/osascript/wl-paste/xclip，/image paste 不可用（可用 /image <路径>）"
+            .to_string()
+    } else {
+        format!("✓ {}", routes.join(" / "))
     }
 }
 
@@ -272,7 +274,15 @@ mod tests {
     #[test]
     fn report_contains_core_rows() {
         let report = format_report(Path::new("."));
-        for label in ["版本", "TERM", "真彩色", "剪贴板", "Locale", "CJK 宽度"] {
+        for label in [
+            "版本",
+            "TERM",
+            "真彩色",
+            "剪贴板",
+            "图片粘贴",
+            "Locale",
+            "CJK 宽度",
+        ] {
             assert!(report.contains(label), "missing {label} in:\n{report}");
         }
     }
