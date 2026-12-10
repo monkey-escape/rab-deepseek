@@ -1,4 +1,4 @@
-//! 从 Linux 剪贴板读取图片（Wayland `wl-paste` / X11 `xclip`）。
+//! 从系统剪贴板读取图片（macOS `pngpaste`/`osascript`，Linux `wl-paste`/`xclip`）。
 //!
 //! 终端无法可靠地把“粘贴图片”作为按键事件传给程序，因此这里采用显式
 //! `/image paste` 命令：调用系统剪贴板工具取出字节，写成临时文件，再复用
@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -65,38 +65,304 @@ impl Drop for TempImageFile {
 
 /// 从剪贴板读取第一张受支持图片。
 ///
-/// 优先尝试 `wl-paste`（Wayland），失败且存在 `xclip` 时回退到 X11；
-/// 错误信息面向用户（中文、可操作）。
+/// 按平台优先级逐个尝试可用工具（macOS：`pngpaste` → 系统 `osascript`；
+/// Linux：`wl-paste`(Wayland) → `xclip`(X11)），失败原因合并成一条面向用户的
+/// 中文错误。
 pub fn read_clipboard_image() -> Result<ClipboardImage, String> {
-    let has_wayland = command_exists("wl-paste");
-    let has_x11 = command_exists("xclip");
-    if has_wayland {
-        match read_wayland() {
+    let routes = current_paste_routes();
+    if routes.is_empty() {
+        return Err(no_tool_message(std::env::consts::OS));
+    }
+    let mut errors: Vec<String> = Vec::new();
+    for route in routes {
+        match route.run() {
             Ok(image) => return Ok(image),
-            Err(wayland_error) if has_x11 => {
-                return read_x11().map_err(|x11_error| format!("{wayland_error}；{x11_error}"));
-            }
-            Err(error) => return Err(error),
+            Err(error) => errors.push(error),
         }
     }
-    if has_x11 {
-        return read_x11();
+    Err(errors.join("；"))
+}
+
+/// 当前平台上真实会被尝试的读取路径（`/doctor` 也用同一套判断，避免漂移）。
+fn current_paste_routes() -> Vec<PasteRoute> {
+    paste_routes(
+        std::env::consts::OS,
+        command_exists("pngpaste"),
+        command_exists("osascript"),
+        command_exists("wl-paste"),
+        command_exists("xclip"),
+    )
+}
+
+/// 当前平台候选工具的展示名，供 `/doctor` 报告。
+pub fn available_paste_tools() -> Vec<&'static str> {
+    current_paste_routes()
+        .into_iter()
+        .map(PasteRoute::label)
+        .collect()
+}
+
+/// 一条可用的剪贴板读取路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasteRoute {
+    /// macOS：`pngpaste <file>`（需 `brew install pngpaste`）。
+    Pngpaste,
+    /// macOS：系统自带 `osascript` 把剪贴板数据写成文件。
+    MacOsascript,
+    /// Linux Wayland：`wl-paste`。
+    Wayland,
+    /// Linux X11：`xclip`。
+    X11,
+}
+
+impl PasteRoute {
+    fn run(self) -> Result<ClipboardImage, String> {
+        match self {
+            PasteRoute::Pngpaste => read_pngpaste(),
+            PasteRoute::MacOsascript => read_macos_osascript(),
+            PasteRoute::Wayland => read_wayland(),
+            PasteRoute::X11 => read_x11(),
+        }
     }
-    Err("未找到剪贴板工具：请安装 wl-paste（Wayland）或 xclip（X11）。".to_string())
+
+    fn label(self) -> &'static str {
+        match self {
+            PasteRoute::Pngpaste => "pngpaste",
+            PasteRoute::MacOsascript => "osascript",
+            PasteRoute::Wayland => "wl-paste",
+            PasteRoute::X11 => "xclip",
+        }
+    }
+}
+
+/// 按平台挑选候选读取路径（纯函数，便于在任意平台上测试顺序）。
+///
+/// 平台优先：macOS 上即使装了 X11 工具也先走系统路径；反之亦然。
+fn paste_routes(
+    os: &str,
+    has_pngpaste: bool,
+    has_osascript: bool,
+    has_wl_paste: bool,
+    has_xclip: bool,
+) -> Vec<PasteRoute> {
+    let mut routes = Vec::new();
+    if os == "macos" {
+        if has_pngpaste {
+            routes.push(PasteRoute::Pngpaste);
+        }
+        if has_osascript {
+            routes.push(PasteRoute::MacOsascript);
+        }
+    } else {
+        if has_wl_paste {
+            routes.push(PasteRoute::Wayland);
+        }
+        if has_xclip {
+            routes.push(PasteRoute::X11);
+        }
+    }
+    routes
+}
+
+/// 没有任何可用工具时的可操作提示。
+fn no_tool_message(os: &str) -> String {
+    if os == "macos" {
+        "未找到剪贴板工具：请安装 pngpaste（brew install pngpaste），并确认系统自带 /usr/bin/osascript 可用；也可用 /image <路径> 直接附加图片。"
+            .to_string()
+    } else {
+        "未找到剪贴板工具：请安装 wl-paste（Wayland）或 xclip（X11）；也可用 /image <路径> 直接附加图片。"
+            .to_string()
+    }
+}
+
+/// macOS：`pngpaste <file>` 一步把剪贴板 PNG 写成文件。
+fn read_pngpaste() -> Result<ClipboardImage, String> {
+    let dir = temp_clipboard_dir()?;
+    let path = dir.path().join("clipboard.png");
+    let path_str = path.to_string_lossy().to_string();
+    let output = run_bounded(
+        "pngpaste",
+        &[path_str.as_str()],
+        MAX_METADATA_BYTES,
+        COMMAND_TIMEOUT,
+    )?;
+    if !output.status.success() {
+        return Err(failure_message("pngpaste", &output.stderr));
+    }
+    read_temp_image(&path, "image/png")
+}
+
+/// macOS：用系统自带 `osascript` 取剪贴板位图。
+///
+/// 依次尝试 PNG → JPEG → TIFF（macOS 剪贴板最常见的三种位图类型）；
+/// TIFF 交给系统自带 `sips` 转成 PNG，因为附件管线只接受
+/// PNG/JPEG/GIF/WebP。单步失败只记录错误并继续尝试下一个类型，与 Linux
+/// 路线「某条工具失败仍继续」的语义一致；全部失败时聚合错误返回。
+fn read_macos_osascript() -> Result<ClipboardImage, String> {
+    let dir = temp_clipboard_dir()?;
+    let mut errors: Vec<String> = Vec::new();
+
+    for (class, file, mime) in [
+        ("PNGf", "clipboard.png", "image/png"),
+        ("JPEG", "clipboard.jpg", "image/jpeg"),
+    ] {
+        let path = dir.path().join(file);
+        match copy_clipboard_class_to_file(class, &path) {
+            Ok(true) => return read_temp_image(&path, mime),
+            Ok(false) => {}
+            Err(error) => errors.push(error),
+        }
+    }
+
+    let tiff_path = dir.path().join("clipboard.tiff");
+    match copy_clipboard_class_to_file("TIFF", &tiff_path) {
+        Ok(true) => {
+            let png_path = dir.path().join("clipboard.png");
+            convert_tiff_to_png(&tiff_path, &png_path)?;
+            return read_temp_image(&png_path, "image/png");
+        }
+        Ok(false) => {}
+        Err(error) => errors.push(error),
+    }
+
+    Err(join_or_no_image(errors))
+}
+
+/// 用系统自带 `sips` 把 TIFF 转成 PNG（附件管线不接受 TIFF）。
+fn convert_tiff_to_png(tiff: &Path, png: &Path) -> Result<(), String> {
+    let tiff = tiff.to_string_lossy().to_string();
+    let png = png.to_string_lossy().to_string();
+    let output = run_bounded(
+        "sips",
+        &["-s", "format", "png", tiff.as_str(), "--out", png.as_str()],
+        MAX_METADATA_BYTES,
+        COMMAND_TIMEOUT,
+    )?;
+    if !output.status.success() {
+        return Err(failure_message("sips", &output.stderr));
+    }
+    Ok(())
+}
+
+/// 把各条路由的错误合成一条中文错误；没有任何错误时说明“剪贴板里没图”。
+fn join_or_no_image(errors: Vec<String>) -> String {
+    if errors.is_empty() {
+        no_image_message(std::env::consts::OS)
+    } else {
+        errors.join("；")
+    }
+}
+
+/// 「剪贴板里没有图片」的提示，按平台列出实际支持的格式。
+fn no_image_message(os: &str) -> String {
+    if os == "macos" {
+        "剪贴板中没有可用的图片（macOS 剪贴板支持 PNG/JPEG，TIFF 会自动转成 PNG）。".to_string()
+    } else {
+        "剪贴板中没有可用的图片（支持 PNG/JPEG/GIF/WebP）。".to_string()
+    }
+}
+
+/// 脚本回报「剪贴板里没有该类型」的标记；与真正的失败区分开。
+const APPLESCRIPT_NO_IMAGE: &str = "rab-clipboard-no-image";
+/// 脚本回报「已写出文件」的标记。
+const APPLESCRIPT_OK: &str = "rab-clipboard-ok";
+
+/// 用 osascript 把剪贴板里指定类型的原始字节写成文件。
+///
+/// 返回 `Ok(true)` 表示写成功，`Ok(false)` 表示剪贴板里没有该类型；
+/// osascript 缺失或脚本报错返回 `Err`。
+fn copy_clipboard_class_to_file(class: &str, path: &Path) -> Result<bool, String> {
+    let script = applescript_args(class, path);
+    let args: Vec<&str> = script.iter().map(String::as_str).collect();
+    let output = run_bounded("osascript", &args, MAX_METADATA_BYTES, COMMAND_TIMEOUT)?;
+    if !output.status.success() {
+        return Err(failure_message("osascript", &output.stderr));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match stdout.trim() {
+        APPLESCRIPT_OK => Ok(true),
+        APPLESCRIPT_NO_IMAGE => Ok(false),
+        other => Err(format!("osascript 返回了未预期的结果：{other}")),
+    }
+}
+
+/// 生成 `osascript` 参数：每行脚本一个 `-e`，避免多行字符串在参数里被误解。
+///
+/// 脚本主体保持 ASCII（四字符类名 `«class PNGf»` 除外，AppleScript 无 ASCII 写法），
+/// 用户可见的中文错误由 Rust 侧拼装，避免编码差异。
+fn applescript_args(class: &str, path: &Path) -> Vec<String> {
+    let path = applescript_escape(&path.to_string_lossy());
+    let lines = [
+        "try".to_string(),
+        format!("    set theData to (the clipboard as «class {class}»)"),
+        "on error".to_string(),
+        format!("    return \"{APPLESCRIPT_NO_IMAGE}\""),
+        "end try".to_string(),
+        "try".to_string(),
+        format!("    set outFile to open for access (POSIX file \"{path}\") with write permission"),
+        "    set eof outFile to 0".to_string(),
+        "    write theData to outFile".to_string(),
+        "    close access outFile".to_string(),
+        "on error errMsg number errNum".to_string(),
+        "    try".to_string(),
+        "        close access outFile".to_string(),
+        "    end try".to_string(),
+        "    error \"rab could not write clipboard temp file: \" & errMsg number errNum"
+            .to_string(),
+        "end try".to_string(),
+        format!("return \"{APPLESCRIPT_OK}\""),
+    ];
+    let mut args = Vec::with_capacity(lines.len() * 2);
+    for line in lines {
+        args.push("-e".to_string());
+        args.push(line);
+    }
+    args
+}
+
+/// AppleScript 字符串字面量转义（临时路径里可能出现引号或反斜杠）。
+fn applescript_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// 剪贴板中转用的临时目录（随机名、0700，随 `TempDir` drop 删除）。
+fn temp_clipboard_dir() -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix("rab-clipboard-")
+        .tempdir()
+        .map_err(|err| format!("创建剪贴板临时目录失败：{err}"))
+}
+
+/// 读回工具写出的图片文件，套用与其它路径相同的字节上限。
+fn read_temp_image(path: &Path, mime: &'static str) -> Result<ClipboardImage, String> {
+    let bytes = std::fs::read(path).map_err(|err| format!("读取剪贴板临时文件失败：{err}"))?;
+    if bytes.is_empty() {
+        return Err("剪贴板图片为空。".to_string());
+    }
+    if bytes.len() > MAX_RAW_BYTES {
+        return Err("剪贴板图片过大（上限 32 MB）。".to_string());
+    }
+    Ok(ClipboardImage { bytes, mime })
 }
 
 fn read_wayland() -> Result<ClipboardImage, String> {
     let types = run_text("wl-paste", &["--list-types"])?;
-    let mime = pick_image_mime(&types)
-        .ok_or_else(|| "剪贴板中没有可用的图片（支持 PNG/JPEG/GIF/WebP）。".to_string())?;
+    let mime = pick_image_mime(&types).ok_or_else(|| no_image_message(std::env::consts::OS))?;
     let bytes = run_bytes("wl-paste", &["--no-newline", "--type", mime])?;
     Ok(ClipboardImage { bytes, mime })
 }
 
 fn read_x11() -> Result<ClipboardImage, String> {
     let targets = run_text("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"])?;
-    let mime = pick_image_mime(&targets)
-        .ok_or_else(|| "剪贴板中没有可用的图片（支持 PNG/JPEG/GIF/WebP）。".to_string())?;
+    let mime = pick_image_mime(&targets).ok_or_else(|| no_image_message(std::env::consts::OS))?;
     let bytes = run_bytes("xclip", &["-selection", "clipboard", "-t", mime, "-o"])?;
     Ok(ClipboardImage { bytes, mime })
 }
@@ -448,6 +714,84 @@ fn set_nonblocking(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_routes_prefers_macos_tools_on_macos() {
+        assert_eq!(
+            paste_routes("macos", true, true, true, true),
+            vec![PasteRoute::Pngpaste, PasteRoute::MacOsascript]
+        );
+        assert_eq!(
+            paste_routes("macos", false, true, false, false),
+            vec![PasteRoute::MacOsascript]
+        );
+    }
+
+    #[test]
+    fn paste_routes_uses_linux_tools_elsewhere() {
+        assert_eq!(
+            paste_routes("linux", true, true, true, true),
+            vec![PasteRoute::Wayland, PasteRoute::X11]
+        );
+        assert_eq!(
+            paste_routes("linux", false, false, false, false),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn no_tool_message_points_at_platform_tools() {
+        assert!(no_tool_message("macos").contains("pngpaste"));
+        assert!(no_tool_message("linux").contains("wl-paste"));
+        assert!(no_tool_message("linux").contains("/image <路径>"));
+    }
+
+    #[test]
+    fn no_image_message_names_platform_formats() {
+        assert!(no_image_message("macos").contains("TIFF"));
+        assert!(!no_image_message("macos").contains("WebP"));
+        assert!(no_image_message("linux").contains("WebP"));
+        assert!(!no_image_message("linux").contains("TIFF"));
+    }
+
+    #[test]
+    fn join_or_no_image_reports_aggregated_errors_first() {
+        assert!(join_or_no_image(Vec::new()).contains("没有可用的图片"));
+        assert_eq!(
+            join_or_no_image(vec!["a 失败".to_string(), "b 失败".to_string()]),
+            "a 失败；b 失败"
+        );
+    }
+
+    #[test]
+    fn applescript_args_write_requested_class_to_escaped_path() {
+        let args = applescript_args("PNGf", Path::new("/tmp/ra\"b\\c.png"));
+        assert!(args.chunks(2).all(|pair| pair[0] == "-e"), "{args:?}");
+        let script = args
+            .chunks(2)
+            .map(|pair| pair[1].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(script.contains("«class PNGf»"), "{script}");
+        assert!(
+            script.contains(r#"POSIX file "/tmp/ra\"b\\c.png""#),
+            "路径必须按 AppleScript 字符串字面量转义：{script}"
+        );
+        assert!(script.contains(APPLESCRIPT_OK), "{script}");
+        assert!(script.contains(APPLESCRIPT_NO_IMAGE), "{script}");
+    }
+
+    #[test]
+    fn read_temp_image_rejects_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.png");
+        std::fs::write(&path, b"").unwrap();
+        let error = match read_temp_image(&path, "image/png") {
+            Ok(_) => panic!("空图片必须报错"),
+            Err(error) => error,
+        };
+        assert!(error.contains("为空"), "{error}");
+    }
 
     #[test]
     fn prefers_png_regardless_of_list_order() {

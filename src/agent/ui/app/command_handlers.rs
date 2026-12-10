@@ -12,9 +12,9 @@ use yoagent::types::AgentTool;
 
 use super::App;
 use super::chat::chat_add;
-use super::chat::copy_to_clipboard;
 use super::chat::show_status;
 use crate::tui::components::Text;
+use crate::util::clipboard::copy_to_clipboard;
 
 /// Maximum images queued for one message.
 const MAX_PENDING_IMAGES: usize = crate::util::image::DEFAULT_MAX_IMAGES_PER_MESSAGE;
