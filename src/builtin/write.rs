@@ -84,7 +84,11 @@ pub(crate) struct DefaultWriteOperations;
 
 impl WriteOperations for DefaultWriteOperations {
     fn write_file(&self, absolute_path: &Path, content: &str) -> anyhow::Result<()> {
-        Ok(std::fs::write(absolute_path, content)?)
+        // 本地写入经过检查点，供 `/undo` 恢复；远程 operations 不走这里。
+        Ok(crate::builtin::checkpoint::write_tracked(
+            absolute_path,
+            content,
+        )?)
     }
     fn mkdir(&self, dir: &Path) -> anyhow::Result<()> {
         Ok(std::fs::create_dir_all(dir)?)

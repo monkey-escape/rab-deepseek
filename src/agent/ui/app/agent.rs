@@ -327,6 +327,19 @@ pub fn build_fresh_agent(
 /// Reuses the existing agent across turns (single-agent model) so that
 /// steer/follow-up queues and in-flight tool state survive across turns.
 /// If no agent exists yet (first turn), creates a fresh one.
+/// `/undo` 报告里用来指认回合的短标签：用户消息的首行，截到 40 个字符。
+fn turn_label(message: &str) -> String {
+    let first_line = message.lines().next().unwrap_or("").trim();
+    let mut label: String = first_line.chars().take(40).collect();
+    if first_line.chars().count() > 40 {
+        label.push('…');
+    }
+    if label.is_empty() {
+        label.push_str("（无文本）");
+    }
+    label
+}
+
 /// Messages are always synced from the session (error-filtered source) at
 /// the start of each turn to avoid leaking transient provider errors.
 pub async fn start_agent_loop(
@@ -368,6 +381,8 @@ pub async fn start_agent_loop(
             app.overflow_recoveries = 0;
             app.recovery = crate::agent::recovery::RecoveryState::default();
             app.coding_state.reset();
+            // goal 的每一轮都是独立的回滚点。
+            crate::builtin::checkpoint::begin_turn(turn_label(&message));
         }
         TurnStartKind::OverflowRetry => {
             app.overflow_retry_submission = false;
@@ -381,6 +396,7 @@ pub async fn start_agent_loop(
             if !recovery_submission {
                 app.recovery = crate::agent::recovery::RecoveryState::default();
                 app.coding_state.reset();
+                crate::builtin::checkpoint::begin_turn(turn_label(&message));
             }
         }
     }

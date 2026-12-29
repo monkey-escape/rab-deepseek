@@ -134,6 +134,109 @@ fn handle_image_command(app: &mut App, args: &str) {
 /// For commands that need TUI access (overlays), the result is stored in
 /// `pending_command_result` and consumed in the main loop where TUI is available.
 /// Simple results (Info, Quit, etc.) are handled immediately.
+/// `/undo [--dry-run] [--force]`：把上一回合 `write` / `edit` 改过的文件恢复原状。
+///
+/// 只动磁盘文件，不改会话历史（前缀缓存保持 append-only）。模型上下文里仍留着
+/// 这些改动的记录，所以成功撤销后排入一条可见的用户消息，随下一回合发给模型。
+fn handle_undo_command(app: &mut App, args: &str) {
+    let mut force = false;
+    let mut dry_run = false;
+    for word in args.split_whitespace() {
+        match word {
+            "--force" | "-f" => force = true,
+            "--dry-run" | "-n" => dry_run = true,
+            _ => {
+                show_status(app, "用法：/undo [--dry-run] [--force]".to_string());
+                return;
+            }
+        }
+    }
+    if app.is_streaming {
+        show_status(
+            app,
+            "回合进行中无法撤销；请等待结束或先用 /stop 停止。".to_string(),
+        );
+        return;
+    }
+    let Some(report) = crate::builtin::checkpoint::undo_last(force, dry_run) else {
+        show_status(
+            app,
+            "没有可撤销的文件改动。只记录本次运行中 write/edit 工具的改动，bash 命令的改动不在其中。"
+                .to_string(),
+        );
+        return;
+    };
+    let cwd = app.cwd.clone();
+    if !dry_run {
+        let done = report.done_paths();
+        if !done.is_empty() {
+            let list = done
+                .iter()
+                .map(|path| format!("- {}", display_path(path, &cwd)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            app.saved_queued_msgs
+                .push(super::handlers::user_agent_message(&format!(
+                    "[rab 提示，非用户直接输入] 用户执行了 /undo：以下文件已恢复到上一回合修改之前的内容，\
+                     你此前对它们的修改已不存在。继续之前请以磁盘内容为准，需要时重新读取。\n{list}"
+                )));
+        }
+    }
+    show_status(app, format_undo_report(&report, &cwd, dry_run));
+}
+
+fn display_path(path: &std::path::Path, cwd: &std::path::Path) -> String {
+    path.strip_prefix(cwd).unwrap_or(path).display().to_string()
+}
+
+fn format_undo_report(
+    report: &crate::builtin::checkpoint::UndoReport,
+    cwd: &std::path::Path,
+    dry_run: bool,
+) -> String {
+    use crate::builtin::checkpoint::UndoOutcome;
+    let mut lines = vec![if dry_run {
+        format!("将撤销回合「{}」的文件改动（预览，未修改）：", report.label)
+    } else {
+        format!("已撤销回合「{}」的文件改动：", report.label)
+    }];
+    let mut conflicts = 0;
+    for (path, outcome) in &report.files {
+        let note = match outcome {
+            UndoOutcome::Restored => "恢复原内容".to_string(),
+            UndoOutcome::Removed => "删除（本回合新建）".to_string(),
+            UndoOutcome::Conflict => {
+                conflicts += 1;
+                "跳过：工具写入后又被改动".to_string()
+            }
+            UndoOutcome::TooLarge(size) => {
+                format!("跳过：原文件 {size} 字节，超过快照上限，未保存原内容")
+            }
+            UndoOutcome::Failed(err) => format!("失败：{err}"),
+        };
+        lines.push(format!("  {}：{note}", display_path(path, cwd)));
+    }
+    if conflicts > 0 {
+        lines.push(format!(
+            "{conflicts} 个文件在工具写入后又被改动，未覆盖；确认要丢弃这些改动时用 /undo --force。"
+        ));
+    }
+    if !dry_run {
+        if report.remaining_turns > 0 {
+            lines.push(format!(
+                "还可以继续 /undo {} 个回合。",
+                report.remaining_turns
+            ));
+        }
+        if !report.done_paths().is_empty() {
+            lines.push(
+                "bash 命令造成的改动不在撤销范围内；已排入一条提示，下一回合告知模型。".to_string(),
+            );
+        }
+    }
+    lines.join("\n")
+}
+
 pub fn handle_slash_command(app: &mut App, input: &str) {
     let (cmd_name, args) = match input.split_once(' ') {
         Some((cmd, rest)) => (cmd.trim_start_matches('/'), rest),
@@ -143,6 +246,12 @@ pub fn handle_slash_command(app: &mut App, input: &str) {
     // Built-in attachment command (not owned by an extension).
     if cmd_name == "image" {
         handle_image_command(app, args);
+        return;
+    }
+
+    // Built-in file checkpoint command (not owned by an extension).
+    if cmd_name == "undo" {
+        handle_undo_command(app, args);
         return;
     }
 

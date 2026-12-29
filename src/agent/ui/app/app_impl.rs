@@ -465,6 +465,15 @@ impl App {
             get_argument_completions: None,
         });
 
+        // Register the built-in /undo command (file checkpoints).
+        auto_commands.push(AutoSlashCommand {
+            name: "undo".to_string(),
+            description: Some("撤销上一回合 write/edit 对文件的改动".to_string()),
+            argument_hint: Some("[--dry-run] [--force]".to_string()),
+            argument_completions: None,
+            get_argument_completions: None,
+        });
+
         // Register /skill:name commands for autocomplete (pi-compatible)
         for skill in &config.skills {
             let cmd_name = format!("skill:{}", skill.name);
@@ -501,6 +510,12 @@ impl App {
         commands.push((
             "image".to_string(),
             "附加图片到下一轮消息：/image <path> | clear".to_string(),
+        ));
+
+        // Built-in /undo (not owned by an extension).
+        commands.push((
+            "undo".to_string(),
+            "撤销上一回合 write/edit 对文件的改动：/undo [--dry-run] [--force]".to_string(),
         ));
 
         // Add skill commands (pi-compatible: /skill:name is an implicit command)
@@ -863,6 +878,8 @@ impl App {
         self.stop_requested.store(false, Ordering::Relaxed);
         self.stationarity.reset();
         self.coding_state.reset();
+        // 检查点属于被替换掉的会话，不能跨会话撤销。
+        crate::builtin::checkpoint::clear();
         // goal 状态不跨会话：v1 只保留在当前会话的内存中。
         crate::agent::ui::app::goal::clear_goal(self);
     }

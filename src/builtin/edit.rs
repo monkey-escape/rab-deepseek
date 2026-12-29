@@ -33,7 +33,11 @@ impl EditOperations for DefaultEditOperations {
     }
 
     async fn write_file(&self, absolute_path: &Path, content: &str) -> anyhow::Result<()> {
-        Ok(std::fs::write(absolute_path, content)?)
+        // 本地写入经过检查点，供 `/undo` 恢复；远程 operations 不走这里。
+        Ok(crate::builtin::checkpoint::write_tracked(
+            absolute_path,
+            content,
+        )?)
     }
 
     async fn access(&self, absolute_path: &Path) -> anyhow::Result<()> {

@@ -1,4 +1,5 @@
 pub mod bash;
+pub mod checkpoint;
 pub mod commands;
 pub mod doctor;
 pub mod edit;
