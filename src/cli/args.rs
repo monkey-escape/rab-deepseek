@@ -306,7 +306,6 @@ pub fn print_help() {
 
 用法：
   rab [选项] [<消息>...]
-  rab generate-models
   rab sync-models [--provider <id>] [--path <file>] [--add-new] [--dry-run]
 
 选项：
@@ -357,7 +356,6 @@ pub fn print_help() {
   rab -i screenshot.png "这个报错什么意思？"
                                给打印模式提示附加图片
   rab --image a.png,b.png "对比这两张图"
-  rab generate-models           生成模型定义
   rab sync-models --provider deepseek --dry-run  预览线上元数据差异
 "#;
     print!("{help}");

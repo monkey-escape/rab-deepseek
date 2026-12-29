@@ -32,11 +32,6 @@ async fn main() -> anyhow::Result<()> {
 
     let raw_args: Vec<String> = std::env::args().collect();
 
-    // Subcommand: rab generate-models
-    if raw_args.get(1).map(|s| s.as_str()) == Some("generate-models") {
-        return rab::provider::generate_models::run_generate_models().await;
-    }
-
     // Subcommand: rab sync-models
     if raw_args.get(1).map(|s| s.as_str()) == Some("sync-models") {
         let mut opts = rab::provider::sync_models::SyncOptions::default();

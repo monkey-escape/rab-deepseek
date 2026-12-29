@@ -21,8 +21,7 @@ use serde_json::{Map, Value, json};
 
 use crate::util::tls;
 
-/// Relative path to the built-in catalog, checked against CWD
-/// (same convention as `generate-models`).
+/// Relative path to the built-in catalog, checked against CWD.
 const OUTPUT_PATH: &str = "src/provider/models.json";
 
 /// Thinking level names written into `thinkingLevelMap`, strongest first.
