@@ -73,7 +73,7 @@ UI 与上面这条链并列：`agent/ui/` 是 agent 专用界面，只通过 `tu
 | `src/settings.rs` | 1 / 1.9k | 全局 + 项目设置的解析与合并 |
 | `src/util/` | 7 / 2.2k | 剪贴板路由、图片处理、路径、TLS、截断 |
 | `tui/src/` | 31 / 1.5 万 | 组件框架、编辑器、Markdown、diff、图片、自动补全、按键与主题 |
-| `tests/` | 12 / 3.0k | print 模式契约、CLI 冒烟、压缩、认证、设置等集成测试 |
+| `tests/` | 14 / 3.7k | print 模式契约、CLI 冒烟、压缩、认证、设置等集成测试；`memory_gate_remote.rs` 经真实二进制验证远端门禁，`tui_pty.rs` 在伪终端里驱动 TUI |
 
 ## 一次用户回合的流动
 

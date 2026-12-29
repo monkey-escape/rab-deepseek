@@ -16,7 +16,7 @@
 ## 验证基线（最近一次）
 
 - 平台：macOS 26.7 / arm64（Apple clang 21、rustc 1.100.1）原生构建；Linux 侧由同一套可移植调用覆盖
-- Linux 原生复验（2026-12-30，第二十五轮）：Ubuntu 24.04 / aarch64、rustc 1.101.0。`fmt --check`、`check --workspace --all-targets --locked`、`clippy --workspace --all-targets --locked -- -D warnings`（零告警）、`test --workspace --locked` 全部通过：lib 854（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、memory_gate_remote 7、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，doctests rab_tui 1；`cargo deny check`（0.22.3）advisories / bans / licenses / sources 全部 ok；`bash scripts/check-eol.sh` 通过。
+- Linux 原生复验（2026-12-30，第二十五轮）：Ubuntu 24.04 / aarch64、rustc 1.101.0。`fmt --check`、`check --workspace --all-targets --locked`、`clippy --workspace --all-targets --locked -- -D warnings`（零告警）、`test --workspace --locked` 全部通过：lib 854（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、memory_gate_remote 7、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 23、tui_pty 1，doctests rab_tui 1；`cargo deny check`（0.22.3）advisories / bans / licenses / sources 全部 ok；`bash scripts/check-eol.sh` 通过。
 - GitHub CI 首次运行（2026-12-30，提交 `8b16957`，run 52613150967）：`check (ubuntu-latest)`、`check (macos-latest)`、`cargo-deny (advisories)`、`cargo-deny (bans licenses sources)` 四个 job 全部通过；macOS 一侧因此也跑过了行尾检查、`fmt`、`check`、`clippy -D warnings` 与全量测试。
 - 实况冒烟（2026-12-30，Linux，依赖升级后的二进制）：`RAB_LIVE=1 bash scripts/live-smoke.sh` 三项（基础对话、`web_fetch`、视觉输入）全部通过，确认升级后的 rustls / webpki 根证书对真实 DeepSeek 端点与外部 HTTPS 站点握手正常。
 - `cargo fmt --all --check`：通过（2026-12-10，第二十四轮修复后）
@@ -871,7 +871,9 @@
   已解决（2026-12-10；运行时从 settings 初始化并 clamp，菜单默认改为 0/5；live change 也同步 Editor）。
 - [x] **P3-102** 设置菜单只有 `thinking_level_values` 的单元测试，缺少“每个交互项都有 handler/runtime consumer”的契约测试；上述无消费者选项因此长期未被发现。
   已解决（2026-12-10；新增 `settings_menu_only_lists_wired_options`，固定菜单只包含已接线项；Menu 收缩后由该测试防止 dead item 回归）。
-- [ ] **P3-103** `Settings::merge` 中 `verbose` 使用 `project.verbose || global.verbose`，项目级 `verbose=false` 无法覆盖全局 true，与“项目设置优先”的合并约定不一致；该字段已从 `/settings` 隐藏，属于配置兼容遗留问题，未在本次扩大 schema 改动。
+- [x] **P3-103** `Settings::merge` 中 `verbose` 使用 `project.verbose || global.verbose`，项目级 `verbose=false` 无法覆盖全局 true，与“项目设置优先”的合并约定不一致；该字段已从 `/settings` 隐藏，属于配置兼容遗留问题，未在本次扩大 schema 改动。
+  方案：字段从 `bool` 改为 `Option<bool>`，区分“未设置”与显式 `false`，合并走与其它字段相同的 `merge_opt`（项目值存在即优先）。
+  已解决（2026-12-30）：`src/settings.rs`、`src/agent/ui/app/app_impl.rs`、`src/agent/ui/app/overlays.rs`。`tests/settings_tests.rs` 原有的 `verbose_true_in_either_wins` 把旧行为当作预期，改为 `project_verbose_overrides_global_in_both_directions`（双向覆盖）与 `verbose_falls_back_to_global_when_project_is_silent`。行为变化：全局 `verbose=true` 且项目显式写 `verbose=false` 的配置，此前生效为 true，现在为 false；序列化时显式的 `false` 会写出，未设置仍然省略。
 
 ---
 
@@ -1051,6 +1053,9 @@
 - [x] **P3-131** `rab generate-models` 子命令是上游遗留：从 models.dev 拉取 github-copilot、opencode 等多家 provider 的模型并改写 `src/provider/models.json`，与“内置目录只保留直连 `deepseek`”的定位矛盾，`rab --help` 里也仍然列着它。本 fork 维护目录的唯一方式是 `rab sync-models --provider deepseek`。
   已解决（2026-12-30）：删除 `src/provider/generate_models.rs`，移除 `src/main.rs` 的子命令分支与 `src/cli/args.rs` 帮助文本里的两处；`arch.md` 同步。删除后 `rab generate-models` 不再是子命令，会按普通提示词处理。
 
+- [x] **P3-132** TUI 没有任何端到端自动化测试：`tests/` 下只有 print 模式与 CLI 契约，TUI 的输入、斜杠命令分发与屏幕输出只能手工验证，`/undo` 这类只存在于 TUI 的功能没有回归保护。
+  已解决（2026-12-30）：新增 `tests/tui_pty.rs`。用 `libc::openpty` 开伪终端启动真实的 `rab` 二进制（隔离的 HOME，用户 `models.json` 把 `deepseek` 指向本机脚本化 SSE mock），像用户一样敲键盘，再检查磁盘、屏幕文本与发给模型的请求体。首个用例覆盖 `/undo` 全链路：`write` 工具改写文件、`--dry-run` 不改动、`/undo` 恢复、再次 `/undo` 提示无可撤销项、下一回合请求带撤销提示且原始用户消息仍在历史里、`/quit` 正常退出。所有等待都是“轮询条件 + 60 秒上限”，没有固定时长的 sleep 断言。稳定性：8 核机器空闲时连跑 15 次、10 路 `yes` 满载时连跑 12 次，均 0 失败，无残留进程。尚未在 macOS 上运行过，需由 CI 确认。
+
 ### 契约修正
 
 - [x] **P3-127** `/memory add` 的拒绝路径不符合 print 模式的失败契约：内容门禁拒绝、远端门禁不可用、非法 `--category`、`--expires 0`、key 含秘密等情况都以 `Ok(文本)` 返回，print 模式因此输出 `"ok":true`、`"error":null`、退出码 0，拒绝原因只出现在 `text` 里。对比 `/memory rm <不存在>` 是 `ok:false` + 非零退出（`tests/cli_smoke_tests.rs::local_command_failure_keeps_single_json_object`）。脚本调用 `rab --json '/memory add ...'` 无法判断写入是否成功。
@@ -1064,6 +1069,6 @@
   方案：`write` / `edit` 的本地写入统一经过 `builtin::checkpoint::write_tracked`，文件在一个用户回合里第一次被改之前把原内容记到内存；`/undo [--dry-run] [--force]` 恢复最近一个有改动的回合，并删除该回合新建的文件。回合边界与 `CodingTurnState` 的重置点一致（新用户回合、goal 每一轮）。工具写入后又被改动的文件按冲突跳过，`--force` 才覆盖。撤销只动磁盘，不改会话历史；成功后排入一条可见的用户消息，随下一回合告知模型。
   与最初方案的差异：检查点保存在内存而不是会话目录。原因是工具层拿不到会话目录、落盘会把工作区源码复制进 `~/.rab/sessions`，还要另写清理逻辑；代价是进程退出后无法撤销。这与 goal 状态、后台任务输出“仅内存”的既有做法一致。
   不覆盖：`bash` 命令的改动、超过 4 MiB 的原文件、print 模式。
-  已解决（2026-12-30）：`src/builtin/checkpoint.rs`（10 个单元测试）、`src/builtin/write.rs`、`src/builtin/edit.rs`、`src/agent/ui/app/agent.rs`、`src/agent/ui/app/app_impl.rs`、`src/agent/ui/app/command_handlers.rs`。端到端实测：本机用 mock DeepSeek SSE 接口 + 伪终端驱动真实 TUI，模型调用 `write` 改写文件后，`/undo --dry-run` 不改文件、`/undo` 恢复原内容、再次 `/undo` 提示无可撤销项，且下一回合的请求体里带有撤销提示；8 项检查全部通过。该实测脚本是一次性的，没有纳入 `tests/`（TUI 目前没有 pty 级自动化测试）。
+  已解决（2026-12-30）：`src/builtin/checkpoint.rs`（10 个单元测试）、`src/builtin/write.rs`、`src/builtin/edit.rs`、`src/agent/ui/app/agent.rs`、`src/agent/ui/app/app_impl.rs`、`src/agent/ui/app/command_handlers.rs`。端到端实测：本机用 mock DeepSeek SSE 接口 + 伪终端驱动真实 TUI，模型调用 `write` 改写文件后，`/undo --dry-run` 不改文件、`/undo` 恢复原内容、再次 `/undo` 提示无可撤销项，且下一回合的请求体里带有撤销提示；8 项检查全部通过。该实测当时用的是一次性脚本；同一流程随后整理成了 `tests/tui_pty.rs`（见 **P3-132**）。
   实况复验（2026-12-30，真实 DeepSeek `deepseek-flash`，Linux）：同样用伪终端驱动 TUI，模型用 `edit` 改写一个已有文件、用 `write` 新建一个文件；`/undo --dry-run` 不改动，`/undo` 把已有文件恢复原内容并删除新建文件；下一回合在不调用工具的前提下，模型依据撤销提示答出“内容是 hello world、notes.txt 已不存在”。撤销后那一回合的页脚显示缓存命中 95.2%，说明撤销提示以追加方式进入上下文，没有改写前缀。7 项检查全部通过。
 
