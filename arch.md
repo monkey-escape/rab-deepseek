@@ -29,7 +29,7 @@ Cargo workspace，两个 crate：
 ## 分层
 
 ```
-main.rs                 入口；子命令 sync-models / generate-models，其余交给 cli::run
+main.rs                 入口；子命令 sync-models，其余交给 cli::run
   │
 cli/                    参数解析、工作目录切换、启动编排、print 模式
   │
@@ -67,7 +67,7 @@ UI 与上面这条链并列：`agent/ui/` 是 agent 专用界面，只通过 `tu
 | `src/extensions/mcp/` | 6 / 2.1k | MCP 配置、连接（stdio 与 HTTP，后者由 yoagent 处理 SSE / Streamable HTTP）、工具缓存、渲染 |
 | `src/extensions/web/` | 3 / 2.1k | `web_fetch`（本地抓取或 Firecrawl）、`web_search`（SearXNG / Brave / Tavily / Firecrawl） |
 | `src/extensions/script/` | 2 / 2.0k | Rhai 脚本扩展：工具、命令、各类 hook |
-| `src/provider/` | 8 / 4.1k | `registry.rs` 模型解析；`models.rs` + `models.json` 目录；`auth.rs` 凭据；`openai_compat.rs` 请求构造、流式解析、召回注入、缓存诊断；`sync_models.rs` |
+| `src/provider/` | 7 / 3.8k | `registry.rs` 模型解析；`models.rs` + `models.json` 目录；`auth.rs` 凭据；`openai_compat.rs` 请求构造、流式解析、召回注入、缓存诊断；`sync_models.rs` |
 | `src/memory.rs`、`src/memory_gate.rs` | 2 / 3.4k | 记忆存储、召回、新鲜度、审计历史；写入前的内容门禁 |
 | `src/glossary.rs` | 1 | 术语表三层合并与渲染 |
 | `src/settings.rs` | 1 / 1.9k | 全局 + 项目设置的解析与合并 |
@@ -164,7 +164,4 @@ cargo fmt --all --check && cargo check --workspace --all-targets \
 
 - `src/agent/session.rs`（3.6k 行）、`tui/src/components/editor.rs`（3.2k 行）、
   `src/memory.rs`（2.7k 行）体量过大，是单文件审查成本的主要来源。
-- `src/provider/generate_models.rs` 仍保留上游的 `generate-models` 子命令（从 models.dev 拉取多家
-  provider）。本 fork 维护目录的方式是 `rab sync-models --provider deepseek`，该子命令与
-  “只保留 deepseek”的定位不一致，去留待定。
 - 审查发现与争议分别记录在 `HANDOVER_REVIEW.md`、`HANDOVER_DISPUTES.md`，不在本文件重复。

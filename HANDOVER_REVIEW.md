@@ -16,7 +16,8 @@
 ## 验证基线（最近一次）
 
 - 平台：macOS 26.7 / arm64（Apple clang 21、rustc 1.100.1）原生构建；Linux 侧由同一套可移植调用覆盖
-- Linux 原生复验（2026-12-30，第二十五轮）：Ubuntu 24.04 / aarch64、rustc 1.101.0。`fmt --check`、`check --workspace --all-targets --locked`、`clippy --workspace --all-targets --locked -- -D warnings`（零告警）、`test --workspace --locked` 全部通过：lib 854（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、memory_gate_remote 7、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，doctests rab_tui 1；`cargo deny check`（0.22.3）advisories / bans / licenses / sources 全部 ok；`bash scripts/check-eol.sh` 通过。本轮未在 macOS 上复跑。
+- Linux 原生复验（2026-12-30，第二十五轮）：Ubuntu 24.04 / aarch64、rustc 1.101.0。`fmt --check`、`check --workspace --all-targets --locked`、`clippy --workspace --all-targets --locked -- -D warnings`（零告警）、`test --workspace --locked` 全部通过：lib 854（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、memory_gate_remote 7、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，doctests rab_tui 1；`cargo deny check`（0.22.3）advisories / bans / licenses / sources 全部 ok；`bash scripts/check-eol.sh` 通过。
+- GitHub CI 首次运行（2026-12-30，提交 `8b16957`，run 52613150967）：`check (ubuntu-latest)`、`check (macos-latest)`、`cargo-deny (advisories)`、`cargo-deny (bans licenses sources)` 四个 job 全部通过；macOS 一侧因此也跑过了行尾检查、`fmt`、`check`、`clippy -D warnings` 与全量测试。
 - 实况冒烟（2026-12-30，Linux，依赖升级后的二进制）：`RAB_LIVE=1 bash scripts/live-smoke.sh` 三项（基础对话、`web_fetch`、视觉输入）全部通过，确认升级后的 rustls / webpki 根证书对真实 DeepSeek 端点与外部 HTTPS 站点握手正常。
 - `cargo fmt --all --check`：通过（2026-12-10，第二十四轮修复后）
 - `cargo check --workspace --all-targets`：通过，零告警
@@ -1043,9 +1044,12 @@
 ### P3（工程 / 文档）
 
 - [x] **P3-129** 没有 CI，Linux 一侧从未真正跑过验证；没有锁定工具链。
-  已解决（2026-12-30）：`.github/workflows/ci.yml`（Linux + macOS 矩阵跑规范检查与行尾检查，另有 `cargo deny` job）、`rust-toolchain.toml`、`Cargo.toml` 的 `rust-version`。workflow 尚未在 GitHub 上实际运行过，首次推送后需确认两个平台都通过。
+  已解决（2026-12-30）：`.github/workflows/ci.yml`（Linux + macOS 矩阵跑规范检查与行尾检查，另有 `cargo deny` job）、`rust-toolchain.toml`、`Cargo.toml` 的 `rust-version`。首次推送后 workflow 在两个平台全部通过（见“验证基线”）。
 - [x] **P3-130** README 的安装步骤指向上游仓库（`cargo install --git` 会装到上游 rab），`Cargo.toml` 的 `repository` 同样指向上游，并且与 `AGENTS.md`“不要用 `cargo install`”相矛盾；`arch.md` 仍在描述已删除的 OAuth、多 provider 等部分，行数标注过期。
   已解决（2026-12-30）：两份 README 的安装段改为克隆本 fork + `scripts/update.sh`；`Cargo.toml` 改 `repository` 并加 `publish = false`（`tui/Cargo.toml` 同时补 `license`）；`arch.md` 按当前代码重写，上游版本保留在 git 历史（`git show 18deee1:arch.md`）。
+
+- [x] **P3-131** `rab generate-models` 子命令是上游遗留：从 models.dev 拉取 github-copilot、opencode 等多家 provider 的模型并改写 `src/provider/models.json`，与“内置目录只保留直连 `deepseek`”的定位矛盾，`rab --help` 里也仍然列着它。本 fork 维护目录的唯一方式是 `rab sync-models --provider deepseek`。
+  已解决（2026-12-30）：删除 `src/provider/generate_models.rs`，移除 `src/main.rs` 的子命令分支与 `src/cli/args.rs` 帮助文本里的两处；`arch.md` 同步。删除后 `rab generate-models` 不再是子命令，会按普通提示词处理。
 
 ### 契约修正
 
