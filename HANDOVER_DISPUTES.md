@@ -76,6 +76,12 @@
   决策（2026-12-07，fail-open + 可见告警）：脚本错误不阻断用户提示词，保持与工具/stop 钩子“脚本失败不拖垮主流程”的一致方向；但错误不再静默——`tracing::warn!` 之外直接写 stderr，`RAB_LOG` 未设时也能看到。需要 fail-closed 的钩子应显式返回拒绝原因，而不是依赖运行时错误。理由：fail-closed 会让一个有语法/运行时 bug 的扩展冻结所有输入，对个人 agent 代价过高；关键是让失败可见并写进 AGENTS 契约。
   未采用：错误统一转成 `Some("hook error: …")` 的 fail-closed（会放大脚本 bug 的破坏面），或仅在 `RAB_LOG` 下记录（默认不可见）。
 
+- [x] **D-25** `/memory add` 被拒绝时的 print 模式契约（对应 `P3-127`）。
+  现状：门禁拒绝、远端门禁不可用、非法 `--category`、`--expires 0`、key 含秘密都以 `Ok(文本)` 返回，print 模式输出 `ok:true`、退出码 0；`/memory rm <不存在>` 则是 `ok:false` + 非零退出。记忆没有写入，问题只在调用方无法从退出码或 `ok` 判断结果。
+  方案 A（推荐）：`add` 里“没有写入”的结局统一返回 `Err`，print 模式得到 `ok:false` + 非零退出；TUI 仍显示同一段中文原因。需要同步 `memory_cmd` 模块内按 `Ok(文本)` 断言的测试，并给 `tests/memory_gate_remote.rs` 补退出码断言。`reclassify` / `verify` 等其它子命令的同类路径一并核对。
+  方案 B：维持现状，在 README 的 print 模式契约里写明“本地命令的业务性拒绝以 `text` 返回，`ok` 只表示命令被执行”，脚本需自行解析文本。
+  决策（2026-12-30，采用 A）：用户确认按推荐方案处理。实现与验证见 `P3-127`；范围为 `add`、`reclassify` 以及 `pin` / `unpin` / `show` / `verify` / `rm` 的缺参出口，未知子命令与无参 `/memory` 保持返回帮助 / 列表。
+
 ## 已核实（PASS8 补充）
 
 - [x] **D-17** `P3-52`“P3-36 测试硬编码 token 算术会成为误报源”不成立（不作为缺陷）。

@@ -54,6 +54,10 @@ Model metadata comes from the official DeepSeek `/models` endpoint and is synced
 - **MCP support** — Model Context Protocol servers via SSE or WebSocket transport.
 - **Slash commands** — built-in commands (`/model`, `/settings`, `/extensions`, `/fork`,
   `/compact`, `/export`, `/import`, etc.).
+- **File undo** — `/undo [--dry-run] [--force]` restores the files that the `write` / `edit`
+  tools changed in the last turn (each goal iteration is its own step). Checkpoints live in
+  memory for the current run only; changes made by `bash` commands are not tracked, and a file
+  modified again after the tool wrote it is skipped unless `--force` is given.
 - **Extension system** — uniform Extension trait for built-in tools and user extensions.
   Hook system for before/after tool call interception.
 - **Rhai scripting** — dynamic extensions via Rhai scripts in `.rhai` files.
@@ -73,26 +77,28 @@ Model metadata comes from the official DeepSeek `/models` endpoint and is synced
 
 - [Rust](https://rustup.rs/) (latest stable toolchain, edition 2024 requires Rust 1.96.0+)
 
-### Install via cargo from git (recommended)
+### Clone and install (recommended)
 
 ```bash
-cargo install --git https://github.com/markokocic/rab.git
+git clone https://github.com/monkey-escape/rab-deepseek.git
+cd rab-deepseek
+bash scripts/update.sh
 ```
 
-### Clone and build locally
+`scripts/update.sh` builds a release binary into `$HOME/rab-target` and links it as
+`/usr/local/bin/rab` (falling back to `$HOME/.local/bin` when that is not writable). Run it
+again to update; see the script header for `--debug`, `--no-pull` and the `RAB_TARGET_DIR` /
+`RAB_INSTALL_DIR` overrides. `zsh` must be on `PATH`.
+
+Do not use `cargo install` for this fork: `cargo install --git` against the upstream URL installs
+upstream rab, and `cargo install --path .` leaves a second binary under `~/.cargo/bin` that drifts
+from the built target.
+
+### Build without installing
 
 ```bash
-git clone https://github.com/markokocic/rab.git
-cd rab
-cargo build --release
-./target/release/rab
-```
-
-Or to install the binary:
-
-```bash
-cargo install --path .
-rab
+cargo build --release --target-dir "$HOME/rab-target"
+"$HOME/rab-target/release/rab"
 ```
 
 ## 🧩 Generating Models

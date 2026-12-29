@@ -2,6 +2,7 @@
 - run `cargo fmt && cargo check` after every code change — both must pass clean with zero warnings
 - run `cargo clippy --workspace --all-targets` before submitting or finalizing — zero warnings
 - run `cargo test --workspace` before committing; all tests must pass
+- reference checkouts under `~/src/cvstree/` are optional and machine-local; when a path below is missing, do not clone or guess — read the yoagent source from the cargo registry (`~/.cargo/registry/src/*/yoagent-*`) and skip the pi references
 - reference pi source code in `~/src/cvstree/pi/` for inspiration
 - reference yoagent source code in `~/src/cvstree/yoagent/` for reference
 - yoagent is a 3rd party library. Never modify it
@@ -54,7 +55,7 @@
 
 ## Bounded goal supervisor (self-drive)
 - Explicit activation only. TUI: `/goal start --verify "<cmd>" [--max-iterations 28] [--checkpoint-every 1] [--max-cost USD] [--max-duration SECONDS] [--verify-timeout SECONDS] <objective>`, plus `/goal status|continue|stop`. Print: `--goal --goal-verify "<cmd>"` with the same budget flags. Never start a goal implicitly.
-- Completion is deterministic: only the user-provided verification command exiting 0 completes the goal; model self-declaration is ignored. The command runs through the shared zsh resolver (honoring `shellPath`) in the workspace cwd with a default 900-second timeout; timeout kills the process group, and stdout/stderr are drained incrementally with only a 64 KiB tail retained per stream. This fork has no sandbox — the verification command runs with the user's permissions.
+- Completion is deterministic: only the user-provided verification command exiting 0 completes the goal; model self-declaration is ignored. The command runs through the shared zsh resolver (honoring `shellPath`) in the workspace cwd with a default 900-second timeout; timeout kills the process group, and stdout/stderr are drained incrementally with only a 64 KiB tail retained per stream. After the command exits, each reader task drains what is already in the pipe and gives up only after it has itself waited a full 500 ms with no data (2 s total cap for a descendant that keeps writing); do not move that grace period back into an external timeout around the task, which drops output when the reader is starved of CPU. This fork has no sandbox — the verification command runs with the user's permissions.
 - Defaults/brakes (`src/agent/goal.rs`): 28 iterations (cap 50), 1-hour goal budget (`0` = unlimited), optional USD cap (unset/`0` = unlimited), and a no-progress stop after two consecutive failed verifications with zero edits **and** zero side-effecting tool activity (read-only `cat`/`grep`/`git status` do not count). A failed verification also gets a normalized fingerprint (exit code + output tail with durations, temporary paths, addresses, timestamps and `file:line:col` locations erased); two consecutive identical fingerprints stop the goal even when the round edited files, because the failure surface did not change. An explicit `/goal continue` clears the fingerprint so the user grants two fresh attempts. Cost/duration brakes are evaluated before verification, so an over-budget goal never starts a long verification; this means a turn that might have completed the goal still stops, and the user can raise the budget and restart. Provider errors, context overflow, stationarity stops and user interrupts stop immediately. Print mode ignores interactive checkpoints and runs to completion or a brake.
 - TUI checkpoints: `--checkpoint-every` defaults to 1, so every failed verification pauses and requires `/goal continue`; `/goal stop` cancels. Ordinary user input, Esc/Ctrl+C interrupts and `/stop` pause the goal; they never trigger automatic continuation.
 - Continuations are visible, persisted user messages (`[goal N/M] ...`) appended to history. Never use hidden `[loop-context]` or system-prompt mutation for goal state; the prefix cache must stay append-only. Goal state is in-memory only and is cleared on `/new`, session switch/import and process exit; `/goal status` reports the current phase and last verification.
@@ -127,7 +128,7 @@
 
 ## Print mode contract
 - `--json` emits exactly one JSON object on stdout (text, thinking, usage, tools, stopReason, error); progress and thinking stay on stderr; failures exit non-zero.
-- Local commands (`/cache-stats`, `/session`, `/memory`, `/history`) do not call the model and follow the same `--json` contract when enabled.
+- Local commands (`/cache-stats`, `/session`, `/memory`, `/history`) do not call the model and follow the same `--json` contract when enabled. A local command that did not do what was asked is a failure, not informational text: `/memory` returns `Err` through `memory_cmd::reject` for missing/invalid arguments and for content rejected by the gate (including an unavailable remote gate), so print mode reports `ok:false` with the reason in `error` and exits non-zero. Do not report such an outcome as `Ok(text)`.
 
 ## Output limits
 - All tool output truncation goes through `src/util/truncate.rs` (`truncate_head` for file reads, `truncate_tail` for command output, `truncate_line` for grep lines, `truncate_chars` for web pages). Never duplicate line/byte cap loops in a tool.
@@ -136,6 +137,13 @@
 ## Bash safety
 - This personal fork has no sandbox, permission engine, or destructive-command guard: `bash` executes commands as given. The former `deny_destructive_command` net was removed deliberately.
 - Do not reintroduce an allow/ask/deny permission layer or a command blocklist unless explicitly asked.
+
+## File checkpoints and `/undo`
+- Local writes of the `write` and `edit` tools go through `builtin::checkpoint::write_tracked` (the `Default*Operations` impls). The first time a file is touched in a user turn its prior bytes are kept in memory (or "absent"), together with the SHA-256 of what the tool last wrote. Never add a second local write path in those tools that bypasses it. `bash` changes are not tracked, and this is not a sandbox or permission layer.
+- A checkpoint turn starts where `CodingTurnState` resets: a fresh user turn and every goal continuation (`start_agent_loop`). Stop-gate, overflow-retry and recovery continuations stay in the same turn. Only the TUI calls `begin_turn`; with no open turn (print mode, tests) `write_tracked` is a plain write.
+- `/undo [--dry-run] [--force]` (TUI only, rejected while streaming) restores the newest turn that changed files and removes files that turn created. A file whose current hash differs from what the tool last wrote is a conflict and is skipped unless `--force`; conflicted or failed files stay in the turn so a later `--force` can finish. Originals over 4 MiB are not captured and are reported, not restored.
+- Checkpoints are memory-only (32 turns, 64 MiB of originals, oldest dropped first) and are cleared on `/new`, session switch/import and process exit. Do not persist them into the session directory: that would copy workspace source into `~/.rab/sessions` and need its own cleanup.
+- `/undo` never rewrites session history or the prompt prefix. After a successful undo it queues one visible user message (prefix `[rab 提示，非用户直接输入]`) listing the restored files; it is delivered and persisted with the next turn like any preloaded user message, so the cache stays append-only.
 
 ## Background tasks, doctor, stop gate
 - `bash` accepts `background: true` and returns a task ID immediately. Background output is memory-only (last 256 KiB per task, at most 32 retained tasks), never persisted; `task_output` reads it (optional `timeout_ms`, capped at 1 hour) and `task_kill` sends SIGTERM to the process group. All background tasks are killed on TUI exit and at the end of print mode.
@@ -149,6 +157,8 @@
 - Build natively on both platforms; there is no cross-compilation step. All platform differences are runtime-probed, so each OS type-checks and tests the same code paths.
 - Canonical check for both platforms (run from the repo root):
   `cargo fmt --all --check && cargo check --workspace --all-targets && cargo clippy --workspace --all-targets && cargo test --workspace`
+- CI (`.github/workflows/ci.yml`) runs that same check on Linux and macOS with warnings denied (`clippy ... -- -D warnings`) and `--locked`, plus `bash scripts/check-eol.sh`. A separate job runs `cargo deny check` against `deny.toml` (advisories, licenses, bans, sources); run it locally after touching `Cargo.toml` or `Cargo.lock`. An accepted advisory goes into `deny.toml` `ignore` with a reason and a re-check condition, never a blanket ignore.
+- The toolchain is pinned to stable by `rust-toolchain.toml` (with `rustfmt` and `clippy`); a new stable release can add lints or deprecations, so fix those rather than pinning an old version.
 - On Linux the target directory may live outside the repo (`--target-dir $HOME/rab-target`) to keep the worktree clean; `scripts/update.sh` uses `$RAB_TARGET_DIR` (default `$HOME/rab-target`).
 - `zsh` must be on PATH: bash-tool and goal-runner tests spawn it. It is the system shell on macOS and must be installed on Linux.
 - Prefer script files over long inline one-liners when a command needs quoting, pipelines, or loops. Scripts run under bash 3.2 (macOS `/bin/bash`), so avoid bash-4-only syntax such as `${var,,}`, `mapfile`, or associative arrays.

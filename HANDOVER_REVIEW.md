@@ -16,6 +16,8 @@
 ## 验证基线（最近一次）
 
 - 平台：macOS 26.7 / arm64（Apple clang 21、rustc 1.100.1）原生构建；Linux 侧由同一套可移植调用覆盖
+- Linux 原生复验（2026-12-30，第二十五轮）：Ubuntu 24.04 / aarch64、rustc 1.101.0。`fmt --check`、`check --workspace --all-targets --locked`、`clippy --workspace --all-targets --locked -- -D warnings`（零告警）、`test --workspace --locked` 全部通过：lib 854（+1 ignored 基准）、tui 299、auth 9、cli_smoke 19、commands 13、compaction_archive 1、branch_summary 1、memory_gate_remote 7、print_mode_overflow 6、print_mode_session 1、print_mode_goal 3、print_mode_steer 1、print_mode_steer_overflow 2、settings 22，doctests rab_tui 1；`cargo deny check`（0.22.3）advisories / bans / licenses / sources 全部 ok；`bash scripts/check-eol.sh` 通过。本轮未在 macOS 上复跑。
+- 实况冒烟（2026-12-30，Linux，依赖升级后的二进制）：`RAB_LIVE=1 bash scripts/live-smoke.sh` 三项（基础对话、`web_fetch`、视觉输入）全部通过，确认升级后的 rustls / webpki 根证书对真实 DeepSeek 端点与外部 HTTPS 站点握手正常。
 - `cargo fmt --all --check`：通过（2026-12-10，第二十四轮修复后）
 - `cargo check --workspace --all-targets`：通过，零告警
 - `cargo clippy --workspace --all-targets`：零告警
@@ -894,7 +896,9 @@
 - [x] **P2-107** `/memory add --category=foo` 静默失效：等号形式不会被识别，整段落入 description，最后报“必须用 --category”，错误指向错误的位置。
   方案：显式识别 `--category=`/`-c=` 并提示只接受空格分隔形式（与其它 CLI 选项风格一致），而不是新增等号解析。
   已解决（2026-12-10）：`src/builtin/memory_cmd.rs` 新增 guard 分支与测试 `category_equals_form_is_rejected`。
-- [ ] **P2-108** 远端内容门禁缺端到端覆盖：`gate_endpoint()` 在 `cfg!(test)` 下恒为 `None`，`validate_memory_content_with_timeout` 的远端分支在单元测试与 `tests/` 下都不可达；目前只有模块内对 `classify_remote_inner` 的协议级直测，fail-closed（超时/非 2xx/无效 JSON → 拒绝写入）没有经过完整入口验证。
+- [x] **P2-108** 远端内容门禁缺端到端覆盖：`gate_endpoint()` 在 `cfg!(test)` 下恒为 `None`，`validate_memory_content_with_timeout` 的远端分支在单元测试与 `tests/` 下都不可达；目前只有模块内对 `classify_remote_inner` 的协议级直测，fail-closed（超时/非 2xx/无效 JSON → 拒绝写入）没有经过完整入口验证。
+  方案：`cfg!(test)` 只影响库内单元测试，`tests/` 下启动的 `rab` 是普通构建；新增集成测试经真实二进制的 `/memory add` 入口，把 `RAB_CONTENT_GATE_URL` 指向本机 mock 服务。
+  已解决（2026-12-30）：`tests/memory_gate_remote.rs` 7 个用例——放行（校验 `version` / `task` / `text` 与 `Authorization: Bearer`）、远端拒绝、非 2xx、无效 JSON、无应答超时（受 `COMMAND_GATE_TIMEOUT_MS` 约束）、端点不可达、秘密本地拒绝且 mock 收到 0 个请求；后六项均断言没有记忆文件落盘。连续 3 次通过。测试过程中发现的退出码契约问题另记 **P3-127**。
   方案（本轮不做）：在 `#[cfg(not(test))]` 下保留默认读取，另加测试注入点 + mock server 覆盖完整入口；因需要为测试改生产分支，与“最小改动”冲突，先记录不实现。若今后改动门禁的失败语义，必须先补这层覆盖。
 
 ### P3（整洁 / 测试质量）
@@ -953,9 +957,11 @@
 
 ### P3（既有 flaky，本轮未修）
 
-- [ ] **P3-117** `tests/print_mode_goal.rs::print_ignores_checkpoints_and_feeds_verification_output` 在机器高负载下偶发失败：`requests[1]` 里缺少验证命令的 `GOAL_NEEDLE` 输出（第 2 轮 prompt 退化成「（无输出）」）。
+- [x] **P3-117** `tests/print_mode_goal.rs::print_ignores_checkpoints_and_feeds_verification_output` 在机器高负载下偶发失败：`requests[1]` 里缺少验证命令的 `GOAL_NEEDLE` 输出（第 2 轮 prompt 退化成「（无输出）」）。
   根因：`goal_runner::run_verification` 在 `child.wait()` 返回后调用 `ReaderTask::finish()`，只用 `READER_GRACE = 500ms` 等待读取任务收尾；CPU 被占满时 pump 任务可能拿不到调度，宽限期超时被 `abort`，缓冲区还没被读入就返回，验证输出丢失。生产侧同样存在这个窗口（验证输出被静默丢弃），只是很难触发。
   与本次 macOS 移植无关的证据：在 HEAD（仅把 `ppoll` 换成 `poll` 以便编译）与本次改动版上，各用 4×`yes` 制造 CPU 压力跑 40 次，均 0 失败；无负载时全量 `cargo test --workspace` 连续 3 次干净。单次复现只出现在早期一次加压跑中（第 12 次）。
+  方案：不再由调用方用外部定时器判断读取任务“卡住”。`pump` 自己计时：每轮先尝试读取，数据就绪立即取走；只有在确认子进程已退出之后又完整空等一个 `READER_GRACE`（500ms）才认定管道被后代进程占用，另设 `READER_DRAIN_CAP`（2s）兜住后代持续输出的情况。`finish()` 直接等待任务结束，不再 `abort` 一个还没被调度到的读取任务。
+  已解决（2026-12-30）：`src/agent/goal_runner.rs`；新增 4 个测试（后代占用管道时保留父进程输出、退出前已写入的数据先排空、子进程运行期间不提前收尾、持续输出时按上限收尾）。原偶发用例在 8 核机器上用 10 路 `yes` 满载连跑 40 次 0 失败。原问题本身复现率很低，这个数字只说明没有回归，不构成“已不可能复现”的证明。
   方案（未实施，需单独决策）：把「等读取任务」与「后代仍持有管道」两件事分开——先无超时地等待读取任务把可读数据读完（EOF 由子进程退出保证），只在确实有后代持有管道时才启用宽限期；或提高宽限期并给 `abort` 路径补一次 `try_read` 收尾。因涉及验证输出的行为语义，留待单独一轮处理。
 
 ---
@@ -1019,3 +1025,41 @@
   不可达的原因：生产写入路径只有 `src/builtin/remember.rs:113` 与 `src/builtin/memory_cmd.rs:153` 两处，都在调用前跑完整 key 校验；自动生成的 key 经 `sanitize_slug` 后非 ASCII 全部变成 `-`（`数据库密码是由 Vault 注入` → `vault`），中文秘密短语不可能进入自动 key。
   维持现状的理由：存储层的弱检查是为自动 key 设计的，若改成完整检查会误伤“数据库密码是由 Vault 注入”这类已通过门禁的合法描述所生成的 key。真正的风险面是“未来新增调用点忘记校验”，因此这里需要的是调用约定而不是加严检查。
   若将来新增写入路径：必须先跑 `validate_secret_material`；`AGENTS.md` 的 Memory 章节已写明入口层与存储层的检查分工。
+
+---
+
+## 第二十五轮（2026-12-30，工程外围与依赖审计）
+
+> 范围：对照同类开源 agent 的工程实践补齐外围设施（CI、工具链锁定、依赖审计、文档），
+> 并处理未关闭的 **P2-108**、**P3-117**。本轮首次在 Linux 上原生跑完整验证（见“验证基线”）。
+
+### P1（依赖安全）
+
+- [x] **P1-128** `Cargo.lock` 锁定的版本命中 11 条有修复版本的 RustSec 公告，另有 5 个已被 yank 的版本。TLS 相关的有 `rustls 0.23.42`（RUSTSEC-2026-0285 / 0346 / 0348 / 0349）、`rustls-webpki 0.103.13`（RUSTSEC-2026-0382，可能接受已被取消信任的中间证书）、`webpki-root-certs 1.0.9`（RUSTSEC-2026-0383）；其余为 `h2 0.4.15`（RUSTSEC-2026-0258）、`tokio 1.53.1`（RUSTSEC-2026-0386）、`serde_json 1.0.151`（RUSTSEC-2026-0649 / 0650 / 0659）。此前没有任何依赖审计，所以一直没被发现。
+  方案：只做 semver 兼容的定向升级（`cargo update -p ...`），不动 `Cargo.toml` 的版本要求；引入 `deny.toml` 并在 CI 里跑 `cargo deny check`。
+  已解决（2026-12-30）：`Cargo.lock`（rustls 0.23.49、rustls-webpki 0.103.17、webpki-root-certs 1.0.12、h2 0.4.21、tokio 1.54.2、serde_json 1.0.157、serde 1.0.230、chacha20 0.10.2、pin-project-lite 0.2.19，连带 aws-lc-rs 1.20.0）。rustls 0.23.49 弃用了 `ClientConfig::builder()`，`src/util/tls.rs` 与 `patches/rustls-platform-verifier` 改为显式取进程级 `CryptoProvider`（未安装时安装 aws-lc-rs 默认实现，与原行为一致）。`cargo deny check` 全部 ok。
+  仍然接受的两条（无修复版本，登记在 `deny.toml` 的 `ignore` 并写明复查条件）：`chrono` 无人维护（RUSTSEC-2026-0543）、`eventsource-stream` 在流以 UTF-8 BOM 开头时 panic（RUSTSEC-2026-0733，经 `kameleoon-reqwest-eventsource` 用于 SSE）。
+
+### P3（工程 / 文档）
+
+- [x] **P3-129** 没有 CI，Linux 一侧从未真正跑过验证；没有锁定工具链。
+  已解决（2026-12-30）：`.github/workflows/ci.yml`（Linux + macOS 矩阵跑规范检查与行尾检查，另有 `cargo deny` job）、`rust-toolchain.toml`、`Cargo.toml` 的 `rust-version`。workflow 尚未在 GitHub 上实际运行过，首次推送后需确认两个平台都通过。
+- [x] **P3-130** README 的安装步骤指向上游仓库（`cargo install --git` 会装到上游 rab），`Cargo.toml` 的 `repository` 同样指向上游，并且与 `AGENTS.md`“不要用 `cargo install`”相矛盾；`arch.md` 仍在描述已删除的 OAuth、多 provider 等部分，行数标注过期。
+  已解决（2026-12-30）：两份 README 的安装段改为克隆本 fork + `scripts/update.sh`；`Cargo.toml` 改 `repository` 并加 `publish = false`（`tui/Cargo.toml` 同时补 `license`）；`arch.md` 按当前代码重写，上游版本保留在 git 历史（`git show 18deee1:arch.md`）。
+
+### 契约修正
+
+- [x] **P3-127** `/memory add` 的拒绝路径不符合 print 模式的失败契约：内容门禁拒绝、远端门禁不可用、非法 `--category`、`--expires 0`、key 含秘密等情况都以 `Ok(文本)` 返回，print 模式因此输出 `"ok":true`、`"error":null`、退出码 0，拒绝原因只出现在 `text` 里。对比 `/memory rm <不存在>` 是 `ok:false` + 非零退出（`tests/cli_smoke_tests.rs::local_command_failure_keeps_single_json_object`）。脚本调用 `rab --json '/memory add ...'` 无法判断写入是否成功。
+  实测：`tests/memory_gate_remote.rs` 的六个拒绝用例里，进程均以 0 退出；记忆确实没有写入，所以这是可观测性问题，不是门禁被绕过。
+  未改的原因：`src/builtin/memory_cmd.rs::execute` 里所有用户输入错误统一走 `Ok(文本)`，TUI 把它当普通信息显示，模块内测试也按这个约定写（`run()` 直接 `unwrap`）。改成 `Err` 会同时改变 TUI 的呈现方式和一批测试，属于契约决策（→ D-25）。
+  已解决（2026-12-30；D-25 采用方案 A）：`src/builtin/memory_cmd.rs` 新增 `reject()`，`add`、`reclassify`、`pin`、`unpin`、`show`、`verify`、`rm` 里“参数缺失 / 非法、内容被拒绝”的出口统一返回 `Err`；print 模式因此输出 `ok:false` + `error` 并以非零状态退出，TUI 状态栏显示「执行 /memory 失败：<原因>」。模块内 6 个测试改为断言 `Err`；`tests/memory_gate_remote.rs` 的六个拒绝用例补上退出码、单 JSON 对象与 `ok:false` 断言。未知子命令与不带参数的 `/memory` 仍按帮助 / 列表返回 `Ok`。
+
+### 功能增强（L 系列）
+
+- [x] **L-19** 文件改动回滚（`/undo`）。背景：本 fork 没有沙箱、权限层或危险命令拦截，goal 模式又会无人值守连续改文件，此前唯一的保险是用户自己的 git 状态。
+  方案：`write` / `edit` 的本地写入统一经过 `builtin::checkpoint::write_tracked`，文件在一个用户回合里第一次被改之前把原内容记到内存；`/undo [--dry-run] [--force]` 恢复最近一个有改动的回合，并删除该回合新建的文件。回合边界与 `CodingTurnState` 的重置点一致（新用户回合、goal 每一轮）。工具写入后又被改动的文件按冲突跳过，`--force` 才覆盖。撤销只动磁盘，不改会话历史；成功后排入一条可见的用户消息，随下一回合告知模型。
+  与最初方案的差异：检查点保存在内存而不是会话目录。原因是工具层拿不到会话目录、落盘会把工作区源码复制进 `~/.rab/sessions`，还要另写清理逻辑；代价是进程退出后无法撤销。这与 goal 状态、后台任务输出“仅内存”的既有做法一致。
+  不覆盖：`bash` 命令的改动、超过 4 MiB 的原文件、print 模式。
+  已解决（2026-12-30）：`src/builtin/checkpoint.rs`（10 个单元测试）、`src/builtin/write.rs`、`src/builtin/edit.rs`、`src/agent/ui/app/agent.rs`、`src/agent/ui/app/app_impl.rs`、`src/agent/ui/app/command_handlers.rs`。端到端实测：本机用 mock DeepSeek SSE 接口 + 伪终端驱动真实 TUI，模型调用 `write` 改写文件后，`/undo --dry-run` 不改文件、`/undo` 恢复原内容、再次 `/undo` 提示无可撤销项，且下一回合的请求体里带有撤销提示；8 项检查全部通过。该实测脚本是一次性的，没有纳入 `tests/`（TUI 目前没有 pty 级自动化测试）。
+  实况复验（2026-12-30，真实 DeepSeek `deepseek-flash`，Linux）：同样用伪终端驱动 TUI，模型用 `edit` 改写一个已有文件、用 `write` 新建一个文件；`/undo --dry-run` 不改动，`/undo` 把已有文件恢复原内容并删除新建文件；下一回合在不调用工具的前提下，模型依据撤销提示答出“内容是 hello world、notes.txt 已不存在”。撤销后那一回合的页脚显示缓存命中 95.2%，说明撤销提示以追加方式进入上下文，没有改写前缀。7 项检查全部通过。
+

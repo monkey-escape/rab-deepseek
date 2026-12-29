@@ -44,6 +44,9 @@ rab 使用 [yoagent](https://crates.io/crates/yoagent) 作为核心代理循环�
 - **MCP 支持** — 通过 SSE 或 WebSocket 连接 Model Context Protocol 服务器。
 - **斜杠命令** — 内置命令（`/model`、`/settings`、`/extensions`、`/fork`、
   `/compact`、`/export`、`/import` 等）。
+- **文件撤销** — `/undo [--dry-run] [--force]` 把上一回合 `write` / `edit` 工具改过的文件恢复原状
+  （goal 的每一轮各算一步）。检查点只保存在本次运行的内存里；`bash` 命令造成的改动不在追踪范围内，
+  工具写入后又被改动的文件默认跳过，加 `--force` 才覆盖。
 - **扩展系统** — 统一的 Extension trait，同时服务于内置工具与用户扩展。
   提供工具调用前置/后置拦截的钩子系统。
 - **Rhai 脚本** — 通过 `.rhai` 文件编写动态扩展。工具、命令、钩子与技能均可用纯脚本定义。
@@ -61,26 +64,27 @@ rab 使用 [yoagent](https://crates.io/crates/yoagent) 作为核心代理循环�
 
 - [Rust](https://rustup.rs/)（最新稳定工具链，edition 2024 要求 Rust 1.96.0+）
 
-### 通过 cargo 从 git 安装（推荐）
+### 克隆并安装（推荐）
 
 ```bash
-cargo install --git https://github.com/markokocic/rab.git
+git clone https://github.com/monkey-escape/rab-deepseek.git
+cd rab-deepseek
+bash scripts/update.sh
 ```
 
-### 本地克隆并构建
+`scripts/update.sh` 会把 release 二进制构建到 `$HOME/rab-target`，并软链为
+`/usr/local/bin/rab`（该目录不可写时退回 `$HOME/.local/bin`）。更新时再次运行即可；
+`--debug`、`--no-pull` 以及 `RAB_TARGET_DIR` / `RAB_INSTALL_DIR` 覆盖项见脚本头部说明。
+`PATH` 中必须有 `zsh`。
+
+本 fork 不要使用 `cargo install`：对上游地址执行 `cargo install --git` 装到的是上游 rab；
+`cargo install --path .` 则会在 `~/.cargo/bin` 下留下第二份二进制，与构建目录逐渐不一致。
+
+### 仅构建不安装
 
 ```bash
-git clone https://github.com/markokocic/rab.git
-cd rab
-cargo build --release
-./target/release/rab
-```
-
-或安装二进制：
-
-```bash
-cargo install --path .
-rab
+cargo build --release --target-dir "$HOME/rab-target"
+"$HOME/rab-target/release/rab"
 ```
 
 ## 🧩 生成模型
