@@ -23,7 +23,7 @@ fn defaults_when_no_config() {
     let s = Settings::load_from(global, &tmp).unwrap();
     assert_eq!(s.model(), "deepseek-flash");
     assert!(s.default_model.is_none());
-    assert!(!s.verbose);
+    assert!(s.verbose.is_none());
 }
 
 /// P3-37：异常大的召回字符上限在设置层被钳制。
@@ -73,18 +73,35 @@ fn extensions_config_merged_key_by_key() {
     assert_eq!(s.extensions_config.states.get("ext2"), Some(&true));
 }
 
+/// P3-103：项目设置优先，显式的 `false` 也要能覆盖全局的 `true`。
 #[test]
-fn verbose_true_in_either_wins() {
+fn project_verbose_overrides_global_in_both_directions() {
+    for (global_value, project_value) in [(true, false), (false, true)] {
+        let tmp = tmp_dir();
+        let global = tmp.join("global.json");
+        write_file(&global, &format!(r#"{{"verbose": {global_value}}}"#));
+        write_file(
+            &tmp.join(".rab").join("settings.json"),
+            &format!(r#"{{"verbose": {project_value}}}"#),
+        );
+
+        let s = Settings::load_from(global, &tmp).unwrap();
+        assert_eq!(s.verbose, Some(project_value));
+    }
+}
+
+#[test]
+fn verbose_falls_back_to_global_when_project_is_silent() {
     let tmp = tmp_dir();
     let global = tmp.join("global.json");
     write_file(&global, r#"{"verbose": true}"#);
     write_file(
         &tmp.join(".rab").join("settings.json"),
-        r#"{"verbose": false}"#,
+        r#"{"theme": "dark"}"#,
     );
 
     let s = Settings::load_from(global, &tmp).unwrap();
-    assert!(s.verbose);
+    assert_eq!(s.verbose, Some(true));
 }
 
 #[test]

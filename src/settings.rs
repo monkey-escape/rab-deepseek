@@ -177,11 +177,6 @@ fn merge_nested<T: DeepMerge>(base: Option<T>, override_val: Option<T>) -> Optio
     }
 }
 
-/// Helper: skip serializing `false` for `verbose`.
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
 // ── DeepMerge trait ─────────────────────────────────────────────────────
 
 /// Recursive field-by-field merge where `self` is the base and
@@ -303,8 +298,10 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
 
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub verbose: bool,
+    /// `None` 表示未设置（按 false 处理）。必须能区分“未设置”与显式 `false`，
+    /// 项目级的 `false` 才能覆盖全局的 `true`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbose: Option<bool>,
 
     /// Hide thinking blocks (Ctrl+T toggle).
     #[serde(
@@ -685,7 +682,7 @@ impl Settings {
                     .collect(),
             },
             theme: m!(theme),
-            verbose: project.verbose || global.verbose,
+            verbose: m!(verbose),
             hide_thinking: m!(hide_thinking),
             collapse_tool_output: m!(collapse_tool_output),
             compaction: n!(compaction),
@@ -1890,7 +1887,7 @@ mod tests {
             default_thinking_level: Some("high".into()),
             enabled_models: Some(vec!["model1".into()]),
             theme: Some("dark".into()),
-            verbose: true,
+            verbose: Some(true),
             ..Default::default()
         };
 
@@ -1899,6 +1896,6 @@ mod tests {
         assert_eq!(s.default_thinking_level.as_deref(), Some("high"));
         assert_eq!(s.enabled_models, Some(vec!["model1".into()]));
         assert_eq!(s.theme.as_deref(), Some("dark"));
-        assert!(s.verbose);
+        assert_eq!(s.verbose, Some(true));
     }
 }

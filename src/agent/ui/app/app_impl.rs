@@ -607,7 +607,7 @@ impl App {
             );
         }
 
-        let verbose = config.settings.verbose;
+        let verbose = config.settings.verbose.unwrap_or(false);
         let auto_compact = config.settings.get_auto_compact();
 
         let mut result = Self {

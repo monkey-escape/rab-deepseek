@@ -815,7 +815,7 @@ pub fn apply_settings_change(app: &mut App, id: &str, new_value: &str) {
             }
         }
         "verbose" => {
-            app.settings.verbose = new_value == "true";
+            app.settings.verbose = Some(new_value == "true");
             app.settings.mark_modified("verbose");
             if let Err(e) = app.settings.save() {
                 app.status_text = Some(format!("保存详细输出设置失败：{}", e));
