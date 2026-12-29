@@ -1,0 +1,4 @@
+# 统一本地与 CI 的工具链：跟随最新 stable，并保证 fmt / clippy 组件存在。
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
