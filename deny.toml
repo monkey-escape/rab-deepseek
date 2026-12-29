@@ -1,0 +1,61 @@
+# cargo-deny 配置：`cargo deny check`（CI 的 deny job 跑同一条命令）。
+# 只约束本 fork 实际支持的平台，避免为不会编译的 Windows / wasm 依赖报错。
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+# 在这里登记暂时接受的公告，每条都要写明原因和复查条件。
+ignore = [
+    # chrono 被标记为无人维护，没有可升级的版本；会话时间戳、记忆新鲜度都依赖它。
+    # 复查条件：出现漏洞类公告，或决定迁移到 jiff / time 时移除。
+    { id = "RUSTSEC-2026-0543", reason = "无修复版本；仅为维护状态公告，迁移另行评估" },
+    # eventsource-stream 在流以 UTF-8 BOM 开头时 panic，没有修复版本；
+    # 它经 kameleoon-reqwest-eventsource 用于 SSE，上游是用户自己配置的 DeepSeek / MCP 端点。
+    # 复查条件：发布修复版本，或更换 SSE 解析实现时移除。
+    { id = "RUSTSEC-2026-0733", reason = "无修复版本；影响限于流首字节为 BOM 时 panic" },
+]
+
+[licenses]
+# 只列依赖图里实际出现的宽松 / 弱 copyleft 许可证。
+# 新依赖引入其它许可证时会在这里失败，需要人工确认后再加。
+# 注意：Firecrawl 是 AGPL-3.0，只能通过 HTTP 调用，绝不能出现在依赖图里。
+allow = [
+    "MIT",
+    "MIT-0",
+    "MITNFA",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+    "EPL-2.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# workspace 内部的 path 依赖（rab-tui）不带版本号，属于正常情况。
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
