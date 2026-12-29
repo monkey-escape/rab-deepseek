@@ -6,6 +6,6 @@ description = "Patched version that uses webpki-root-certs instead of platform-s
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 webpki-root-certs = "1"
 log = "0.4"

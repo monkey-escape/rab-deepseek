@@ -131,7 +131,19 @@ pub trait ConfigVerifierExt {
 
 impl ConfigVerifierExt for ClientConfig {
     fn with_platform_verifier() -> Result<ClientConfig, rustls::Error> {
-        Ok(ClientConfig::builder()
+        // rustls 0.23.49 弃用了隐式选择 provider 的 `ClientConfig::builder()`；
+        // 这里显式取进程级 provider，未安装时安装 aws-lc-rs 默认实现，行为与原先一致。
+        let provider = match CryptoProvider::get_default() {
+            Some(provider) => provider.clone(),
+            None => {
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+                CryptoProvider::get_default()
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            }
+        };
+        Ok(ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .with_platform_verifier()?
             .with_no_client_auth())
     }
