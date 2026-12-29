@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,8 +20,11 @@ const OUTPUT_MAX_LINES: usize = 200;
 const OUTPUT_MAX_BYTES: usize = 4000;
 /// 每个流在内存中保留的原始字节上限（只保留尾部）。
 const OUTPUT_CAPTURE_BYTES: usize = 64 * 1024;
-/// 子进程退出后等待读取任务收尾的宽限期；后代进程可能仍持有管道。
+/// 子进程退出后，读取任务在管道上连续等不到数据的宽限期；后代进程可能仍持有管道。
+/// 由读取任务自己计时（见 `pump`），所以只在它真正被调度之后才开始计算。
 const READER_GRACE: Duration = Duration::from_millis(500);
+/// 子进程退出后继续排空管道的总时长上限：后代进程持续输出时也必须收尾。
+const READER_DRAIN_CAP: Duration = Duration::from_secs(2);
 
 /// 执行一次验证命令。
 pub async fn run_verification(
@@ -51,11 +55,22 @@ pub async fn run_verification(
     // 增量读取并只保留尾部：验证命令可能输出大量日志，不能整体缓冲。
     let stdout_buf = Arc::new(Mutex::new(VecDeque::new()));
     let stderr_buf = Arc::new(Mutex::new(VecDeque::new()));
-    let mut stdout_task = ReaderTask::spawn(child.stdout.take(), Arc::clone(&stdout_buf));
-    let mut stderr_task = ReaderTask::spawn(child.stderr.take(), Arc::clone(&stderr_buf));
+    // 子进程退出后置位，通知读取任务进入“排空后收尾”阶段。
+    let exited = Arc::new(AtomicBool::new(false));
+    let mut stdout_task = ReaderTask::spawn(
+        child.stdout.take(),
+        Arc::clone(&stdout_buf),
+        Arc::clone(&exited),
+    );
+    let mut stderr_task = ReaderTask::spawn(
+        child.stderr.take(),
+        Arc::clone(&stderr_buf),
+        Arc::clone(&exited),
+    );
 
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
+            exited.store(true, Ordering::Release);
             let stdout_stuck = stdout_task.finish().await;
             let stderr_stuck = stderr_task.finish().await;
             if stdout_stuck || stderr_stuck {
@@ -63,7 +78,7 @@ pub async fn run_verification(
                 // 留下的后台进程继续改动工作区。
                 kill_process_group(pid);
             }
-            // guard 要等读取任务收尾后再解除：若 future 在 500ms 宽限期内
+            // guard 要等读取任务收尾后再解除：若 future 在收尾期间
             // 被取消，仍应由 guard 杀掉进程组。
             group_guard.disarm();
             let text = combine_output(&stdout_buf, &stderr_buf);
@@ -109,15 +124,32 @@ pub async fn run_verification(
     }
 }
 
-async fn pump<R>(mut reader: R, buffer: Arc<Mutex<VecDeque<u8>>>)
+/// 把管道内容增量读入 `buffer`（只保留尾部）。返回 `true` 表示没有读到 EOF 就收尾了：
+/// 子进程已退出，但后代进程仍持有管道。
+///
+/// 收尾条件由本任务自己计时，而不是由调用方在外部设超时：外部定时器在 CPU 被占满、
+/// 本任务拿不到调度时也会到期，那时管道里已有的验证输出还没被读走就被丢弃了。
+/// 这里每一轮都先尝试读取，数据就绪时立即取走；只有在“确认子进程已退出之后”
+/// 又完整等了一个 `READER_GRACE` 仍无数据，才认定管道被后代进程占着。
+async fn pump<R>(mut reader: R, buffer: Arc<Mutex<VecDeque<u8>>>, exited: Arc<AtomicBool>) -> bool
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut chunk = [0u8; 8192];
+    // 本任务第一次观察到子进程已退出的时刻，用于总时长上限。
+    let mut exit_seen_at: Option<Instant> = None;
     loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(n) => {
+        // 必须在本轮读取开始前采样：只有整轮等待都发生在退出之后才算数。
+        let exited_before_read = exited.load(Ordering::Acquire);
+        if exited_before_read {
+            let seen_at = *exit_seen_at.get_or_insert_with(Instant::now);
+            if seen_at.elapsed() >= READER_DRAIN_CAP {
+                return true;
+            }
+        }
+        match tokio::time::timeout(READER_GRACE, reader.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return false,
+            Ok(Ok(n)) => {
                 let mut bytes = buffer
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -126,36 +158,35 @@ where
                     bytes.pop_front();
                 }
             }
-            Err(_) => break,
+            Err(_) if exited_before_read => return true,
+            // 子进程仍在运行（或刚退出）：继续等下一轮。
+            Err(_) => {}
         }
     }
 }
 
 /// 读取任务的 Drop guard：future 被取消时 abort，避免 detach 的任务
 /// 永久阻塞在 read() 上并泄漏管道/缓冲区。
-struct ReaderTask(Option<JoinHandle<()>>);
+struct ReaderTask(Option<JoinHandle<bool>>);
 
 impl ReaderTask {
-    fn spawn<R>(pipe: Option<R>, buffer: Arc<Mutex<VecDeque<u8>>>) -> Self
+    fn spawn<R>(pipe: Option<R>, buffer: Arc<Mutex<VecDeque<u8>>>, exited: Arc<AtomicBool>) -> Self
     where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
     {
-        Self(pipe.map(|pipe| tokio::spawn(pump(pipe, buffer))))
+        Self(pipe.map(|pipe| tokio::spawn(pump(pipe, buffer, exited))))
     }
 
-    /// 等读取任务收尾；宽限期内未结束则 abort，返回是否超时。
+    /// 等读取任务收尾，返回管道是否仍被后代进程占用。
+    ///
+    /// 调用前必须已置位 `exited`：此后 `pump` 会在 `READER_GRACE` 的空闲或
+    /// `READER_DRAIN_CAP` 的总时长内自行结束，所以这里不再套外部超时。
     async fn finish(&mut self) -> bool {
-        let Some(handle) = self.0.as_mut() else {
+        let Some(handle) = self.0.take() else {
             return false;
         };
-        let stuck = tokio::time::timeout(READER_GRACE, &mut *handle)
-            .await
-            .is_err();
-        if stuck {
-            handle.abort();
-        }
-        self.0 = None;
-        stuck
+        // 任务 panic 或被取消时没有可信的结论，按“未占用”处理。
+        handle.await.unwrap_or(false)
     }
 
     fn abort(&mut self) {
@@ -320,6 +351,90 @@ mod tests {
         assert!(!result.success);
         assert!(result.output_tail.contains("out"));
         assert!(result.output_tail.contains("err"));
+    }
+
+    #[tokio::test]
+    async fn descendant_holding_the_pipe_keeps_parent_output() {
+        // 后台子进程继承 stdout 并在父进程退出后继续存活：读取任务读不到 EOF，
+        // 但父进程已写出的内容必须保留，且不能等到后台进程结束。
+        let started = Instant::now();
+        let result = run_verification(
+            "printf 'PARENT_OUT'; sleep 30 &",
+            &cwd(),
+            Duration::from_secs(10),
+            None,
+        )
+        .await;
+        assert!(result.success);
+        assert!(
+            result.output_tail.contains("PARENT_OUT"),
+            "父进程输出应保留：{}",
+            result.output_tail
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "不应等待后台进程结束：{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_drains_buffered_data_before_reporting_a_held_pipe() {
+        // 写端保持打开（模拟后代进程占着管道），数据在置位 exited 之前就已写入。
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        tokio::io::AsyncWriteExt::write_all(&mut writer, b"buffered-output")
+            .await
+            .unwrap();
+        let buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let exited = Arc::new(AtomicBool::new(true));
+        let held = pump(reader, Arc::clone(&buffer), exited).await;
+        assert!(held, "未读到 EOF 应报告管道仍被占用");
+        let bytes: Vec<u8> = buffer.lock().unwrap().iter().copied().collect();
+        assert_eq!(bytes, b"buffered-output");
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn pump_keeps_waiting_while_the_child_is_running() {
+        // exited 未置位时，超过一个宽限期没有数据也不能收尾。
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let exited = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(pump(reader, Arc::clone(&buffer), Arc::clone(&exited)));
+        tokio::time::sleep(READER_GRACE + Duration::from_millis(200)).await;
+        assert!(!task.is_finished(), "子进程运行期间不应提前收尾");
+        tokio::io::AsyncWriteExt::write_all(&mut writer, b"late")
+            .await
+            .unwrap();
+        drop(writer);
+        assert!(!task.await.unwrap(), "读到 EOF 应报告未占用");
+        let bytes: Vec<u8> = buffer.lock().unwrap().iter().copied().collect();
+        assert_eq!(bytes, b"late");
+    }
+
+    #[tokio::test]
+    async fn pump_stops_draining_a_chatty_descendant_at_the_cap() {
+        // 后代进程持续输出时没有空闲期，只能靠总时长上限收尾。
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let feeder = tokio::spawn(async move {
+            loop {
+                if tokio::io::AsyncWriteExt::write_all(&mut writer, b"x")
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let buffer = Arc::new(Mutex::new(VecDeque::new()));
+        let exited = Arc::new(AtomicBool::new(true));
+        let started = Instant::now();
+        let held = pump(reader, buffer, exited).await;
+        feeder.abort();
+        assert!(held);
+        assert!(started.elapsed() >= READER_DRAIN_CAP);
+        assert!(started.elapsed() < READER_DRAIN_CAP + Duration::from_secs(2));
     }
 
     #[tokio::test]
