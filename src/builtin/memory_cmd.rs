@@ -55,6 +55,14 @@ impl CommandHandler for MemoryCommand {
     }
 }
 
+/// 子命令没有产生预期结果（参数缺失或非法、内容被门禁拒绝）时的统一出口。
+///
+/// 返回 `Err` 而不是 `Ok(文本)`：print 模式据此输出 `ok:false` 并以非零状态退出，
+/// 脚本才能判断写入是否成功；TUI 把同一段原因显示在状态栏。
+fn reject<T>(message: String) -> anyhow::Result<T> {
+    Err(anyhow::anyhow!(message))
+}
+
 /// 执行 `/memory` 子命令；TUI 命令与 print 模式共用。
 pub(crate) fn execute(
     store: &MemoryStore,
@@ -89,7 +97,7 @@ pub(crate) fn execute(
                             category_arg = rest.next().map(str::to_string);
                         }
                         _ => {
-                            return Ok(format!(
+                            return reject(format!(
                                 "--category 缺少取值；允许值：{}\n\n{}",
                                 crate::memory::MemoryCategory::allowed_list(),
                                 usage()
@@ -99,14 +107,14 @@ pub(crate) fn execute(
                     "--expires" => {
                         expires_days = rest.next().and_then(|value| value.parse().ok());
                         if expires_days.is_none() {
-                            return Ok(usage());
+                            return reject(usage());
                         }
                     }
                     "--volatile" => volatile = true,
                     // 等号形式会整段落入描述，最终报出误导性的“必须用 --category”；
                     // 这里直接拒绝，与其他命令行选项的空格分隔风格保持一致。
                     other if other.starts_with("--category=") || other.starts_with("-c=") => {
-                        return Ok(format!(
+                        return reject(format!(
                             "--category 只接受空格分隔形式：--category <类别>；允许值：{}",
                             crate::memory::MemoryCategory::allowed_list()
                         ));
@@ -116,17 +124,17 @@ pub(crate) fn execute(
             }
             let description = words.join(" ");
             if description.trim().is_empty() {
-                return Ok(usage());
+                return reject(usage());
             }
             let Some(category_arg) = category_arg else {
-                return Ok(format!(
+                return reject(format!(
                     "必须用 --category 指定编码记忆类别；允许值：{}\n\n{}",
                     crate::memory::MemoryCategory::allowed_list(),
                     usage()
                 ));
             };
             let Some(category) = crate::memory::MemoryCategory::parse(&category_arg) else {
-                return Ok(format!(
+                return reject(format!(
                     "非法的 --category：{category_arg}；允许值：{}",
                     crate::memory::MemoryCategory::allowed_list()
                 ));
@@ -135,14 +143,14 @@ pub(crate) fn execute(
                 &description,
                 crate::memory_gate::COMMAND_GATE_TIMEOUT_MS,
             ) {
-                return Ok(reason);
+                return reject(reason);
             }
             if expires_days == Some(0) {
-                return Ok("--expires 天数必须大于 0".to_string());
+                return reject("--expires 天数必须大于 0".to_string());
             }
             let key = key.unwrap_or_else(|| crate::memory::default_subject_key(&description));
             if let Err(reason) = crate::memory_gate::validate_secret_material(&key) {
-                return Ok(reason);
+                return reject(reason);
             }
             let meta = crate::memory::MemoryMeta {
                 expires_at: expires_days.map(|days| {
@@ -176,10 +184,10 @@ pub(crate) fn execute(
         }
         "reclassify" => {
             let Some(target) = parts.next() else {
-                return Ok(usage());
+                return reject(usage());
             };
             let Some(category) = parts.next().and_then(crate::memory::MemoryCategory::parse) else {
-                return Ok(format!(
+                return reject(format!(
                     "用法：/memory reclassify <名称|键> <类别>；允许值：{}",
                     crate::memory::MemoryCategory::allowed_list()
                 ));
@@ -195,7 +203,7 @@ pub(crate) fn execute(
         }
         "pin" => {
             let Some(target) = parts.next() else {
-                return Ok(usage());
+                return reject(usage());
             };
             let entry = store.set_pinned(target, true)?;
             Ok(format!(
@@ -206,7 +214,7 @@ pub(crate) fn execute(
         }
         "unpin" => {
             let Some(target) = parts.next() else {
-                return Ok(usage());
+                return reject(usage());
             };
             let entry = store.set_pinned(target, false)?;
             Ok(format!(
@@ -217,7 +225,7 @@ pub(crate) fn execute(
         }
         "show" => {
             let Some(target) = parts.next() else {
-                return Ok(usage());
+                return reject(usage());
             };
             let entry = store.find(target)?;
             let expiry = entry
@@ -256,7 +264,7 @@ pub(crate) fn execute(
         }
         "verify" => {
             let Some(target) = parts.next() else {
-                return Ok(usage());
+                return reject(usage());
             };
             let entry = store.verify(target)?;
             Ok(format!(
@@ -268,7 +276,7 @@ pub(crate) fn execute(
         }
         "rm" | "remove" => {
             let Some(target) = parts.next() else {
-                return Ok(usage());
+                return reject(usage());
             };
             let entry = store.remove(target)?;
             Ok(format!(
@@ -579,6 +587,13 @@ mod tests {
         execute(store, args, crate::memory::DEFAULT_STALE_AFTER_DAYS).unwrap()
     }
 
+    /// 期望命令被拒绝，返回错误文本。
+    fn run_err(store: &MemoryStore, args: &str) -> String {
+        execute(store, args, crate::memory::DEFAULT_STALE_AFTER_DAYS)
+            .expect_err("命令应被拒绝")
+            .to_string()
+    }
+
     fn write_aged_entry(store: &MemoryStore, key: &str, pinned: bool, days_old: i64) {
         let dir = store.project_dir();
         std::fs::create_dir_all(dir).unwrap();
@@ -632,7 +647,7 @@ mod tests {
     fn add_requires_description() {
         let (_root, _agent, store) = store();
         for args in ["add", "add --category tooling"] {
-            let text = run(&store, args);
+            let text = run_err(&store, args);
             assert!(text.contains("用法"), "{args}: {text}");
         }
     }
@@ -640,11 +655,11 @@ mod tests {
     #[test]
     fn add_requires_a_valid_category() {
         let (_root, _agent, store) = store();
-        let missing = run(&store, "add --key project.deploy 部署到 eu-central-1");
+        let missing = run_err(&store, "add --key project.deploy 部署到 eu-central-1");
         assert!(missing.contains("--category"), "{missing}");
         assert!(missing.contains("coding-preference"), "{missing}");
 
-        let invalid = run(
+        let invalid = run_err(
             &store,
             "add --category personal-life --key project.deploy 部署到 eu-central-1",
         );
@@ -659,7 +674,7 @@ mod tests {
             "add --category project-knowledge 我的家人健康状况不太好",
             "add --category tooling 我的密码是 hunter2",
         ] {
-            let text = run(&store, args);
+            let text = run_err(&store, args);
             assert!(text.contains("拒绝记录"), "{text}");
         }
         assert!(store.load_all().0.is_empty(), "拒绝后不应写入任何文件");
@@ -668,7 +683,7 @@ mod tests {
     #[test]
     fn category_flag_does_not_swallow_the_scope_flag() {
         let (_root, _agent, store) = store();
-        let text = run(&store, "add --category --global 部署到 eu-central-1");
+        let text = run_err(&store, "add --category --global 部署到 eu-central-1");
         assert!(text.contains("--category 缺少取值"), "{text}");
         assert!(!text.contains("非法的 --category"), "{text}");
     }
@@ -676,7 +691,7 @@ mod tests {
     #[test]
     fn category_equals_form_is_rejected() {
         let (_root, _agent, store) = store();
-        let text = run(
+        let text = run_err(
             &store,
             "add --category=tooling --key build.tool 构建统一走 pnpm",
         );
@@ -911,7 +926,7 @@ mod tests {
     #[test]
     fn add_rejects_secret_subject_key() {
         let (_root, _agent, store) = store();
-        let text = run(
+        let text = run_err(
             &store,
             "add --category tooling --key sk-proj-1234567890abcdef 构建统一使用 pnpm",
         );
